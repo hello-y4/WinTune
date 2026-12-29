@@ -412,8 +412,8 @@ namespace WinTune
                 OrgPolicy.PolicyCleanCommand(), null, 180));
             L.Add(Cmd(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理 Edge 浏览器策略注册表项", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理。不可逆，取消勾选不恢复。", CA, A, IM, ""),
                 OrgPolicy.EdgeCleanCommand(), null));
-            L.Add(Cmd(I(ORG, "org_clean_mdm", "组织登记", "清理 MDM 与组织登记残留", "删除 Enrollments、Provisioning\\OMADM/SyncML、PolicyManager（current/providers）、EnterpriseResourceManager、DMClient、WorkplaceJoin 残留键与 EnterpriseMgmt 计划任务。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，取消勾选不恢复。", CA, A, IM, ""),
-                OrgPolicy.MdmCleanCommand(), null));
+            L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理 MDM 与组织登记残留", "删除 Enrollments、Provisioning\\OMADM/SyncML、PolicyManager（current/providers）、EnterpriseResourceManager、DMClient、WorkplaceJoin 残留键与 EnterpriseMgmt 计划任务。删除前先备份，删不掉的取所有权改 ACL 重试，仍残留的用 SYSTEM 计划任务删除并逐键验证，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，取消勾选不恢复。", CA, A, IM, ""),
+                OrgPolicy.MdmCleanCommand(), null, 600));
             L.Add(Cmd(I(ORG, "org_clean_local_gpo", "组策略", "清理本地组策略文件（Registry.pol）", "先把 GroupPolicy/GroupPolicyUsers 整目录备份到系统盘 WinTune-GPO-Backup-日期，再删其中 Registry.pol 并清组策略历史缓存。只删注册表不删此文件，刷新组策略会把限制重新应用。不可逆（可从备份目录手动拷回）。", CA, A, IM, ""),
                 OrgPolicy.LocalGpoCleanCommand(), null));
             L.Add(CmdT(I(ORG, "org_gpupdate", "组策略", "刷新组策略（gpupdate /force）", "清理后立即刷新组策略使限制解除生效。开始菜单等用户策略仍提示时注销或重启后再看，并用上方「检测残留策略」复查。", SF, A, IM, ""),
@@ -439,8 +439,19 @@ namespace WinTune
             L.Add(I(SYS, "sys_no_download_warning", "安全提示", "禁用下载文件安全警告", "打开下载的文件不再弹安全警告。", CA, A, IM, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Attachments", "SaveZoneInformation", 1, 0),
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments", "SaveZoneInformation", 1, 0)));
-            L.Add(I(SYS, "sys_no_transparency", "主题", "禁用主题 Aero 透明效果", "窗口与任务栏不再透明。", OP, A, EX, "",
+            L.Add(I(SYS, "sys_no_transparency", "视觉效果", "关闭透明效果", "关闭窗口与任务栏的亚克力透明效果（辅助功能>视觉效果同名开关），低配机器更流畅。取消勾选恢复默认开启。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0, 1)));
+            L.Add(I(SYS, "sys_always_scrollbars", "视觉效果", "始终显示滚动条", "滚动条始终显示，不再自动隐藏（辅助功能>视觉效果同名开关）。取消勾选恢复默认自动隐藏，注销后完全生效。", SF, A, LO, "",
+                D("HKCU", @"Control Panel\Accessibility", "DynamicScrollbars", 0, 1)));
+            L.Add(I(SYS, "sys_no_animation", "视觉效果", "关闭动画效果", "关闭窗口最小化/最大化动画与任务栏动画（辅助功能>视觉效果同名开关），响应更干脆。取消勾选恢复默认开启，注销后完全生效。", OP, A, LO, "gaming",
+                S("HKCU", @"Control Panel\Desktop\WindowMetrics", "MinAnimate", "0", "1"),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAnimations", 0, 1)));
+            L.Add(I(SYS, "sys_open_maximized", "视觉效果", "以最大化方式打开应用", "新打开的应用窗口自动最大化（Win11 辅助功能>视觉效果同名开关，新版本系统才有此功能，旧版本写入无效果）。取消勾选恢复默认按上次大小打开。", OP, W11, IM, "",
+                D("HKCU", @"Software\Microsoft\Accessibility", "MaximizeWindowsByDefault", 1, null)));
+            L.Add(I(SYS, "sys_notify_duration", "通知", "通知关闭时间延长到 10 秒", "通知横幅停留时间从默认 5 秒延长到 10 秒（辅助功能>视觉效果「在此时间后关闭通知」），不容易错过。取消勾选恢复默认 5 秒。", OP, A, IM, "",
+                D("HKCU", @"Control Panel\Accessibility", "MessageDuration", 10, 5)));
+            L.Add(I(SYS, "sys_ime_default_english", "输入法", "输入法默认模式设为英语", "微软拼音/五笔默认以英语模式启动，需要中文时按 Shift 切换（输入法设置>常规>默认模式）。取消勾选恢复默认中文模式。", OP, A, IM, "",
+                D("HKCU", @"Software\Microsoft\InputMethod\Settings\CHS", "Default Mode", 1, 0)));
             L.Add(I(SYS, "sys_no_update_reboot", "更新", "禁用 Windows 更新后自动重启", "更新后不自动重启电脑。", OP, A, IM, "",
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU", "NoAutoRebootWithLoggedOnUsers", 1, 0)));
             L.Add(I(SYS, "sys_no_first_logon_anim", "登录", "禁用 Windows 10 首次登录动画", "新用户首次登录不再播放动画。", OP, W10, IM, "",

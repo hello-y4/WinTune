@@ -452,6 +452,35 @@ namespace WinTune
         }
     }
 
+    // 分组列表：点分类组标题行勾选该组全部项目，再点取消该组全部勾选。
+    // 原生 ListView 点组标题行为不可控，这里拦截标题区左键点击，交给
+    // 上层按组切换勾选；项目行与勾选框点击照常。双击/右键标题区吞掉，
+    // 避免双击把刚切换的勾选又切回去。
+    class MintGroupListView : ListView
+    {
+        public event Action<Point> GroupAreaClicked;
+
+        protected override void WndProc(ref Message m)
+        {
+            const int WM_LBUTTONDOWN = 0x0201, WM_LBUTTONDBLCLK = 0x0203;
+            const int WM_RBUTTONDOWN = 0x0204, WM_RBUTTONDBLCLK = 0x0206;
+            if (m.Msg == WM_LBUTTONDOWN || m.Msg == WM_LBUTTONDBLCLK
+                || m.Msg == WM_RBUTTONDOWN || m.Msg == WM_RBUTTONDBLCLK)
+            {
+                int x = (short)(m.LParam.ToInt64() & 0xFFFF);
+                int y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
+                ListViewHitTestInfo hit = HitTest(x, y);
+                if (hit.Item == null)
+                {
+                    if (m.Msg == WM_LBUTTONDOWN && GroupAreaClicked != null)
+                        GroupAreaClicked(new Point(x, y));
+                    return;
+                }
+            }
+            base.WndProc(ref m);
+        }
+    }
+
     // 顶栏薄荷渐变（mint-500 -> teal-700，深色 mint-300 -> mint-500）。
     class MintGradientPanel : Panel
     {

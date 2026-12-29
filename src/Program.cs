@@ -118,7 +118,7 @@ namespace WinTune
                 "sys_no_recent_docs", "sys_skip_ie_first_run", "sys_desktop_this_pc", "sys_desktop_user_folder",
                 "sys_taskbar_combine", "sys_tray_all_icons", "sys_no_search_ad", "tb_search_icon",
                 "sys_no_shortcut_suffix", "sys_no_shortcut_arrow", "exp_ext", "sys_no_search_index",
-                "sys_no_troubleshoot_svc", "sys_sysmain_delayed", "sys_no_item_checkbox", "sys_cmd_context_menu", "sys_small_taskbar_icons", "sys_no_download_warning", "sys_no_transparency", "sys_no_update_reboot", "sys_no_first_logon_anim", "sys_no_lock_screen", "sys_skip_lock_to_desktop", "sys_hide_task_view", "sys_hide_security_center_icon", "tb_hide_news", "tb_hide_widgets", "sys_no_reserved_storage", "sys_remove_onedrive", "sys_mergeide", "sys_no_crash_reboot", "sys_usb_power_off_remove" };
+                "sys_no_troubleshoot_svc", "sys_sysmain_delayed", "sys_no_item_checkbox", "sys_cmd_context_menu", "sys_small_taskbar_icons", "sys_no_download_warning", "sys_no_transparency", "sys_always_scrollbars", "sys_no_animation", "sys_open_maximized", "sys_notify_duration", "sys_ime_default_english", "sys_no_update_reboot", "sys_no_first_logon_anim", "sys_no_lock_screen", "sys_skip_lock_to_desktop", "sys_hide_task_view", "sys_hide_security_center_icon", "tb_hide_news", "tb_hide_widgets", "sys_no_reserved_storage", "sys_remove_onedrive", "sys_mergeide", "sys_no_crash_reboot", "sys_usb_power_off_remove" };
             string[] secOnly = new string[] {
                 "svc_bitlocker_off", "sec_firewall_off", "sec_defender_off", "sec_wu_service_off", "sec_no_auto_driver" };
             List<TuneItem> filtered = new List<TuneItem>();
@@ -848,7 +848,7 @@ namespace WinTune
             layoutBottom();
             page.Controls.Add(bottom, 0, 2);
 
-            list = new ListView();
+            list = new MintGroupListView();
             list.Dock = DockStyle.Fill;
             list.View = View.Details;
             list.CheckBoxes = true;
@@ -858,6 +858,13 @@ namespace WinTune
             list.Columns.Add("状态", 90);
             list.Columns.Add("说明", 560);
             list.ShowGroups = true;
+            // 组标题行不是项目：万一触发勾选也直接取消；点组标题走整组切换
+            list.ItemCheck += delegate(object sender, ItemCheckEventArgs e)
+            {
+                if (list.Items[e.Index].Tag as TuneItem == null)
+                    e.NewValue = e.CurrentValue;
+            };
+            ((MintGroupListView)list).GroupAreaClicked += ToggleGroupAt;
             list.ItemChecked += delegate(object sender, ItemCheckedEventArgs e)
             {
                 if (rebuilding) return;
@@ -1041,6 +1048,59 @@ namespace WinTune
             RebuildList();
             if (detailLabel != null)
                 detailLabel.Text = "已勾选一键修复 " + items.Count + " 项（只勾选，未优化）。确认后点「应用」生效。";
+        }
+
+        // 点分类组标题行：勾选该组全部项目，再点取消该组全部勾选。
+        // 组标题区位于该组首项上方、上一组末项下方；空白区点击不处理。
+        void ToggleGroupAt(Point pt)
+        {
+            if (list == null || list.IsDisposed) return;
+            ListViewGroup target = null;
+            int prevBottom = 0;
+            foreach (ListViewGroup g in list.Groups)
+            {
+                int firstTop = int.MaxValue, lastBottom = 0;
+                foreach (ListViewItem li in g.Items)
+                {
+                    if (li.Bounds.Top < firstTop) firstTop = li.Bounds.Top;
+                    if (li.Bounds.Bottom > lastBottom) lastBottom = li.Bounds.Bottom;
+                }
+                if (firstTop == int.MaxValue) continue;
+                if (pt.Y >= prevBottom && pt.Y < firstTop) { target = g; break; }
+                if (lastBottom > prevBottom) prevBottom = lastBottom;
+            }
+            if (target == null) return;
+            // 该组可勾选项是否已全勾选：全勾选则整组取消，否则整组勾选
+            bool allChecked = true;
+            int applicable = 0;
+            foreach (ListViewItem li in target.Items)
+            {
+                TuneItem t = li.Tag as TuneItem;
+                if (t == null) continue;
+                string reason;
+                if (!Reg.Applicable(t, out reason)) continue;
+                applicable++;
+                if (!li.Checked) allChecked = false;
+            }
+            if (applicable == 0) return;
+            bool check = !allChecked;
+            rebuilding = true;
+            try
+            {
+                foreach (ListViewItem li in target.Items)
+                {
+                    TuneItem t = li.Tag as TuneItem;
+                    if (t == null) continue;
+                    string reason;
+                    if (!Reg.Applicable(t, out reason)) continue;
+                    li.Checked = check;
+                    pendingChecks[t.Id] = check;
+                }
+            }
+            finally { rebuilding = false; }
+            if (detailLabel != null)
+                detailLabel.Text = (check ? "已勾选「" : "已取消勾选「") + target.Header
+                    + "」组 " + applicable + " 项（只勾选，未优化）。确认后点「应用」生效。";
         }
 
         void CheckAllVisible(bool check)

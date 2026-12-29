@@ -176,9 +176,32 @@ namespace WinTune
                 + @"$f=Join-Path $script:b (($rp -replace '[^A-Za-z0-9]+','_')+'.reg'); "
                 + @"& reg.exe export $rp $f /y | Out-Null; "
                 + @"if($LASTEXITCODE -ne 0){$script:fails+=('备份失败,未删除 '+$k); return $false}; return $true }; "
+                // 取所有权+授予管理员完全控制（PolicyManager/Enrollments 等键归
+                // SYSTEM 所有，管理员直接删会被 ACL 拒绝）。递归有预算上限，
+                // 大树（如 PolicyManager 2 万值）靠 MDM 的 SYSTEM 任务兜底。
+                + @"function OwnRec($hive,$rel,$depth){ if($script:ownBudget -le 0){return}; $script:ownBudget--; "
+                + @"$sid=New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'); "
+                + @"$rights=[System.Security.AccessControl.RegistryRights]::TakeOwnership "
+                + @"-bor [System.Security.AccessControl.RegistryRights]::ChangePermissions "
+                + @"-bor [System.Security.AccessControl.RegistryRights]::ReadKey; "
+                + @"try{ $key=$hive.OpenSubKey($rel,[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,$rights); "
+                + @"if($null -eq $key){return}; $subs=@(); "
+                + @"try{ $acl=$key.GetAccessControl(); $acl.SetOwner($sid); $key.SetAccessControl($acl); "
+                + @"$acl=$key.GetAccessControl(); "
+                + @"$rule=New-Object System.Security.AccessControl.RegistryAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); "
+                + @"$acl.AddAccessRule($rule); $key.SetAccessControl($acl); $subs=@($key.GetSubKeyNames()) } "
+                + @"finally{ $key.Close() }; "
+                + @"if($depth -lt 6){ foreach($s in $subs){ OwnRec $hive ($rel+'\'+$s) ($depth+1) } } }catch{} }; "
+                + @"function OwnKey($k){ $script:ownBudget=3000; try{ $hive=$null; $rel=$null; "
+                + @"if($k.StartsWith('HKLM:\')){$hive=[Microsoft.Win32.Registry]::LocalMachine; $rel=$k.Substring(6)} "
+                + @"elseif($k.StartsWith('HKCU:\')){$hive=[Microsoft.Win32.Registry]::CurrentUser; $rel=$k.Substring(6)} "
+                + @"elseif($k.StartsWith('Registry::HKEY_USERS\')){$hive=[Microsoft.Win32.Registry]::Users; $rel=$k.Substring(21)} "
+                + @"else{return}; OwnRec $hive $rel 0 }catch{} }; "
                 + @"function DelKey($k){ if(Test-Path -LiteralPath $k){ if(Bak $k){ "
                 + @"try{Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop} "
-                + @"catch{$script:fails+=($k+' : '+$_.Exception.Message)} } } }; "
+                + @"catch{ OwnKey $k; "
+                + @"try{Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop} "
+                + @"catch{$script:fails+=($k+' : '+$_.Exception.Message)} } } } }; "
                 + @"function DelVal($k,$n){ if(Test-Path -LiteralPath $k){ "
                 + @"$p=Get-ItemProperty -LiteralPath $k -Name $n -ErrorAction SilentlyContinue; "
                 + @"if($null -ne $p){ try{Remove-ItemProperty -LiteralPath $k -Name $n -Force -ErrorAction Stop} "
@@ -265,8 +288,40 @@ namespace WinTune
             roots.Add(@"HKCU:\Software\Microsoft\Enrollments");
             string sid = DesktopSid();
             if (sid.Length > 0) roots.Add("Registry::HKEY_USERS\\" + sid + @"\Software\Microsoft\Enrollments");
-            return PsCommand("$r=@(" + PsQuoteList(roots)
-                + "); foreach($k in $r){DelKey $k}; "
+            // MDM 键归 SYSTEM 所有且 PolicyManager 树很大：先备份+普通删，
+            // 删不掉的取所有权重试，仍残留的用 SYSTEM 计划任务删（SYSTEM
+            // 是这些键的所有者，不受 ACL 限制），最后逐键验证，仍在的
+            // 进失败清单如实报告，不假装成功。
+            return PsCommand("$r=@(" + PsQuoteList(roots) + "); "
+                + "$svc=Get-Service dmwappushservice -ErrorAction SilentlyContinue; "
+                + "$wasRunning=($null -ne $svc -and $svc.Status -eq 'Running'); "
+                + "if($wasRunning){Stop-Service dmwappushservice -Force -ErrorAction SilentlyContinue}; "
+                + "$left=@(); "
+                + "foreach($k in $r){ if(Test-Path -LiteralPath $k){ if(Bak $k){ "
+                + "try{Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop} "
+                + "catch{ OwnKey $k; "
+                + "try{Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop} "
+                + "catch{ $left+=$k } } } } }; "
+                + "if($left.Count -gt 0){ "
+                + "$sp=$env:SystemRoot+'\\Temp\\WinTuneMdmClean.ps1'; "
+                + "$dp=$env:SystemRoot+'\\Temp\\WinTuneMdmClean.done'; "
+                + "Remove-Item $dp -Force -ErrorAction SilentlyContinue; "
+                + "$lines=@(); foreach($k in $left){ "
+                + "$lines+=('Remove-Item -LiteralPath '''+$k+''' -Recurse -Force -ErrorAction SilentlyContinue') }; "
+                + "$lines+=('New-Item -ItemType File -Force -Path '''+$dp+''' | Out-Null'); "
+                + "Set-Content -LiteralPath $sp -Value $lines -Encoding ASCII; "
+                + "& schtasks.exe /create /tn WinTuneMdmClean "
+                + "/tr ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File '+$sp) "
+                + "/sc once /st 00:00 /ru SYSTEM /f | Out-Null; "
+                + "if($LASTEXITCODE -ne 0){ $fails+=('创建 SYSTEM 清理任务失败,残留键未删除: '+($left -join '; ')) } "
+                + "else{ & schtasks.exe /run /tn WinTuneMdmClean | Out-Null; "
+                + "$wait=0; while((-not (Test-Path $dp)) -and $wait -lt 180){ Start-Sleep -Seconds 1; $wait++ }; "
+                + "& schtasks.exe /delete /tn WinTuneMdmClean /f | Out-Null }; "
+                + "Remove-Item $sp,$dp -Force -ErrorAction SilentlyContinue; "
+                + "foreach($k in $left){ if(Test-Path -LiteralPath $k){ "
+                + "$fails+=($k+' : 取所有权与 SYSTEM 任务删除后仍存在(可能被系统服务重建或仍被占用),注销/重启后重试') } "
+                + "else{ Write-Output ('已由 SYSTEM 任务删除 '+$k) } } }; "
+                + "if($wasRunning){Start-Service dmwappushservice -ErrorAction SilentlyContinue}; "
                 + "$t=@(Get-ScheduledTask -TaskPath '\\Microsoft\\Windows\\EnterpriseMgmt\\*' "
                 + "-ErrorAction SilentlyContinue); "
                 + "foreach($x in $t){ try{Unregister-ScheduledTask -InputObject $x -Confirm:$false -ErrorAction Stop} "
@@ -412,6 +467,47 @@ namespace WinTune
             return count;
         }
 
+        // 只计数不列举（MDM 残留可达 2 万值，逐条列出只会刷屏）。
+        // 与 scanSeen 共用去重：已在前节计过的值不重复计。
+        static int CountKey(string hive, string path, out int subKeys)
+        {
+            subKeys = 0;
+            try
+            {
+                using (RegistryKey k = Reg.OpenKey(hive, path, false))
+                {
+                    if (k == null) return 0;
+                    return CountKeyRec(k, hive + "\\" + path, ref subKeys);
+                }
+            }
+            catch { return 0; }
+        }
+
+        static int CountKeyRec(RegistryKey k, string keyPath, ref int subKeys)
+        {
+            int count = 0;
+            foreach (string name in k.GetValueNames())
+            {
+                if (scanSeen != null && !scanSeen.Add(keyPath + "\\" + name))
+                    continue;
+                count++;
+            }
+            foreach (string sub in k.GetSubKeyNames())
+            {
+                subKeys++;
+                try
+                {
+                    using (RegistryKey sk = k.OpenSubKey(sub, false))
+                    {
+                        if (sk != null)
+                            count += CountKeyRec(sk, keyPath + "\\" + sub, ref subKeys);
+                    }
+                }
+                catch { }
+            }
+            return count;
+        }
+
         public static string Scan()
         {
             scanSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -518,10 +614,10 @@ namespace WinTune
             int omitted = 0;
             startCount += ScanKey(sb, "HKLM",
                 @"SOFTWARE\Microsoft\PolicyManager\current\device\Start",
-                @"HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Start", 100, ref omitted);
+                @"HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Start", 20, ref omitted);
             startCount += ScanKey(sb, "HKLM",
                 @"SOFTWARE\Microsoft\PolicyManager\current\user\Start",
-                @"HKLM\SOFTWARE\Microsoft\PolicyManager\current\user\Start", 100, ref omitted);
+                @"HKLM\SOFTWARE\Microsoft\PolicyManager\current\user\Start", 20, ref omitted);
             if (startCount == 0) sb.AppendLine("  无");
             total += startCount;
             sb.AppendLine();
@@ -532,15 +628,15 @@ namespace WinTune
             omitted = 0;
             foreach (string rel in PolicyRelRoots)
             {
-                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 60, ref omitted);
-                policyCount += ScanKey(sb, "HKCU", rel, "HKCU\\" + rel, 60, ref omitted);
+                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
+                policyCount += ScanKey(sb, "HKCU", rel, "HKCU\\" + rel, 5, ref omitted);
             }
             foreach (string rel in PolicyHklmRoots)
-                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 60, ref omitted);
+                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
             foreach (string rel in EdgeRelRoots)
             {
-                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 60, ref omitted);
-                policyCount += ScanKey(sb, "HKCU", rel, "HKCU\\" + rel, 60, ref omitted);
+                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
+                policyCount += ScanKey(sb, "HKCU", rel, "HKCU\\" + rel, 5, ref omitted);
             }
             // CurrentVersion\Policies 只列清理清单内的限制值（不误报 UAC 默认值）
             policyCount += ScanValues(sb, "HKLM",
@@ -555,8 +651,8 @@ namespace WinTune
             foreach (string sub in new string[] { "DisallowRun", "RestrictRun" })
             {
                 string rel = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\" + sub;
-                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 60, ref omitted);
-                policyCount += ScanKey(sb, "HKCU", rel, "HKCU\\" + rel, 60, ref omitted);
+                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
+                policyCount += ScanKey(sb, "HKCU", rel, "HKCU\\" + rel, 5, ref omitted);
             }
             if (omitted > 0) sb.AppendLine("  …另有 " + omitted + " 个值未列出");
             if (policyCount == 0) sb.AppendLine("  无");
@@ -573,15 +669,68 @@ namespace WinTune
             total += policyCount;
             sb.AppendLine();
 
-            // MDM 残留
-            sb.AppendLine("[MDM / 组织登记残留]");
+            // MDM 残留：只汇总计数不逐条列举（PolicyManager 可达 2 万值）。
+            // current\device\knobs 是电源策略默认值，系统会自动重建，
+            // 单列说明且不计入残留总数，免得清理后仍报上万「残留」。
+            sb.AppendLine("[MDM / 组织登记残留（汇总计数）]");
             int mdmCount = 0;
-            omitted = 0;
+            int knobsSub = 0;
+            int knobsCount = CountKey("HKLM",
+                @"SOFTWARE\Microsoft\PolicyManager\current\device\knobs", out knobsSub);
             foreach (string rel in MdmHklmRoots)
-                mdmCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 60, ref omitted);
-            mdmCount += ScanKey(sb, "HKCU", @"Software\Microsoft\Enrollments",
-                @"HKCU\Software\Microsoft\Enrollments", 100, ref omitted);
-            if (omitted > 0) sb.AppendLine("  …另有 " + omitted + " 个值未列出");
+            {
+                int subKeys;
+                int c = CountKey("HKLM", rel, out subKeys);
+                if (c > 0 || subKeys > 0)
+                    sb.AppendLine("  HKLM\\" + rel + "：" + c + " 个值，" + subKeys + " 个子键");
+                mdmCount += c;
+                // Enrollments 列出登记条目摘要（最多 10 条），便于判断来源
+                if (rel == @"SOFTWARE\Microsoft\Enrollments")
+                {
+                    try
+                    {
+                        using (RegistryKey k = Reg.OpenKey("HKLM", rel, false))
+                        {
+                            if (k != null)
+                            {
+                                int shown = 0;
+                                foreach (string sub in k.GetSubKeyNames())
+                                {
+                                    if (shown >= 10) break;
+                                    using (RegistryKey sk = k.OpenSubKey(sub, false))
+                                    {
+                                        if (sk == null) continue;
+                                        string state = Convert.ToString(sk.GetValue("EnrollmentState"));
+                                        string type = Convert.ToString(sk.GetValue("EnrollmentType"));
+                                        string provider = Convert.ToString(sk.GetValue("ProviderID"));
+                                        string upn = Convert.ToString(sk.GetValue("UPN"));
+                                        if (state.Length == 0 && type.Length == 0
+                                            && provider.Length == 0 && upn.Length == 0) continue;
+                                        shown++;
+                                        sb.AppendLine("    登记 " + sub
+                                            + (state.Length > 0 ? " EnrollmentState=" + state : "")
+                                            + (type.Length > 0 ? " EnrollmentType=" + type : "")
+                                            + (provider.Length > 0 ? " ProviderID=" + provider : "")
+                                            + (upn.Length > 0 ? " UPN=" + MaskUpn(upn) : ""));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            {
+                int subKeys;
+                int c = CountKey("HKCU", @"Software\Microsoft\Enrollments", out subKeys);
+                if (c > 0 || subKeys > 0)
+                    sb.AppendLine(@"  HKCU\Software\Microsoft\Enrollments：" + c
+                        + " 个值，" + subKeys + " 个子键");
+                mdmCount += c;
+            }
+            if (knobsCount > 0)
+                sb.AppendLine(@"  （PolicyManager\current\device\knobs 另有 " + knobsCount
+                    + " 个电源策略默认值，系统会自动重建，不计入残留）");
             if (mdmCount == 0) sb.AppendLine("  无");
             total += mdmCount;
             sb.AppendLine();
