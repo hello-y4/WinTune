@@ -128,6 +128,7 @@ namespace WinTune
         }
         static TuneItem Irr(TuneItem t) { t.ForceIrreversible = true; return t; }
         static TuneItem Any(TuneItem t) { t.DetectAny = true; return t; }
+        static TuneItem Probe(TuneItem t, string probe) { t.StateProbe = probe; return t; }
         static RegEntry Abs(RegEntry e) { e.AbsentOptimized = true; return e; }
         static TuneItem Lap(TuneItem t) { t.LaptopOnly = true; return t; }
         static TuneItem Dsk(TuneItem t) { t.DesktopOnly = true; return t; }
@@ -409,13 +410,28 @@ namespace WinTune
             L.Add(Cmd(Lan(I("lan_smb1", "SMB 协议", "启用 SMB1 协议（老 NAS/老打印机）", "SMB1 已过时且有安全风险，仅老设备连不上时开启，需重启。", CA, A, RB, "")),
                 "dism.exe /online /enable-feature /featurename:SMB1Protocol /all /norestart",
                 "dism.exe /online /disable-feature /featurename:SMB1Protocol /norestart"));
-            L.Add(Lan(I("lan_guest_auth", "访问权限", "允许不安全来宾登录（无密码 NAS）", "访问无密码的 NAS/共享时报「不允许来宾访问」用这个。降低安全性。", CA, A, IM, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1, 0))));
-            L.Add(Lan(I("lan_anonymous", "访问权限", "允许匿名访问共享", "放宽匿名枚举与访问，解决无账户共享访问被拒。降低安全性。", CA, A, RB, "",
+            // Guest auth may be enabled via Group Policy (Policies key,
+            // overrides Parameters) or be the edition default (Home/Pro:
+            // value absent = allowed; Enterprise/Education: absent =
+            // blocked). Probe decides; apply writes both locations.
+            L.Add(Probe(Lan(I("lan_guest_auth", "访问权限", "允许不安全来宾登录（无密码 NAS）", "访问无密码的 NAS/共享时报「不允许来宾访问」用这个。降低安全性。", CA, A, IM, "",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth", 1, 0),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1, 0))), "lan_guest_auth"));
+            // Absent defaults: RestrictAnonymous=0 (shares enumerable),
+            // RestrictAnonymousSAM=1, EveryoneIncludesAnonymous=0.
+            // Secpol/other tools often set only SAM=0 / Everyone=1 and
+            // leave RestrictAnonymous absent; probe uses effective values.
+            L.Add(Probe(Lan(I("lan_anonymous", "访问权限", "允许匿名访问共享", "放宽匿名枚举与访问，解决无账户共享访问被拒。降低安全性。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymous", 0, 1),
-                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "everyoneincludesanonymous", 1, 0))));
-            L.Add(Lan(I("lan_blank_password", "访问权限", "允许空密码账户网络登录", "本机账户没设密码时，局域网也能登录访问。降低安全性。", CA, A, IM, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0, 1))));
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymoussam", 0, 1),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "everyoneincludesanonymous", 1, 0))), "lan_anonymous"));
+            // LimitBlankPasswordUse absent = 1 (blank-password network
+            // logon blocked). With guest sharing model (ForceGuest=1,
+            // Home default) blank-password accounts are not used for
+            // network logon at all, so shares already work: probe counts
+            // that as optimized when LimitBlankPasswordUse is absent.
+            L.Add(Probe(Lan(I("lan_blank_password", "访问权限", "允许空密码账户网络登录", "本机账户没设密码时，局域网也能登录访问。降低安全性。", CA, A, IM, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0, 1))), "lan_blank_password"));
             L.Add(Lan(I("lan_admin_shares", "访问权限", "启用管理共享 C$ / ADMIN$", "恢复默认管理共享，管理员可远程访问各盘。系统默认（值不存在）即启用，本项用于修复被设为 0 的值；取消勾选删除显式值、恢复系统默认。", OP, A, RB, "",
                 Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "AutoShareWks", 1, null)),
                 Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "AutoShareServer", 1, null)))));

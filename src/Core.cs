@@ -427,11 +427,17 @@ namespace WinTune
         //  rest at default/absent (Settings writes only a subset).
         public static string State(TuneItem t)
         {
-            if (t.Entries.Count == 0)
+            // Items with a probe use it even when they have registry
+            // entries: the probe knows absent-value defaults and
+            // alternate locations (e.g. guest-auth policy key) that
+            // per-entry classification cannot express.
+            if (!string.IsNullOrEmpty(t.StateProbe))
             {
                 string probed = CmdState.State(t);
-                return probed ?? "可执行";
+                if (probed != null) return probed;
+                if (t.Entries.Count == 0) return "可执行";
             }
+            else if (t.Entries.Count == 0) return "可执行";
             int opt = 0, def = 0, other = 0, unknown = 0;
             foreach (RegEntry e in t.Entries)
             {
@@ -1201,6 +1207,9 @@ namespace WinTune
                         if (v == "0") return "默认";
                         return "自定义";
                     }
+                case "lan_guest_auth": return GuestAuthState();
+                case "lan_anonymous": return AnonymousState();
+                case "lan_blank_password": return BlankPasswordState();
                 case "org_policy": return OrgPolicy.ResidualCount("policy") == 0 ? "已优化" : "默认";
                 case "org_edge": return OrgPolicy.ResidualCount("edge") == 0 ? "已优化" : "默认";
                 case "org_mdm": return OrgPolicy.ResidualCount("mdm") == 0 ? "已优化" : "默认";
@@ -1224,6 +1233,9 @@ namespace WinTune
                 case "net_congestion": return "congestionprovider (internet) = " + Show(CongestionProvider());
                 case "feature": return p[1] + " 功能状态 = " + Show(FeatureInstallState(p[1]));
                 case "fwgroup": return "规则组已启用 " + Show(FwGroupCounts(p[1])) + " 条";
+                case "lan_guest_auth": return "AllowInsecureGuestAuth 策略键=" + Show(RegVal(@"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth")) + "，Parameters=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth")) + "（不存在按版本默认）";
+                case "lan_anonymous": return "RestrictAnonymous=" + Show(RegVal(LSA, "restrictanonymous")) + "，RestrictAnonymousSAM=" + Show(RegVal(LSA, "restrictanonymoussam")) + "，EveryoneIncludesAnonymous=" + Show(RegVal(LSA, "everyoneincludesanonymous")) + "（不存在=0/1/0）";
+                case "lan_blank_password": return "LimitBlankPasswordUse=" + Show(RegVal(LSA, "LimitBlankPasswordUse")) + "，ForceGuest=" + Show(RegVal(LSA, "ForceGuest")) + "（不存在=1/0）";
                 case "org_policy": return "残留策略根/限制值 " + OrgPolicy.ResidualCount("policy") + " 处";
                 case "org_edge": return "残留 Edge 策略键 " + OrgPolicy.ResidualCount("edge") + " 处";
                 case "org_mdm": return "残留 MDM 登记/键 " + OrgPolicy.ResidualCount("mdm") + " 处";
@@ -1559,6 +1571,80 @@ namespace WinTune
         }
 
         // ---- 账户 / 策略命令 ----
+        const string LSA = @"SYSTEM\CurrentControlSet\Control\Lsa";
+        static string RegVal(string path, string name)
+        {
+            return Reg.Read(new RegEntry("HKLM", path, name, "DWORD", null, null));
+        }
+        // Effective DWORD: absent -> absentDefault; unparsable -> null.
+        static int? EffVal(string path, string name, int absentDefault)
+        {
+            string v = RegVal(path, name);
+            if (v == null) return absentDefault;
+            int n;
+            return int.TryParse(v.Trim(), out n) ? (int?)n : null;
+        }
+
+        // Insecure guest logons: policy key overrides Parameters.
+        // Both absent: Home/Pro allow by default, Enterprise/
+        // Education/Pro-for-Workstations block by default.
+        static string GuestAuthState()
+        {
+            string pol = RegVal(@"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth");
+            string par = RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth");
+            string v = pol ?? par;
+            if (v != null)
+            {
+                int n;
+                if (!int.TryParse(v.Trim(), out n)) return "自定义";
+                if (n == 1) return "已优化";
+                if (n == 0) return "默认";
+                return "自定义";
+            }
+            string ed = (Reg.Sys != null ? Reg.Sys.Edition : "") ?? "";
+            bool blockedByDefault = ed.IndexOf("Enterprise", StringComparison.OrdinalIgnoreCase) >= 0
+                || ed.IndexOf("Education", StringComparison.OrdinalIgnoreCase) >= 0
+                || ed.IndexOf("ProfessionalWorkstation", StringComparison.OrdinalIgnoreCase) >= 0
+                || ed.IndexOf("Server", StringComparison.OrdinalIgnoreCase) >= 0;
+            return blockedByDefault ? "默认" : "已优化";
+        }
+
+        // Anonymous access, effective values (absent = 0/1/0):
+        // shares enumerable (RestrictAnonymous=0) plus SAM enumeration
+        // allowed or Everyone applying to anonymous = relaxed in
+        // practice (secpol often sets only one of the two).
+        static string AnonymousState()
+        {
+            int? ra = EffVal(LSA, "restrictanonymous", 0);
+            int? sam = EffVal(LSA, "restrictanonymoussam", 1);
+            int? ev = EffVal(LSA, "everyoneincludesanonymous", 0);
+            if (ra == null || sam == null || ev == null) return "自定义";
+            if (ra == 0 && (sam == 0 || ev == 1)) return "已优化";
+            if (ra == 0 && sam == 1 && ev == 0) return "默认"; // system defaults
+            if (ra >= 1 && sam >= 1 && ev == 0) return "默认"; // fully restricted
+            return "自定义";
+        }
+
+        // Blank-password network logon: LimitBlankPasswordUse=0
+        // allows it; absent = 1 (blocked). Guest sharing model
+        // (ForceGuest=1) never uses the account for network logon,
+        // so with the value absent shares already work.
+        static string BlankPasswordState()
+        {
+            string v = RegVal(LSA, "LimitBlankPasswordUse");
+            if (v != null)
+            {
+                int n;
+                if (!int.TryParse(v.Trim(), out n)) return "自定义";
+                if (n == 0) return "已优化";
+                if (n == 1) return "默认";
+                return "自定义";
+            }
+            int? fg = EffVal(LSA, "ForceGuest", 0);
+            if (fg == null) return "自定义";
+            return fg == 1 ? "已优化" : "默认";
+        }
+
         static string GuestState()
         {
             string v = Cached("guest", 30, delegate
