@@ -970,7 +970,7 @@ namespace WinTune
         void BuildRepairPage()
         {
             content.Controls.Add(MakeLabel("系统修复", 24, 20, 16, true));
-            Label desc = MakeLabel("SFC 与 DISM 检查/修复系统文件，DLL 重新注册与 VC++ 运行库检测。需管理员权限，耗时较久，运行中不要关机。", 24, 56, 10, false);
+            Label desc = MakeLabel("SFC 与 DISM 检查/修复系统文件，DLL 重新注册、VC++ 运行库检测与第三方驱动卸载。需管理员权限，耗时较久，运行中不要关机。", 24, 56, 10, false);
             desc.AutoSize = false; desc.Height = 24;
             content.Controls.Add(desc);
             MintProgressBar bar = new MintProgressBar();
@@ -1115,10 +1115,14 @@ namespace WinTune
             Button dllRegBtn = MakeButton("重新注册系统 DLL", 0, 192);
             Button vcBtn = MakeButton("VC++ 运行库检测", 0, 192);
             Button dllHelpBtn = MakeButton("DLL 缺失修复说明", 0, 192);
+            Button drvBtn = MakeButton("驱动卸载", 0, 192);
             buttons.Add(dllRegBtn); buttons.Add(vcBtn); buttons.Add(dllHelpBtn);
+            buttons.Add(drvBtn);
             content.Controls.Add(dllRegBtn);
             content.Controls.Add(vcBtn);
             content.Controls.Add(dllHelpBtn);
+            content.Controls.Add(drvBtn);
+            drvBtn.Click += delegate { ShowDriverUninstallDialog(status, output); };
 
             dllHelpBtn.Click += delegate
             {
@@ -1369,12 +1373,327 @@ namespace WinTune
                 RightAlignButtons(24 + inner, 152,
                     buttons[0], buttons[1], buttons[2], buttons[3]);
                 RightAlignButtons(24 + inner, 192,
-                    buttons[4], buttons[5], buttons[6]);
+                    buttons[4], buttons[5], buttons[6], buttons[7]);
                 output.Width = inner;
                 output.Height = Math.Max(100, ch - 236 - 16);
             };
             content.Resize += delegate { layout(); };
             layout();
+        }
+
+        // ---------- 驱动卸载（第三方驱动包 pnputil） ----------
+        class DriverPkg
+        {
+            public string Published, Original, Provider, ClassName, Version, Signer;
+        }
+
+        // 解析 pnputil /enum-drivers 输出（中英文标签都认）。
+        // 只保留 oem*.inf 第三方驱动包；Microsoft 厂商的系统驱动不列，计数返回。
+        static List<DriverPkg> ParseDriverPackages(string text, out int filteredSystem)
+        {
+            filteredSystem = 0;
+            List<DriverPkg> all = new List<DriverPkg>();
+            DriverPkg cur = null;
+            if (string.IsNullOrEmpty(text)) return all;
+            foreach (string raw in text.Replace("\r\n", "\n").Split('\n'))
+            {
+                string line = raw.Trim();
+                int colon = line.IndexOf(':');
+                int full = line.IndexOf('：');
+                if (full >= 0 && (colon < 0 || full < colon)) colon = full;
+                if (colon <= 0) continue;
+                string key = line.Substring(0, colon).Trim();
+                string val = line.Substring(colon + 1).Trim();
+                if (key == "Published Name" || key == "发布名称" || key == "发布名")
+                {
+                    if (cur != null && !string.IsNullOrEmpty(cur.Published)) all.Add(cur);
+                    cur = new DriverPkg();
+                    cur.Published = val;
+                }
+                else if (cur == null) continue;
+                else if (key == "Original Name" || key == "原始名称" || key == "原始名") cur.Original = val;
+                else if (key == "Provider Name" || key == "提供程序名称" || key == "提供商名称" || key == "厂商名称") cur.Provider = val;
+                else if (key == "Class Name" || key == "类名" || key == "类别名称") cur.ClassName = val;
+                else if (key == "Driver Version" || key == "驱动程序版本" || key == "驱动版本") cur.Version = val;
+                else if (key == "Signer Name" || key == "签名者名称") cur.Signer = val;
+            }
+            if (cur != null && !string.IsNullOrEmpty(cur.Published)) all.Add(cur);
+
+            List<DriverPkg> result = new List<DriverPkg>();
+            foreach (DriverPkg d in all)
+            {
+                // 发布名必须是 oemNN.inf：既过滤系统驱动，也防命令拼接注入
+                if (!System.Text.RegularExpressions.Regex.IsMatch(
+                    d.Published ?? "", @"^oem\d+\.inf$",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                { filteredSystem++; continue; }
+                string p = (d.Provider ?? "").Trim();
+                if (p.Equals("Microsoft", StringComparison.OrdinalIgnoreCase)
+                    || p.StartsWith("Microsoft ", StringComparison.OrdinalIgnoreCase)
+                    || p.StartsWith("微软"))
+                { filteredSystem++; continue; }
+                result.Add(d);
+            }
+            result.Sort(delegate(DriverPkg a, DriverPkg b)
+            {
+                int c = string.Compare(a.Provider ?? "", b.Provider ?? "",
+                    StringComparison.OrdinalIgnoreCase);
+                if (c != 0) return c;
+                return string.Compare(a.Original ?? "", b.Original ?? "",
+                    StringComparison.OrdinalIgnoreCase);
+            });
+            return result;
+        }
+
+        void ShowDriverUninstallDialog(Label mainStatus, TextBox mainOutput)
+        {
+            using (Form f = new Form())
+            {
+                f.Text = "驱动卸载（第三方驱动）";
+                f.Width = 920; f.Height = 640;
+                f.MinimumSize = new Size(760, 520);
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Font = new Font("Microsoft YaHei UI", 9.5f);
+                f.MinimizeBox = false; f.MaximizeBox = false;
+
+                Label title = MakeLabel("驱动卸载", 24, 16, 16, true);
+                f.Controls.Add(title);
+                Label desc = MakeLabel("只列第三方驱动包（oem*.inf），系统/Microsoft 驱动不列。勾选后点「卸载所选」；删除后对应设备可能无法工作，请确认不再需要，建议先建还原点。", 24, 48, 10, false);
+                desc.AutoSize = false; desc.Height = 40;
+                f.Controls.Add(desc);
+
+                ListView lv = new ListView();
+                lv.Location = new Point(24, 92);
+                lv.View = View.Details; lv.CheckBoxes = true;
+                lv.FullRowSelect = true; lv.GridLines = true;
+                lv.Columns.Add("驱动名称", 230);
+                lv.Columns.Add("厂商", 210);
+                lv.Columns.Add("类别", 120);
+                lv.Columns.Add("版本", 190);
+                lv.Columns.Add("发布名", 100);
+                f.Controls.Add(lv);
+
+                CheckBox force = new CheckBox();
+                force.Text = "强制删除（/force，驱动正在使用时也删，风险更高）";
+                force.AutoSize = true;
+                f.Controls.Add(force);
+
+                TextBox log = new TextBox();
+                log.Multiline = true; log.ReadOnly = true;
+                log.ScrollBars = ScrollBars.Both;
+                log.Font = new Font("Consolas", 9.5f);
+                f.Controls.Add(log);
+
+                Label status = MakeLabel("读取驱动列表中…", 24, 0, 10, false);
+                status.AutoSize = false; status.Height = 22;
+                f.Controls.Add(status);
+
+                Button refresh = MakeButton("刷新列表", 0, 0);
+                Button checkAll = MakeButton("全部勾选", 0, 0);
+                Button uninstall = MakeButton("卸载所选", 0, 0);
+                uninstall.BackColor = Color.FromArgb(0, 120, 110);
+                uninstall.ForeColor = Color.White;
+                Button close = MakeButton("关闭", 0, 0);
+                close.DialogResult = DialogResult.Cancel;
+                f.Controls.Add(refresh); f.Controls.Add(checkAll);
+                f.Controls.Add(uninstall); f.Controls.Add(close);
+                f.CancelButton = close;
+                List<Button> dlgButtons = new List<Button> { refresh, checkAll, uninstall, close };
+
+                // 随窗体宽高重排：按钮 150×32 整组靠右间距 12
+                Action layout = delegate
+                {
+                    int cw = f.ClientSize.Width, ch = f.ClientSize.Height;
+                    if (cw <= 0 || ch <= 0) return;
+                    int inner = Math.Max(320, cw - 48);
+                    desc.Width = inner;
+                    int btnY = ch - 16 - BtnH;
+                    int statusY = btnY - 30;
+                    int logH = 96;
+                    int logY = statusY - 8 - logH;
+                    int forceY = logY - 30;
+                    lv.Width = inner;
+                    lv.Height = Math.Max(120, forceY - 8 - 92);
+                    lv.Columns[0].Width = Math.Max(140, inner - 210 - 120 - 190 - 100);
+                    force.Location = new Point(24, forceY);
+                    log.Location = new Point(24, logY);
+                    log.Width = inner; log.Height = logH;
+                    status.Location = new Point(24, statusY);
+                    status.Width = inner;
+                    RightAlignButtons(24 + inner, btnY, refresh, checkAll, uninstall, close);
+                };
+                f.Resize += delegate { layout(); };
+
+                bool busy = false;
+                Action setBusy = delegate
+                {
+                    foreach (Button b in dlgButtons) b.Enabled = !busy;
+                    lv.Enabled = !busy; force.Enabled = !busy;
+                };
+                Action updateCheckAll = delegate
+                {
+                    bool all = lv.Items.Count > 0;
+                    foreach (ListViewItem li in lv.Items) if (!li.Checked) { all = false; break; }
+                    checkAll.Text = all ? "取消勾选" : "全部勾选";
+                };
+                checkAll.Click += delegate
+                {
+                    bool all = lv.Items.Count > 0;
+                    foreach (ListViewItem li in lv.Items) if (!li.Checked) { all = false; break; }
+                    foreach (ListViewItem li in lv.Items) li.Checked = !all;
+                    updateCheckAll();
+                };
+                lv.ItemChecked += delegate { updateCheckAll(); };
+
+                Action doRefresh = null;
+                doRefresh = delegate
+                {
+                    if (busy) return;
+                    busy = true; setBusy();
+                    status.Text = "读取驱动列表中（pnputil /enum-drivers）…";
+                    Thread th = new Thread(delegate()
+                    {
+                        string outText;
+                        int code = Runner.Run("pnputil /enum-drivers", out outText, 120);
+                        int filtered;
+                        List<DriverPkg> pkgs = ParseDriverPackages(outText, out filtered);
+                        Logger.Log("驱动卸载枚举：第三方 " + pkgs.Count + " 个，隐藏系统/Microsoft "
+                            + filtered + " 个，退出码 " + code);
+                        try
+                        {
+                            f.BeginInvoke((MethodInvoker)delegate
+                            {
+                                lv.BeginUpdate();
+                                lv.Items.Clear();
+                                foreach (DriverPkg d in pkgs)
+                                {
+                                    ListViewItem li = new ListViewItem(d.Original ?? "");
+                                    li.SubItems.Add(d.Provider ?? "");
+                                    li.SubItems.Add(d.ClassName ?? "");
+                                    li.SubItems.Add(d.Version ?? "");
+                                    li.SubItems.Add(d.Published ?? "");
+                                    li.Tag = d;
+                                    lv.Items.Add(li);
+                                }
+                                lv.EndUpdate();
+                                updateCheckAll();
+                                status.Text = code == 0
+                                    ? "共 " + pkgs.Count + " 个第三方驱动（已隐藏系统/Microsoft 驱动 "
+                                        + filtered + " 个）。勾选要卸载的驱动。"
+                                    : "读取失败，退出码 " + code + "，见下方输出。";
+                                if (code != 0) log.Text = outText ?? "";
+                                busy = false; setBusy();
+                            });
+                        }
+                        catch { }
+                    });
+                    th.IsBackground = true; th.Start();
+                };
+                refresh.Click += delegate { doRefresh(); };
+
+                uninstall.Click += delegate
+                {
+                    if (busy) return;
+                    List<DriverPkg> sel = new List<DriverPkg>();
+                    foreach (ListViewItem li in lv.Items)
+                        if (li.Checked && li.Tag is DriverPkg) sel.Add((DriverPkg)li.Tag);
+                    if (sel.Count == 0)
+                    {
+                        MessageBox.Show(f, "先勾选要卸载的驱动。", "驱动卸载",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+                    StringBuilder confirm = new StringBuilder();
+                    confirm.AppendLine("将卸载以下 " + sel.Count + " 个第三方驱动包：");
+                    confirm.AppendLine();
+                    for (int i = 0; i < sel.Count && i < 30; i++)
+                        confirm.AppendLine("· " + sel[i].Original + "（" + sel[i].Provider
+                            + "，" + sel[i].Published + "）");
+                    if (sel.Count > 30) confirm.AppendLine("· …等共 " + sel.Count + " 个");
+                    confirm.AppendLine();
+                    confirm.AppendLine("删除后对应设备可能无法工作，需重装驱动才能恢复；"
+                        + "正在使用的驱动默认会删除失败。");
+                    if (force.Checked)
+                        confirm.AppendLine("已勾选强制删除（/force）：正在使用的驱动也会被删，风险更高。");
+                    confirm.AppendLine("建议先建系统还原点。确定卸载？");
+                    if (MessageBox.Show(f, confirm.ToString(), "驱动卸载",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                        return;
+
+                    bool useForce = force.Checked;
+                    busy = true; setBusy();
+                    status.Text = "卸载中…";
+                    Logger.Log("驱动卸载开始，共 " + sel.Count + " 个"
+                        + (useForce ? "（强制 /force）" : ""));
+                    Thread th = new Thread(delegate()
+                    {
+                        StringBuilder sb = new StringBuilder();
+                        sb.AppendLine("=== 驱动卸载（pnputil /delete-driver /uninstall"
+                            + (useForce ? " /force" : "") + "）===");
+                        int ok = 0, fail = 0; bool reboot = false;
+                        for (int i = 0; i < sel.Count; i++)
+                        {
+                            DriverPkg d = sel[i];
+                            string cmd = "pnputil /delete-driver " + d.Published
+                                + " /uninstall" + (useForce ? " /force" : "");
+                            string outText;
+                            int code = Runner.Run(cmd, out outText, 180);
+                            bool success = code == 0 || code == 3010;
+                            if (code == 3010) reboot = true;
+                            if (success) ok++; else fail++;
+                            sb.AppendLine((success ? "成功 " : "失败（退出码 " + code + "）")
+                                + d.Original + "（" + d.Provider + "，" + d.Published + "）");
+                            if (!string.IsNullOrEmpty(outText))
+                                sb.AppendLine("  " + outText.Replace("\r\n", "\n").Replace("\n", "\r\n  "));
+                            Logger.Log("驱动卸载" + (success ? "成功 " : "失败 ")
+                                + d.Published + " " + d.Original + " 退出码 " + code);
+                            int done = i + 1;
+                            string snap = sb.ToString();
+                            try
+                            {
+                                f.BeginInvoke((MethodInvoker)delegate
+                                {
+                                    status.Text = "卸载中 " + done + " / " + sel.Count
+                                        + "（成功 " + ok + "，失败 " + fail + "）";
+                                    log.Text = snap;
+                                    log.SelectionStart = log.Text.Length;
+                                    log.ScrollToCaret();
+                                });
+                            }
+                            catch { }
+                        }
+                        string summary = "驱动卸载完成：成功 " + ok + " 个，失败 " + fail
+                            + " 个，共 " + sel.Count + " 个。"
+                            + (reboot ? "有驱动需要重启后完全移除。" : "")
+                            + (fail > 0 ? "失败多为驱动正在使用，可关掉相关设备/程序后重试，或勾选强制删除。" : "");
+                        sb.AppendLine();
+                        sb.AppendLine(summary);
+                        Logger.Log("驱动卸载结果 " + summary);
+                        string finalText = sb.ToString();
+                        try
+                        {
+                            f.BeginInvoke((MethodInvoker)delegate
+                            {
+                                log.Text = finalText;
+                                log.SelectionStart = log.Text.Length;
+                                log.ScrollToCaret();
+                                status.Text = summary;
+                                mainStatus.Text = summary;
+                                mainOutput.Text = finalText;
+                                busy = false; setBusy();
+                                doRefresh();
+                            });
+                        }
+                        catch { }
+                    });
+                    th.IsBackground = true; th.Start();
+                };
+
+                MintTheme.Apply(f);
+                layout();
+                f.Shown += delegate { doRefresh(); };
+                f.ShowDialog(this);
+            }
         }
 
         // ---------- 垃圾清理（扫描后确认） ----------
