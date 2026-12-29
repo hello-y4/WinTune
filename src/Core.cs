@@ -427,7 +427,11 @@ namespace WinTune
         //  rest at default/absent (Settings writes only a subset).
         public static string State(TuneItem t)
         {
-            if (t.Entries.Count == 0) return "可执行";
+            if (t.Entries.Count == 0)
+            {
+                string probed = CmdState.State(t);
+                return probed ?? "可执行";
+            }
             int opt = 0, def = 0, other = 0, unknown = 0;
             foreach (RegEntry e in t.Entries)
             {
@@ -1063,6 +1067,657 @@ namespace WinTune
         }
     }
 
+    // ===== 状态型命令项检测 =====
+    // 纯命令项若有可读的当前状态（netsh show / 注册表 / WMI / 服务），
+    // TuneItem.StateProbe 指向这里的探测键，状态显示已优化/默认/自定义，
+    // 应用后回读验证。无探测键的为一次性动作（清理/重启服务/清除凭据
+    // 等），保留「勾选执行（一次性）」，不伪装已优化。
+    // netsh/WMI/PowerShell 探测带短缓存：列表重建与计数会反复问状态，
+    // 不能每次都起进程；应用命令后 Invalidate 强制回读最新值。
+    public static class CmdState
+    {
+        static readonly object Gate = new object();
+        static readonly Dictionary<string, string> Cache = new Dictionary<string, string>();
+        static readonly Dictionary<string, DateTime> CacheAt = new Dictionary<string, DateTime>();
+
+        public static void Invalidate()
+        {
+            lock (Gate) { Cache.Clear(); CacheAt.Clear(); }
+        }
+
+        static string Cached(string key, int ttlSec, Func<string> fetch)
+        {
+            lock (Gate)
+            {
+                string v; DateTime at;
+                if (Cache.TryGetValue(key, out v) && CacheAt.TryGetValue(key, out at)
+                    && (DateTime.Now - at).TotalSeconds < ttlSec)
+                    return v;
+                string fresh = null;
+                try { fresh = fetch(); } catch { fresh = null; }
+                Cache[key] = fresh;
+                CacheAt[key] = DateTime.Now;
+                return fresh;
+            }
+        }
+
+        static string RunOut(string command, int timeoutSec)
+        {
+            string output;
+            Runner.Run(command, out output, timeoutSec);
+            return output ?? "";
+        }
+
+        // 已优化 / 默认 / 自定义；null = 无探测或探测失败（回退勾选执行）
+        public static string State(TuneItem t)
+        {
+            if (t == null || string.IsNullOrEmpty(t.StateProbe)) return null;
+            try { return ProbeState(t.StateProbe); }
+            catch { return null; }
+        }
+
+        // 当前原始值说明（详情页/验证明细用），null = 读不到
+        public static string Detail(TuneItem t)
+        {
+            if (t == null || string.IsNullOrEmpty(t.StateProbe)) return null;
+            try { return ProbeDetail(t.StateProbe); }
+            catch { return null; }
+        }
+
+        static string ProbeState(string probe)
+        {
+            string[] p = probe.Split(':');
+            switch (p[0])
+            {
+                case "net_autotuning":
+                    return MapValue(NetshGlobalValue(new string[] {
+                        "Receive Window Auto-Tuning Level", "接收窗口自动调谐级别", "接收窗口自动调整级别" }),
+                        "normal", "disabled");
+                case "net_ecn":
+                    return MapValue(NetshGlobalValue(new string[] { "ECN Capability", "ECN 功能" }),
+                        "enabled", "disabled,default");
+                case "net_rss":
+                    return MapValue(NetshGlobalValue(new string[] {
+                        "Receive-Side Scaling State", "接收端缩放状态" }),
+                        "enabled", "disabled");
+                case "net_rsc_off":
+                    return MapValue(NetshGlobalValue(new string[] {
+                        "Receive Segment Coalescing State", "接收段合并状态" }),
+                        "disabled", "enabled");
+                case "net_congestion":
+                    return MapValue(CongestionProvider(), p[1], "default,newreno,ctcp");
+                case "net_nagle": return NagleState();
+                case "net_netbios_off": return NetbiosState();
+                case "dns": return DnsState(p[1]);
+                case "proxy_off":
+                    {
+                        string v = Reg.Read(new RegEntry("HKCU",
+                            @"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                            "ProxyEnable", "DWORD", "0", "1"));
+                        if (v == null || v == "0") return "已优化";
+                        if (v == "1") return "默认";
+                        return "自定义";
+                    }
+                case "feature": return FeatureState(p[1], p[2] == "on");
+                case "firewall": return FirewallState(p[1] == "on");
+                case "fwgroup": return FwGroupState(p[1]);
+                case "guest_off": return GuestState();
+                case "lockout": return LockoutState();
+                case "bitlocker_decrypt": return BitlockerState();
+                case "restore_point_off": return RestorePointState();
+                case "homegroup_off":
+                    return ServicesStartState(new string[] { "HomeGroupListener", "HomeGroupProvider" }, 4);
+                case "cmd_context_menu": return CmdContextMenuState();
+                case "reserved_storage_off":
+                    {
+                        string v = Reg.Read(new RegEntry("HKLM",
+                            @"SOFTWARE\Microsoft\Windows\CurrentVersion\ReserveManager",
+                            "ShippedWithReserves", "DWORD", "0", "1"));
+                        if (v == "0") return "已优化";
+                        if (v == null || v == "1") return "默认";
+                        return "自定义";
+                    }
+                case "onedrive_removed": return OneDriveState();
+                case "hibernate_off":
+                    {
+                        string v = Reg.Read(new RegEntry("HKLM",
+                            @"SYSTEM\CurrentControlSet\Control\Power",
+                            "HibernateEnabled", "DWORD", "0", "1"));
+                        if (v == "0") return "已优化";
+                        if (v == null || v == "1") return "默认";
+                        return "自定义";
+                    }
+                case "defrag_schedule_off": return DefragScheduleState();
+                case "trim_on": return TrimState();
+                case "lan_profile_private": return LanProfileState();
+                case "svc_auto": return SvcAutoState(p[1]);
+                case "svc_stop": return SvcStopState(p[1]);
+                case "smb2_on":
+                    {
+                        string v = Reg.Read(new RegEntry("HKLM",
+                            @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters",
+                            "SMB2", "DWORD", "1", null));
+                        if (v == null || v == "1") return "已优化";
+                        if (v == "0") return "默认";
+                        return "自定义";
+                    }
+                case "org_policy": return OrgPolicy.ResidualCount("policy") == 0 ? "已优化" : "默认";
+                case "org_edge": return OrgPolicy.ResidualCount("edge") == 0 ? "已优化" : "默认";
+                case "org_mdm": return OrgPolicy.ResidualCount("mdm") == 0 ? "已优化" : "默认";
+                case "org_gpo": return OrgPolicy.ResidualCount("gpo") == 0 ? "已优化" : "默认";
+            }
+            return null;
+        }
+
+        static string ProbeDetail(string probe)
+        {
+            string[] p = probe.Split(':');
+            switch (p[0])
+            {
+                case "net_autotuning": return "autotuninglevel = " + Show(NetshGlobalValue(new string[] {
+                    "Receive Window Auto-Tuning Level", "接收窗口自动调谐级别", "接收窗口自动调整级别" }));
+                case "net_ecn": return "ecncapability = " + Show(NetshGlobalValue(new string[] { "ECN Capability", "ECN 功能" }));
+                case "net_rss": return "rss = " + Show(NetshGlobalValue(new string[] {
+                    "Receive-Side Scaling State", "接收端缩放状态" }));
+                case "net_rsc_off": return "rsc = " + Show(NetshGlobalValue(new string[] {
+                    "Receive Segment Coalescing State", "接收段合并状态" }));
+                case "net_congestion": return "congestionprovider (internet) = " + Show(CongestionProvider());
+                case "feature": return p[1] + " 功能状态 = " + Show(FeatureInstallState(p[1]));
+                case "org_policy": return "残留策略根/限制值 " + OrgPolicy.ResidualCount("policy") + " 处";
+                case "org_edge": return "残留 Edge 策略键 " + OrgPolicy.ResidualCount("edge") + " 处";
+                case "org_mdm": return "残留 MDM 登记/键 " + OrgPolicy.ResidualCount("mdm") + " 处";
+                case "org_gpo": return "Registry.pol 文件 " + OrgPolicy.ResidualCount("gpo") + " 个";
+                default:
+                    string s = ProbeState(probe);
+                    return s == null ? null : "当前状态 = " + s;
+            }
+        }
+        static string Show(string v) { return string.IsNullOrEmpty(v) ? "（读不到）" : v; }
+
+        // value == optimized -> 已优化；value in defaults -> 默认；
+        // 其它已知值 -> 自定义；读不到 -> null
+        static string MapValue(string value, string optimized, string defaults)
+        {
+            if (string.IsNullOrEmpty(value)) return null;
+            if (value == optimized) return "已优化";
+            foreach (string d in defaults.Split(','))
+                if (value == d) return "默认";
+            return "自定义";
+        }
+
+        // ---- netsh ----
+        static string NetshGlobal()
+        {
+            return Cached("netsh-global", 10, delegate
+            { return RunOut("netsh.exe interface tcp show global", 15); });
+        }
+        static string NetshGlobalValue(string[] labels)
+        {
+            return ParseLabel(NetshGlobal(), labels);
+        }
+        static string CongestionProvider()
+        {
+            string output = Cached("netsh-supplemental", 10, delegate
+            { return RunOut("netsh.exe interface tcp show supplemental", 15); });
+            if (string.IsNullOrEmpty(output)) return null;
+            string template = "", provider = null, only = null;
+            foreach (string raw in output.Split('\n'))
+            {
+                string label, value;
+                if (!SplitLabel(raw, out label, out value)) continue;
+                if (label == "template" || label == "模板") template = value;
+                else if (label == "congestion control provider" || label == "拥塞控制提供程序")
+                {
+                    only = value;
+                    if (template == "internet") provider = value;
+                }
+            }
+            return provider ?? only;
+        }
+        static string ParseLabel(string output, string[] labels)
+        {
+            if (string.IsNullOrEmpty(output)) return null;
+            foreach (string raw in output.Split('\n'))
+            {
+                string label, value;
+                if (!SplitLabel(raw, out label, out value)) continue;
+                foreach (string want in labels)
+                    if (string.Equals(label, want, StringComparison.OrdinalIgnoreCase))
+                        return NormalizeValue(value);
+            }
+            return null;
+        }
+        static bool SplitLabel(string line, out string label, out string value)
+        {
+            label = null; value = null;
+            int i = line.IndexOf(':');
+            int j = line.IndexOf('：');
+            if (i < 0 || (j >= 0 && j < i)) i = j;
+            if (i <= 0) return false;
+            label = line.Substring(0, i).Trim().ToLowerInvariant();
+            value = NormalizeValue(line.Substring(i + 1));
+            return label.Length > 0 && value.Length > 0;
+        }
+        static string NormalizeValue(string v)
+        {
+            v = (v ?? "").Trim().ToLowerInvariant();
+            if (v == "已启用" || v == "启用" || v == "yes" || v == "是" || v == "on" || v == "开") return "enabled";
+            if (v == "已禁用" || v == "禁用" || v == "no" || v == "否" || v == "off" || v == "关") return "disabled";
+            return v.Replace(" ", "");
+        }
+
+        // ---- 网卡注册表（Nagle / NetBIOS / DNS）----
+        static List<RegistryKey> TcpipInterfaces(bool activeOnly)
+        {
+            List<RegistryKey> list = new List<RegistryKey>();
+            List<RegistryKey> all = new List<RegistryKey>();
+            using (RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,
+                Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Registry32))
+            using (RegistryKey root = baseKey.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces", false))
+            {
+                if (root == null) return list;
+                foreach (string name in root.GetSubKeyNames())
+                {
+                    RegistryKey k = root.OpenSubKey(name, false);
+                    if (k == null) continue;
+                    all.Add(k);
+                    if (HasIp(k)) list.Add(k);
+                }
+            }
+            if (activeOnly && list.Count > 0)
+            {
+                foreach (RegistryKey k in all) if (!list.Contains(k)) k.Close();
+                return list;
+            }
+            return all;
+        }
+        static bool HasIp(RegistryKey k)
+        {
+            try
+            {
+                object ip = k.GetValue("IPAddress");
+                string[] arr = ip as string[];
+                if (arr != null)
+                    foreach (string s in arr)
+                        if (!string.IsNullOrEmpty(s) && s != "0.0.0.0") return true;
+                string dhcp = Convert.ToString(k.GetValue("DhcpIPAddress"));
+                return !string.IsNullOrEmpty(dhcp) && dhcp != "0.0.0.0";
+            }
+            catch { return false; }
+        }
+        static int? DwordOf(RegistryKey k, string name)
+        {
+            object v = k.GetValue(name);
+            if (v == null) return null;
+            try { return Convert.ToInt32(v); } catch { return null; }
+        }
+
+        static string NagleState()
+        {
+            List<RegistryKey> ifs = TcpipInterfaces(true);
+            try
+            {
+                if (ifs.Count == 0) return null;
+                int opt = 0, untouched = 0, other = 0;
+                foreach (RegistryKey k in ifs)
+                {
+                    int? ack = DwordOf(k, "TcpAckFrequency");
+                    int? delay = DwordOf(k, "TCPNoDelay");
+                    if (ack == 1 && delay == 1) opt++;
+                    else if (ack == null && delay == null) untouched++;
+                    else other++;
+                }
+                if (opt > 0 && other == 0 && untouched == 0) return "已优化";
+                if (opt == 0 && other == 0) return "默认";
+                return "自定义";
+            }
+            finally { foreach (RegistryKey k in ifs) k.Close(); }
+        }
+
+        static string NetbiosState()
+        {
+            int disabled = 0, dhcp = 0, enabled = 0, total = 0;
+            using (RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,
+                Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Registry32))
+            using (RegistryKey root = baseKey.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces", false))
+            {
+                if (root == null) return null;
+                foreach (string name in root.GetSubKeyNames())
+                {
+                    using (RegistryKey k = root.OpenSubKey(name, false))
+                    {
+                        if (k == null) continue;
+                        int? v = DwordOf(k, "NetbiosOptions");
+                        total++;
+                        if (v == 2) disabled++;
+                        else if (v == 1) enabled++;
+                        else dhcp++; // 0 或缺失 = DHCP 默认
+                    }
+                }
+            }
+            if (total == 0) return null;
+            if (disabled == total) return "已优化";
+            if (disabled == 0 && enabled == 0) return "默认";
+            if (disabled == 0) return "默认"; // 全部显式启用：未优化
+            return "自定义";
+        }
+
+        static string DnsState(string preset)
+        {
+            string[] target = preset == "ali"
+                ? new string[] { "223.5.5.5", "223.6.6.6" }
+                : new string[] { "114.114.114.114", "114.114.115.115" };
+            string[] otherPreset = preset == "ali"
+                ? new string[] { "114.114.114.114", "114.114.115.115" }
+                : new string[] { "223.5.5.5", "223.6.6.6" };
+            List<RegistryKey> ifs = TcpipInterfaces(true);
+            try
+            {
+                if (ifs.Count == 0) return null;
+                int statik = 0, matchTarget = 0, matchOther = 0;
+                foreach (RegistryKey k in ifs)
+                {
+                    string ns = Convert.ToString(k.GetValue("NameServer"));
+                    if (string.IsNullOrEmpty(ns) || ns.Trim().Length == 0) continue;
+                    statik++;
+                    string[] parts = ns.Split(new char[] { ',', ' ', ';' },
+                        StringSplitOptions.RemoveEmptyEntries);
+                    if (SameSet(parts, target)) matchTarget++;
+                    else if (SameSet(parts, otherPreset)) matchOther++;
+                }
+                if (statik == 0) return "默认"; // 自动获取
+                if (matchTarget == statik) return "已优化";
+                if (matchOther == statik) return "默认"; // 另一预设
+                return "自定义";
+            }
+            finally { foreach (RegistryKey k in ifs) k.Close(); }
+        }
+        static bool SameSet(string[] a, string[] b)
+        {
+            if (a.Length != b.Length) return false;
+            foreach (string x in a)
+            {
+                bool found = false;
+                foreach (string y in b) if (x.Trim() == y) found = true;
+                if (!found) return false;
+            }
+            return true;
+        }
+
+        // ---- Windows 可选功能（WMI，缓存）----
+        static string FeatureInstallState(string feature)
+        {
+            return Cached("feature:" + feature, 60, delegate
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    "SELECT InstallState FROM Win32_OptionalFeature WHERE Name='" + feature + "'"))
+                {
+                    foreach (ManagementObject mo in searcher.Get())
+                    {
+                        int state = Convert.ToInt32(mo["InstallState"]);
+                        // 1=Enabled 2=Disabled 3=Absent
+                        return state == 1 ? "enabled" : (state == 2 ? "disabled" : "absent");
+                    }
+                }
+                return null;
+            });
+        }
+        static string FeatureState(string feature, bool wantOn)
+        {
+            string s = FeatureInstallState(feature);
+            if (s == null) return null;
+            if (wantOn) return s == "enabled" ? "已优化" : "默认";
+            // 关闭类：已禁用或功能不存在都算已优化
+            return s == "enabled" ? "默认" : "已优化";
+        }
+
+        // ---- 防火墙 ----
+        static string FirewallState(bool wantOn)
+        {
+            string output = Cached("fw-allprofiles", 10, delegate
+            { return RunOut("netsh.exe advfirewall show allprofiles state", 15); });
+            if (string.IsNullOrEmpty(output)) return null;
+            int on = 0, off = 0;
+            foreach (string raw in output.Split('\n'))
+            {
+                // advfirewall show 输出是「State   ON」空格分隔、无冒号
+                System.Text.RegularExpressions.Match m =
+                    System.Text.RegularExpressions.Regex.Match(raw.Trim(),
+                        @"^(State|状态)\s*[:：]?\s+(\S+)$",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (!m.Success) continue;
+                string value = NormalizeValue(m.Groups[2].Value);
+                if (value == "enabled") on++;
+                else if (value == "disabled") off++;
+            }
+            if (on == 0 && off == 0) return null;
+            bool allOn = off == 0, allOff = on == 0;
+            if (wantOn) return allOn ? "已优化" : (allOff ? "默认" : "自定义");
+            return allOff ? "已优化" : (allOn ? "默认" : "自定义");
+        }
+        static string FwGroupState(string group)
+        {
+            string guid = group == "discovery" ? "@FirewallAPI.dll,-32752" : "@FirewallAPI.dll,-28502";
+            string output = Cached("fwgroup:" + group, 10, delegate
+            {
+                return RunOut("netsh.exe advfirewall firewall show rule group=\"" + guid + "\"", 15);
+            });
+            if (string.IsNullOrEmpty(output)) return null;
+            int yes = 0, no = 0;
+            foreach (string raw in output.Split('\n'))
+            {
+                string label, value;
+                if (!SplitLabel(raw, out label, out value)) continue;
+                if (label != "enabled" && label != "已启用") continue;
+                if (value == "enabled") yes++;
+                else if (value == "disabled") no++;
+            }
+            if (yes == 0 && no == 0) return null;
+            if (no == 0) return "已优化";
+            if (yes == 0) return "默认";
+            return "自定义";
+        }
+
+        // ---- 账户 / 策略命令 ----
+        static string GuestState()
+        {
+            string v = Cached("guest", 30, delegate
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    "SELECT SID,Disabled FROM Win32_UserAccount WHERE LocalAccount=true"))
+                {
+                    foreach (ManagementObject mo in searcher.Get())
+                    {
+                        string sid = Convert.ToString(mo["SID"]);
+                        if (sid.EndsWith("-501"))
+                            return Convert.ToBoolean(mo["Disabled"]) ? "disabled" : "enabled";
+                    }
+                }
+                return null;
+            });
+            if (v == null) return null;
+            return v == "disabled" ? "已优化" : "默认";
+        }
+        static string LockoutState()
+        {
+            string output = Cached("net-accounts", 30, delegate
+            { return RunOut("net.exe accounts", 15); });
+            if (string.IsNullOrEmpty(output)) return null;
+            string threshold = ParseLabel(output, new string[] { "Lockout threshold", "锁定阈值" });
+            string duration = ParseLabel(output, new string[] { "Lockout duration (minutes)", "锁定持续时间 (分钟)", "锁定持续时间（分钟）" });
+            if (threshold == null) return null;
+            if (threshold == "5" && duration == "15") return "已优化";
+            if (threshold == "never" || threshold == "从不" || threshold == "0") return "默认";
+            return "自定义";
+        }
+        static string BitlockerState()
+        {
+            string drive = Path.GetPathRoot(Environment.SystemDirectory);
+            if (string.IsNullOrEmpty(drive)) drive = "C:\\";
+            string output = Cached("bitlocker", 30, delegate
+            { return RunOut("manage-bde.exe -status " + drive.TrimEnd('\\'), 20); });
+            if (string.IsNullOrEmpty(output)) return null;
+            string lower = output.ToLowerInvariant();
+            if (lower.IndexOf("fully decrypted") >= 0 || output.IndexOf("完全解密") >= 0) return "已优化";
+            if (lower.IndexOf("decryption in progress") >= 0 || output.IndexOf("解密进行中") >= 0) return "自定义";
+            if (lower.IndexOf("fully encrypted") >= 0 || output.IndexOf("完全加密") >= 0
+                || lower.IndexOf("encryption in progress") >= 0 || output.IndexOf("加密进行中") >= 0)
+                return "默认";
+            return null;
+        }
+        static string RestorePointState()
+        {
+            string[] paths = new string[] {
+                @"SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore",
+                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore" };
+            foreach (string path in paths)
+            {
+                string v = Reg.Read(new RegEntry("HKLM", path, "DisableSR", "DWORD", "1", "0"));
+                if (v == "1") return "已优化";
+            }
+            return "默认";
+        }
+        static string CmdContextMenuState()
+        {
+            string[] roots = new string[] { @"Directory\shell\cmd", @"Directory\Background\shell\cmd" };
+            int opt = 0, def = 0;
+            foreach (string root in roots)
+            {
+                using (RegistryKey k = Registry.ClassesRoot.OpenSubKey(root, false))
+                {
+                    if (k == null) { def++; continue; }
+                    bool hasExtended = false;
+                    foreach (string n in k.GetValueNames())
+                        if (string.Equals(n, "Extended", StringComparison.OrdinalIgnoreCase)) hasExtended = true;
+                    int? hide = DwordOf(k, "HideBasedOnVelocityId");
+                    if (!hasExtended && hide == 0) opt++;
+                    else if (hasExtended) def++;
+                }
+            }
+            if (opt == roots.Length) return "已优化";
+            if (def == roots.Length) return "默认";
+            return "自定义";
+        }
+        static string OneDriveState()
+        {
+            string policy = Reg.Read(new RegEntry("HKLM",
+                @"SOFTWARE\Policies\Microsoft\Windows\OneDrive",
+                "DisableFileSyncNGSC", "DWORD", "1", "0"));
+            string exe1 = Path.Combine(Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData), @"Microsoft\OneDrive\OneDrive.exe");
+            string exe2 = Path.Combine(Environment.GetFolderPath(
+                Environment.SpecialFolder.ProgramFiles), @"Microsoft OneDrive\OneDrive.exe");
+            bool installed = File.Exists(exe1) || File.Exists(exe2);
+            if (policy == "1" && !installed) return "已优化";
+            if (policy != "1" && installed) return "默认";
+            return "自定义";
+        }
+        static string DefragScheduleState()
+        {
+            string output = Cached("defrag-task", 30, delegate
+            {
+                return RunOut("schtasks.exe /query /tn \"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\" /fo LIST", 15);
+            });
+            if (string.IsNullOrEmpty(output)) return null;
+            string status = ParseLabel(output, new string[] { "Status", "状态" });
+            if (status == null) return null;
+            if (status == "disabled") return "已优化";
+            if (status == "ready" || status == "就绪" || status == "running" || status == "正在运行")
+                return "默认";
+            return "自定义";
+        }
+        static string TrimState()
+        {
+            string output = Cached("trim", 30, delegate
+            { return RunOut("fsutil.exe behavior query DisableDeleteNotify", 15); });
+            if (string.IsNullOrEmpty(output)) return null;
+            // NTFS DisableDeleteNotify = 0 (Disabled) 表示 TRIM 开启
+            System.Text.RegularExpressions.Match m =
+                System.Text.RegularExpressions.Regex.Match(output, @"=\s*([01])\b");
+            if (!m.Success) return null;
+            return m.Groups[1].Value == "0" ? "已优化" : "默认";
+        }
+        static string LanProfileState()
+        {
+            string output = Cached("lan-profile", 15, delegate
+            {
+                return RunOut("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command " +
+                    "\"Get-NetConnectionProfile | ForEach-Object { $_.NetworkCategory }\"", 20);
+            });
+            if (string.IsNullOrEmpty(output)) return null;
+            int priv = 0, pub = 0;
+            foreach (string raw in output.Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line == "Private" || line == "DomainAuthenticated") priv++;
+                else if (line == "Public") pub++;
+            }
+            if (priv == 0 && pub == 0) return null;
+            if (pub == 0) return "已优化";
+            if (priv == 0) return "默认";
+            return "自定义";
+        }
+
+        // ---- 服务（WMI 全表缓存）----
+        // name -> "StartMode|State"，如 "Auto|Running" / "Manual|Stopped"
+        static Dictionary<string, string> Services()
+        {
+            string raw = Cached("services", 15, delegate
+            {
+                StringBuilder sb = new StringBuilder();
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    "SELECT Name,StartMode,State FROM Win32_Service"))
+                {
+                    foreach (ManagementObject mo in searcher.Get())
+                        sb.Append(Convert.ToString(mo["Name"])).Append('|')
+                          .Append(Convert.ToString(mo["StartMode"])).Append('|')
+                          .Append(Convert.ToString(mo["State"])).Append('\n');
+                }
+                return sb.ToString();
+            });
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(raw)) return map;
+            foreach (string line in raw.Split('\n'))
+            {
+                string[] parts = line.Trim().Split('|');
+                if (parts.Length == 3) map[parts[0]] = parts[1] + "|" + parts[2];
+            }
+            return map;
+        }
+        static string SvcAutoState(string svc)
+        {
+            string v;
+            if (!Services().TryGetValue(svc, out v)) return null;
+            if (v == "Auto|Running") return "已优化";
+            if (v.StartsWith("Auto|")) return "自定义"; // 自动但未运行
+            return "默认";
+        }
+        static string SvcStopState(string svc)
+        {
+            string v;
+            if (!Services().TryGetValue(svc, out v)) return null;
+            return v.EndsWith("|Stopped") ? "已优化" : "默认";
+        }
+        static string ServicesStartState(string[] svcs, int wantStart)
+        {
+            int match = 0, exist = 0;
+            foreach (string svc in svcs)
+            {
+                string v = Reg.Read(new RegEntry("HKLM",
+                    @"SYSTEM\CurrentControlSet\Services\" + svc, "Start", "DWORD",
+                    wantStart.ToString(), null));
+                if (v == null) { match++; continue; } // 服务不存在 = 已关闭
+                exist++;
+                if (v == wantStart.ToString()) match++;
+            }
+            if (match == svcs.Length) return "已优化";
+            if (exist > 0 && match == 0) return "默认";
+            return "自定义";
+        }
+    }
+
     // ===== Core 服务层：UI 不直接执行系统修改，统一经此 =====
     public interface ITuneOperation
     {
@@ -1108,6 +1763,7 @@ namespace WinTune
             {
                 string output;
                 int code = Runner.Run(cmd, out output, t.CommandTimeout > 0 ? t.CommandTimeout : 120);
+                CmdState.Invalidate(); // 回读验证/列表刷新读最新状态，不吃缓存
                 if (code != 0) throw new Exception("命令退出码 " + code + " " + output);
             }
         }
@@ -1115,7 +1771,35 @@ namespace WinTune
         public static bool Verify(TuneItem t, bool restoreToDefault, out string detail)
         {
             detail = "";
-            if (t.Entries.Count == 0) { detail = "命令项无回读校验"; return true; }
+            if (t.Entries.Count == 0)
+            {
+                // 状态型命令项回读当前值验证；一次性动作无状态可验。
+                string probed = CmdState.State(t);
+                if (probed == null) { detail = "一次性动作，无回读校验"; return true; }
+                string raw = CmdState.Detail(t);
+                string suffix = raw == null ? "" : "（" + raw + "）";
+                if (!restoreToDefault)
+                {
+                    // 解密/组织清理类：命令成功但状态可能进行中/被系统重建，
+                    // 不因回读未达终态判失败（命令自身已逐项验证/报错）。
+                    if (t.StateProbe == "bitlocker_decrypt" || t.StateProbe.StartsWith("org_"))
+                    { detail = "回读状态为「" + probed + "」" + suffix; return true; }
+                    if (probed == "已优化") { detail = "回读校验通过" + suffix; return true; }
+                    detail = "回读状态为「" + probed + "」，与预期不符" + suffix;
+                    return false;
+                }
+                // 取消优化：恢复命令与优化命令相同（默认即优化值，如
+                // autotuning=normal、RSS=enabled）时状态仍为已优化属正常；
+                // 拥塞控制恢复 default 后系统默认可能就是 cubic；
+                // DNS 恢复自动后 DHCP 也可能下发同一 DNS。
+                bool sameCmd = string.Equals(t.Command, t.CommandRestore,
+                    StringComparison.OrdinalIgnoreCase);
+                if (probed == "默认" || sameCmd
+                    || t.StateProbe.StartsWith("net_congestion") || t.StateProbe.StartsWith("dns:"))
+                { detail = "回读校验通过" + suffix; return true; }
+                detail = "回读状态为「" + probed + "」，与预期不符" + suffix;
+                return false;
+            }
             string after = Reg.State(t);
             string expect = restoreToDefault ? "默认" : "已优化";
             // Restoring an AbsentOptimized item deletes the explicit value;

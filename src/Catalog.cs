@@ -31,6 +31,10 @@ namespace WinTune
         public int MinBuild, MaxBuild; // 0 = no limit
         public string Command, CommandRestore;
         public int CommandTimeout; // seconds, 0 = default 120
+        // Stateful command item: probe key for CmdState detection
+        // (netsh/registry/WMI current value -> 已优化/默认/自定义).
+        // null = one-shot command, no detectable state （勾选执行）.
+        public string StateProbe;
         public bool LaptopOnly, DesktopOnly;
         // Multi-value item where the system Settings switch writes only one
         // of the values (e.g. animation: MinAnimate vs TaskbarAnimations):
@@ -428,7 +432,72 @@ namespace WinTune
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$lines = cmdkey.exe /list; foreach ($line in $lines) { if ($line -match '^\\s*(Target|目标)\\s*[:：]\\s*(.+)$') { $name = $Matches[2].Trim(); if ($name) { & cmdkey.exe ('/delete:' + $name) } } }\"", null));
 
             L.AddRange(Modules.All());
+            // 状态型纯命令项：挂 CmdState 探测键，列表显示已优化/未优化/
+            // 自定义，应用后回读验证。未挂的纯命令项为一次性动作
+            // （清理、重启服务、清除凭据、SFC/DISM 等），显示勾选执行（一次性）。
+            Dictionary<string, string> probes = new Dictionary<string, string>
+            {
+                // 网络优化
+                { "net_nagle", "net_nagle" },
+                { "net_autotuning", "net_autotuning" },
+                { "net_ecn", "net_ecn" },
+                { "net_rss", "net_rss" },
+                { "net_rsc_off", "net_rsc_off" },
+                { "net_netbios_off", "net_netbios_off" },
+                { "net_rdc_off", "feature:MSRDC-Infrastructure:off" },
+                { "net_dns_ali", "dns:ali" },
+                { "net_dns_114", "dns:114" },
+                { "net_congestion_cubic", "net_congestion:cubic" },
+                { "net_congestion_bbr", "net_congestion:bbr" },
+                { "net_proxy_off", "proxy_off" },
+                // 安全管理 / 安全更新
+                { "sec_firewall_on", "firewall:on" },
+                { "sec_firewall_off", "firewall:off" },
+                { "sec_smb1_off", "feature:SMB1Protocol:off" },
+                { "sec_guest_off", "guest_off" },
+                { "sec_lockout", "lockout" },
+                { "sec_bitlocker_decrypt", "bitlocker_decrypt" },
+                // 系统优化
+                { "sys_no_restore_point", "restore_point_off" },
+                { "sys_no_homegroup", "homegroup_off" },
+                { "sys_cmd_context_menu", "cmd_context_menu" },
+                { "sys_no_reserved_storage", "reserved_storage_off" },
+                { "sys_remove_onedrive", "onedrive_removed" },
+                { "power_no_hibernate", "hibernate_off" },
+                // 服务优化中「默认启动类型即优化值、只停服务」的命令项
+                { "svc_bits_manual", "svc_stop:BITS" },
+                { "svc_wuauserv_manual", "svc_stop:wuauserv" },
+                { "svc_wdi_manual", "svc_stop:WdiServiceHost" },
+                { "svc_ssh_agent_manual", "svc_stop:ssh-agent" },
+                { "svc_touch_keyboard_manual", "svc_stop:TabletInputService" },
+                // 共享修复
+                { "lan_profile_private", "lan_profile_private" },
+                { "lan_fw_discovery", "fwgroup:discovery" },
+                { "lan_fw_sharing", "fwgroup:sharing" },
+                { "lan_svc_server", "svc_auto:LanmanServer" },
+                { "lan_svc_workstation", "svc_auto:LanmanWorkstation" },
+                { "lan_svc_nla", "svc_auto:NlaSvc" },
+                { "lan_svc_dnscache", "svc_auto:Dnscache" },
+                { "lan_svc_spooler", "svc_auto:Spooler" },
+                { "lan_smb2", "smb2_on" },
+                { "lan_smb1", "feature:SMB1Protocol:on" },
+                // 磁盘优化
+                { "disk_no_defrag_schedule", "defrag_schedule_off" },
+                { "disk_trim_on", "trim_on" },
+                // 清理组织管理（残留计数，刷新组策略为一次性动作不挂）
+                { "org_clean_policy", "org_policy" },
+                { "org_clean_edge_policy", "org_edge" },
+                { "org_clean_mdm", "org_mdm" },
+                { "org_clean_local_gpo", "org_gpo" },
+            };
+            foreach (TuneItem t in L)
+            {
+                string probe;
+                if (t.Entries.Count == 0 && probes.TryGetValue(t.Id, out probe))
+                    t.StateProbe = probe;
+            }
             return L;
+
         }
     }
 }

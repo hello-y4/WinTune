@@ -354,6 +354,114 @@ namespace WinTune
             return PsCommand(script);
         }
 
+        // 残留计数（状态检测用）：0 = 已清理干净。只数存在与否，
+        // 不深挖 PolicyManager 大树（knobs 电源默认值系统会自动重建）。
+        public static int ResidualCount(string kind)
+        {
+            int n = 0;
+            try
+            {
+                if (kind == "policy")
+                {
+                    foreach (string rel in PolicyRelRoots)
+                    {
+                        if (KeyExists("HKLM", rel)) n++;
+                        if (KeyExists("HKCU", rel)) n++;
+                    }
+                    foreach (string rel in PolicyHklmRoots)
+                        if (KeyExists("HKLM", rel)) n++;
+                    n += CountValues("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", ExplorerPolicyValues);
+                    n += CountValues("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", ExplorerPolicyValues);
+                    n += CountValues("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", SystemPolicyValues);
+                    n += CountValues("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\System", SystemPolicyValues);
+                }
+                else if (kind == "edge")
+                {
+                    foreach (string rel in EdgeRelRoots)
+                    {
+                        if (KeyExists("HKLM", rel)) n++;
+                        if (KeyExists("HKCU", rel)) n++;
+                    }
+                    if (KeyExists("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge")) n++;
+                    if (KeyExists("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate")) n++;
+                }
+                else if (kind == "mdm")
+                {
+                    // 有效登记（有 ProviderID/UPN）才算残留，空 Enrollments 键系统常驻
+                    using (RegistryKey k = Reg.OpenKey("HKLM", @"SOFTWARE\Microsoft\Enrollments", false))
+                    {
+                        if (k != null)
+                            foreach (string sub in k.GetSubKeyNames())
+                                using (RegistryKey sk = k.OpenSubKey(sub, false))
+                                {
+                                    if (sk == null) continue;
+                                    if (Convert.ToString(sk.GetValue("ProviderID")).Length > 0
+                                        || Convert.ToString(sk.GetValue("UPN")).Length > 0) n++;
+                                }
+                    }
+                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\Provisioning\OMADM")) n++;
+                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\Provisioning\SyncML")) n++;
+                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\EnterpriseResourceManager")) n++;
+                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\DMClient")) n++;
+                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\WorkplaceJoin")) n++;
+                    // PolicyManager 只看 current 下除 knobs 外的策略区
+                    using (RegistryKey k = Reg.OpenKey("HKLM",
+                        @"SOFTWARE\Microsoft\PolicyManager\current\device", false))
+                    {
+                        if (k != null)
+                            foreach (string sub in k.GetSubKeyNames())
+                                if (!string.Equals(sub, "knobs", StringComparison.OrdinalIgnoreCase)) n++;
+                    }
+                    using (RegistryKey k = Reg.OpenKey("HKLM",
+                        @"SOFTWARE\Microsoft\PolicyManager\current\user", false))
+                    {
+                        if (k != null) n += k.GetSubKeyNames().Length;
+                    }
+                }
+                else if (kind == "gpo")
+                {
+                    string root = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                    foreach (string dir in new string[] { "GroupPolicy", "GroupPolicyUsers" })
+                    {
+                        string full = Path.Combine(root, dir);
+                        if (!Directory.Exists(full)) continue;
+                        foreach (string f in Directory.GetFiles(full, "Registry.pol",
+                            SearchOption.AllDirectories))
+                        {
+                            try { if (new FileInfo(f).Length > 8) n++; } catch { n++; }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return n;
+        }
+        static bool KeyExists(string hive, string path)
+        {
+            try
+            {
+                using (RegistryKey k = Reg.OpenKey(hive, path, false))
+                    return k != null;
+            }
+            catch { return false; }
+        }
+        static int CountValues(string hive, string path, string[] names)
+        {
+            int n = 0;
+            try
+            {
+                using (RegistryKey k = Reg.OpenKey(hive, path, false))
+                {
+                    if (k == null) return 0;
+                    HashSet<string> present = new HashSet<string>(
+                        k.GetValueNames(), StringComparer.OrdinalIgnoreCase);
+                    foreach (string name in names) if (present.Contains(name)) n++;
+                }
+            }
+            catch { }
+            return n;
+        }
+
         // ================= 检测残留策略 =================
 
         static string FormatValue(object v)

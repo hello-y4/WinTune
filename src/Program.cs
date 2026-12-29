@@ -903,7 +903,7 @@ namespace WinTune
         {
             if (state == "已优化") return "已优化";
             if (state == "默认") return "未优化";
-            if (state == "可执行") return "勾选执行";
+            if (state == "可执行") return "勾选执行（一次性）";
             return state;
         }
 
@@ -984,7 +984,9 @@ namespace WinTune
                     string state = applicable ? Reg.State(t) : "不适用";
                     ListViewItem li = new ListViewItem(t.Name);
                     li.SubItems.Add(applicable ? DisplayState(state) : "不适用（" + reason + "）");
-                    li.SubItems.Add(t.Description);
+                    li.SubItems.Add(t.Entries.Count == 0 && t.StateProbe == null
+                        && t.Description.IndexOf("一次性") < 0
+                        ? t.Description + "（一次性动作）" : t.Description);
                     string catName = globalSearch ? t.Module + " / " + CleanCategory(t) : CleanCategory(t);
                     ListViewGroup grp = null;
                     foreach (ListViewGroup g in list.Groups) if (g.Header == catName) { grp = g; break; }
@@ -1141,10 +1143,10 @@ namespace WinTune
                 bool rec = t.Risk == RiskLevel.Safe
                     || (t.Presets != null && ("," + t.Presets + ",").IndexOf(",conservative,") >= 0);
                 if (t.Risk == RiskLevel.Caution) rec = false;
-                // 不可逆项、纯命令一次性项（含安全更新页的修复命令）不算推荐优化
+                // 不可逆项、一次性动作不算推荐优化；状态型命令项
+                // （有探测）与注册表项一样可推荐
                 if (t.Irreversible) rec = false;
-                if (t.Entries.Count == 0) rec = false;
-                if (t.Entries.Count == 0 && t.Module == "安全更新") rec = false;
+                if (t.Entries.Count == 0 && t.StateProbe == null) rec = false;
                 // only check recommended items; never uncheck others,
                 // otherwise Apply would restore items the user already optimized
                 if (rec)
@@ -1203,11 +1205,25 @@ namespace WinTune
                 if (t.Module != currentModule
                     && !(GlobalSearchActive() && SearchMatches(t, searchBox.Text.Trim()))) continue;
                 doneKeys.Add(kv.Key);
+                if (t.Entries.Count == 0 && t.StateProbe == null)
+                {
+                    if (kv.Value) toOptimize.Add(t); // 一次性动作：勾选 = 执行
+                    // 开关型一次性项本次已执行过：取消勾选执行恢复命令
+                    else if (t.CommandRestore != null && appliedCommandIds.Contains(t.Id))
+                        toRestore.Add(t);
+                    continue;
+                }
                 if (t.Entries.Count == 0)
                 {
-                    if (kv.Value) toOptimize.Add(t); // command item: checked = execute
-                    // 开关型命令项本次已执行过：取消勾选执行恢复命令（如碎片整理计划）
-                    else if (t.CommandRestore != null && appliedCommandIds.Contains(t.Id))
+                    // 状态型命令项与注册表项一致：勾选且未优化才执行，
+                    // 取消勾选且已优化才恢复（恢复命令与优化命令相同
+                    // 或无恢复命令时取消勾选不执行，如 autotuning=normal、
+                    // 组织清理不可逆）。
+                    bool probedOptimized = Reg.State(t) == "已优化";
+                    if (kv.Value && !probedOptimized) toOptimize.Add(t);
+                    if (!kv.Value && probedOptimized && t.CommandRestore != null
+                        && !string.Equals(t.Command, t.CommandRestore,
+                            StringComparison.OrdinalIgnoreCase))
                         toRestore.Add(t);
                     continue;
                 }
@@ -1295,7 +1311,7 @@ namespace WinTune
                 if (t.Module != currentModule) continue;
                 string reason;
                 if (!Reg.Applicable(t, out reason)) continue;
-                if (t.Risk == RiskLevel.Safe && t.Entries.Count > 0 && Reg.State(t) != "已优化")
+                if (t.Risk == RiskLevel.Safe && (t.Entries.Count > 0 || t.StateProbe != null) && Reg.State(t) != "已优化")
                     items.Add(t);
             }
             if (items.Count == 0) { MessageBox.Show("安全项都已开启。", "WinTune"); return; }
@@ -1308,7 +1324,9 @@ namespace WinTune
             foreach (TuneItem t in allItems)
             {
                 if (t.Module != currentModule) continue;
-                if (t.Entries.Count > 0 && Reg.State(t) == "已优化") items.Add(t);
+                if ((t.Entries.Count > 0 || (t.StateProbe != null && t.CommandRestore != null
+                        && !string.Equals(t.Command, t.CommandRestore, StringComparison.OrdinalIgnoreCase)))
+                    && Reg.State(t) == "已优化") items.Add(t);
             }
             if (items.Count == 0) { MessageBox.Show("本模块没有已开启的项目。", "WinTune"); return; }
             ApplyItems(items, true, true);
@@ -1318,7 +1336,7 @@ namespace WinTune
         {
             checkedIds.Clear();
             foreach (TuneItem t in allItems)
-                if (t.Entries.Count > 0 && Reg.State(t) == "已优化") checkedIds.Add(t.Id);
+                if ((t.Entries.Count > 0 || t.StateProbe != null) && Reg.State(t) == "已优化") checkedIds.Add(t.Id);
             if (checkedIds.Count == 0) { MessageBox.Show("当前没有已开启的项目可保存。", "WinTune"); return; }
             using (SaveFileDialog d = new SaveFileDialog())
             {
@@ -1357,7 +1375,8 @@ namespace WinTune
                     foreach (string id in checkedIds)
                     {
                         TuneItem t;
-                        if (byId.TryGetValue(id, out t) && Reg.State(t) != "已优化") items.Add(t);
+                        if (byId.TryGetValue(id, out t) && (t.Entries.Count > 0 || t.StateProbe != null)
+                            && Reg.State(t) != "已优化") items.Add(t);
                     }
                     if (items.Count == 0) { MessageBox.Show("配置项目都已开启。", "WinTune"); return; }
                     StringBuilder pv = new StringBuilder();
@@ -1390,11 +1409,15 @@ namespace WinTune
             sb.AppendLine(t.Name);
             sb.AppendLine();
             sb.AppendLine("分类：" + t.Category + "　风险：" + t.RiskText + "　适用：" + t.OsText + "　生效：" + t.EffectText);
-            sb.AppendLine("当前状态：" + Reg.State(t));
+            sb.AppendLine("当前状态：" + DisplayState(Reg.State(t)));
+            string probeDetail = CmdState.Detail(t);
+            if (probeDetail != null) sb.AppendLine("检测当前值：" + probeDetail);
+            else if (t.Entries.Count == 0)
+                sb.AppendLine("一次性动作：勾选后点「应用」执行一次，无持续状态可检测。");
             sb.AppendLine();
             sb.AppendLine(t.Description);
             sb.AppendLine();
-            sb.AppendLine("注册表明细（优化值 / 默认值）：");
+            if (t.Entries.Count > 0) sb.AppendLine("注册表明细（优化值 / 默认值）：");
             foreach (RegEntry e in t.Entries)
             {
                 string cur = null;
@@ -1545,7 +1568,7 @@ namespace WinTune
                             throw new Exception(detail);
                         result = t.Irreversible && !restoreToDefault ? "成功（不可逆，无回滚）" : "成功"; ok++;
                         if (succeededIds != null) succeededIds.Add(t.Id);
-                        if (t.Entries.Count == 0 && t.CommandRestore != null)
+                        if (t.Entries.Count == 0 && t.StateProbe == null && t.CommandRestore != null)
                         {
                             if (restoreToDefault) appliedCommandIds.Remove(t.Id);
                             else appliedCommandIds.Add(t.Id);
