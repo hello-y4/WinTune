@@ -1223,6 +1223,7 @@ namespace WinTune
                     "Receive Segment Coalescing State", "接收段合并状态" }));
                 case "net_congestion": return "congestionprovider (internet) = " + Show(CongestionProvider());
                 case "feature": return p[1] + " 功能状态 = " + Show(FeatureInstallState(p[1]));
+                case "fwgroup": return "规则组已启用 " + Show(FwGroupCounts(p[1])) + " 条";
                 case "org_policy": return "残留策略根/限制值 " + OrgPolicy.ResidualCount("policy") + " 处";
                 case "org_edge": return "残留 Edge 策略键 " + OrgPolicy.ResidualCount("edge") + " 处";
                 case "org_mdm": return "残留 MDM 登记/键 " + OrgPolicy.ResidualCount("mdm") + " 处";
@@ -1497,25 +1498,62 @@ namespace WinTune
             if (wantOn) return allOn ? "已优化" : (allOff ? "默认" : "自定义");
             return allOff ? "已优化" : (allOn ? "默认" : "自定义");
         }
-        static string FwGroupState(string group)
+        // netsh show rule 不接受 group= 参数（只有 set rule 支持），
+        // 旧探测恒返回空、回退「勾选执行（一次性）」。改走防火墙
+        // COM 接口 HNetCfg.FwPolicy2：按 Grouping 资源串匹配规则组，
+        // 数 Enabled。全部启用=已优化，部分=自定义，未启用=默认。
+        static string FwGroupCounts(string group)
         {
             string guid = group == "discovery" ? "@FirewallAPI.dll,-32752" : "@FirewallAPI.dll,-28502";
-            string output = Cached("fwgroup:" + group, 10, delegate
+            return Cached("fwgroup:" + group, 10, delegate
             {
-                return RunOut("netsh.exe advfirewall firewall show rule group=\"" + guid + "\"", 15);
+                int yes = 0, no = 0;
+                Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+                if (policyType == null) return null;
+                object policy = Activator.CreateInstance(policyType);
+                try
+                {
+                    object rules = policyType.InvokeMember("Rules",
+                        System.Reflection.BindingFlags.GetProperty, null, policy, null);
+                    System.Collections.IEnumerable list = rules as System.Collections.IEnumerable;
+                    if (list == null) return null;
+                    foreach (object rule in list)
+                    {
+                        try
+                        {
+                            Type rt = rule.GetType();
+                            string grouping = Convert.ToString(rt.InvokeMember("Grouping",
+                                System.Reflection.BindingFlags.GetProperty, null, rule, null));
+                            if (!string.Equals(grouping, guid, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            bool enabled = Convert.ToBoolean(rt.InvokeMember("Enabled",
+                                System.Reflection.BindingFlags.GetProperty, null, rule, null));
+                            if (enabled) yes++; else no++;
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (rule != null && System.Runtime.InteropServices.Marshal.IsComObject(rule))
+                                System.Runtime.InteropServices.Marshal.ReleaseComObject(rule);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (System.Runtime.InteropServices.Marshal.IsComObject(policy))
+                        System.Runtime.InteropServices.Marshal.ReleaseComObject(policy);
+                }
+                if (yes == 0 && no == 0) return null;
+                return yes + "/" + (yes + no);
             });
-            if (string.IsNullOrEmpty(output)) return null;
-            int yes = 0, no = 0;
-            foreach (string raw in output.Split('\n'))
-            {
-                string label, value;
-                if (!SplitLabel(raw, out label, out value)) continue;
-                if (label != "enabled" && label != "已启用") continue;
-                if (value == "enabled") yes++;
-                else if (value == "disabled") no++;
-            }
-            if (yes == 0 && no == 0) return null;
-            if (no == 0) return "已优化";
+        }
+        static string FwGroupState(string group)
+        {
+            string counts = FwGroupCounts(group);
+            if (string.IsNullOrEmpty(counts)) return null;
+            string[] p = counts.Split('/');
+            int yes = int.Parse(p[0]), total = int.Parse(p[1]);
+            if (yes == total) return "已优化";
             if (yes == 0) return "默认";
             return "自定义";
         }
