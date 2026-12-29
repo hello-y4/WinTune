@@ -970,7 +970,7 @@ namespace WinTune
         void BuildRepairPage()
         {
             content.Controls.Add(MakeLabel("系统修复", 24, 20, 16, true));
-            Label desc = MakeLabel("SFC 与 DISM 检查/修复系统文件。需管理员权限，耗时较久，运行中不要关机。", 24, 56, 10, false);
+            Label desc = MakeLabel("SFC 与 DISM 检查/修复系统文件，DLL 重新注册与 VC++ 运行库检测。需管理员权限，耗时较久，运行中不要关机。", 24, 56, 10, false);
             desc.AutoSize = false; desc.Height = 24;
             content.Controls.Add(desc);
             MintProgressBar bar = new MintProgressBar();
@@ -981,7 +981,7 @@ namespace WinTune
             status.AutoSize = false; status.Height = 22;
             status.Width = 940; content.Controls.Add(status);
             TextBox output = new TextBox();
-            output.Location = new Point(24, 196); output.Width = 940; output.Height = 460;
+            output.Location = new Point(24, 236); output.Width = 940; output.Height = 420;
             output.Multiline = true; output.ReadOnly = true;
             output.ScrollBars = ScrollBars.Both;
             output.Font = new Font("Consolas", 9.5f);
@@ -1101,7 +1101,262 @@ namespace WinTune
                 };
                 content.Controls.Add(b);
             }
-            // 随容器宽高重排：最小窗口不截断；四按钮整组靠右间距 12
+            // ---------- DLL 修复：重新注册 / VC++ 检测 / 缺失说明 ----------
+            // 常用可注册的系统 COM DLL（System32 与 SysWOW64 各一份）。
+            // 没有 DllRegisterServer 入口的会失败跳过，不代表 DLL 损坏。
+            string[] dllNames = new string[] {
+                "actxprxy.dll", "atl.dll", "browseui.dll", "cryptdlg.dll",
+                "dssenh.dll", "gpkcsp.dll", "initpki.dll", "jscript.dll",
+                "mshtml.dll", "msxml3.dll", "msxml6.dll", "oleaut32.dll",
+                "rsaenh.dll", "scardssp.dll", "sccbase.dll", "slbcsp.dll",
+                "softpub.dll", "urlmon.dll", "vbscript.dll", "wintrust.dll",
+                "wshext.dll", "wshom.ocx", "scrrun.dll", "dispex.dll",
+            };
+            Button dllRegBtn = MakeButton("重新注册系统 DLL", 0, 192);
+            Button vcBtn = MakeButton("VC++ 运行库检测", 0, 192);
+            Button dllHelpBtn = MakeButton("DLL 缺失修复说明", 0, 192);
+            buttons.Add(dllRegBtn); buttons.Add(vcBtn); buttons.Add(dllHelpBtn);
+            content.Controls.Add(dllRegBtn);
+            content.Controls.Add(vcBtn);
+            content.Controls.Add(dllHelpBtn);
+
+            dllHelpBtn.Click += delegate
+            {
+                status.Text = "DLL 缺失修复说明";
+                bar.Style = ProgressBarStyle.Continuous; bar.Value = 0;
+                output.Text =
+                    "=== DLL 缺失修复顺序 ===\r\n\r\n" +
+                    "1. 先看报错的 DLL 名字：\r\n" +
+                    "   · msvcp140 / vcruntime140 / api-ms-win-crt 开头 → 缺 VC++ 2015-2022 运行库，点「VC++ 运行库检测」确认后到微软官网装对应 x64/x86 版。\r\n" +
+                    "   · msvcr100/msvcp100 → VC++ 2010；msvcr90 → VC++ 2008；msvcr80 → VC++ 2005。\r\n" +
+                    "   · d3dx9 / xinput / d3dcompiler 开头 → 缺 DirectX 运行库，装微软 DirectX End-User Runtime。\r\n" +
+                    "   · 程序自己目录里的 DLL → 重装该程序，不要从网上单独下载 DLL 拷进去（版本/位数不对或带毒）。\r\n\r\n" +
+                    "2. 系统 DLL 缺失/损坏（oleaut32、urlmon 等系统文件）：\r\n" +
+                    "   先点上方「SFC 扫描修复」；SFC 报无法修复时，先点「DISM 修复映像」再重跑 SFC。\r\n\r\n" +
+                    "3. 程序报「模块已加载但找不到入口点 / 类未注册」：\r\n" +
+                    "   点「重新注册系统 DLL」批量 regsvr32 常用系统 COM DLL，失败项自动跳过并统计。\r\n\r\n" +
+                    "4. 仍不行：卸载最近装的软件/驱动，或用系统还原点回退；不要用 DLL 下载站的文件替换系统 DLL。";
+                Logger.Log("系统修复查看 DLL 缺失修复说明");
+            };
+
+            vcBtn.Click += delegate
+            {
+                foreach (Button bb in buttons) bb.Enabled = false;
+                bar.Style = ProgressBarStyle.Marquee;
+                status.Text = "运行中：VC++ 运行库检测";
+                output.Text = "";
+                Logger.Log("系统修复开始 VC++ 运行库检测");
+                Thread th = new Thread(delegate()
+                {
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine("=== VC++ 运行库检测 ===");
+                    sb.AppendLine();
+                    int found = 0;
+                    // 2015-2022 统一运行库：注册表 Runtimes 键最可靠
+                    foreach (string arch in new string[] { "x64", "x86" })
+                    {
+                        string ver = null; bool installed = false;
+                        try
+                        {
+                            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(
+                                @"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\" + arch, false))
+                            {
+                                if (k != null)
+                                {
+                                    installed = Convert.ToInt32(k.GetValue("Installed", 0)) == 1;
+                                    ver = Convert.ToString(k.GetValue("Version"));
+                                }
+                            }
+                        }
+                        catch { }
+                        sb.AppendLine("VC++ 2015-2022 " + arch + "：" + (installed
+                            ? "已安装" + (string.IsNullOrEmpty(ver) ? "" : "（" + ver + "）")
+                            : "未检测到"));
+                        if (installed) found++;
+                    }
+                    // 旧版运行库：卸载列表按名称找
+                    string[] oldVers = new string[] { "2013", "2012", "2010", "2008", "2005" };
+                    List<string> uninstallNames = new List<string>();
+                    foreach (RegistryView view in new RegistryView[] {
+                        RegistryView.Registry64, RegistryView.Registry32 })
+                    {
+                        try
+                        {
+                            using (RegistryKey baseKey = RegistryKey.OpenBaseKey(
+                                RegistryHive.LocalMachine, view))
+                            using (RegistryKey root = baseKey.OpenSubKey(
+                                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", false))
+                            {
+                                if (root == null) continue;
+                                foreach (string sub in root.GetSubKeyNames())
+                                    using (RegistryKey sk = root.OpenSubKey(sub, false))
+                                    {
+                                        if (sk == null) continue;
+                                        string dn = Convert.ToString(sk.GetValue("DisplayName"));
+                                        if (dn.IndexOf("Visual C++", StringComparison.OrdinalIgnoreCase) >= 0
+                                            && dn.IndexOf("Redistributable", StringComparison.OrdinalIgnoreCase) >= 0
+                                            && !uninstallNames.Contains(dn))
+                                            uninstallNames.Add(dn);
+                                    }
+                            }
+                        }
+                        catch { }
+                    }
+                    foreach (string ver in oldVers)
+                    {
+                        List<string> hits = new List<string>();
+                        foreach (string dn in uninstallNames)
+                            if (dn.IndexOf(ver) >= 0) hits.Add(dn);
+                        sb.AppendLine("VC++ " + ver + "：" + (hits.Count > 0
+                            ? "已安装（" + string.Join("；", hits.ToArray()) + "）"
+                            : "未检测到"));
+                        if (hits.Count > 0) found++;
+                    }
+                    sb.AppendLine();
+                    sb.AppendLine("[关键运行库 DLL]");
+                    string sys32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                    string sysWow = Path.Combine(Environment.GetFolderPath(
+                        Environment.SpecialFolder.Windows), "SysWOW64");
+                    string[] dllCheck = new string[] {
+                        "vcruntime140.dll", "msvcp140.dll", "msvcr100.dll", "msvcp100.dll" };
+                    foreach (string dll in dllCheck)
+                    {
+                        bool in64 = File.Exists(Path.Combine(sys32, dll));
+                        bool in32 = Directory.Exists(sysWow) && File.Exists(Path.Combine(sysWow, dll));
+                        sb.AppendLine(dll + "：System32 " + (in64 ? "有" : "无")
+                            + "，SysWOW64 " + (in32 ? "有" : "无"));
+                    }
+                    sb.AppendLine();
+                    sb.AppendLine(found > 0
+                        ? "结论：已检测到 " + found + " 类 VC++ 运行库。程序仍报缺 DLL 时，先对报错名字：msvcp140/vcruntime140 缺失装 2015-2022 对应位数版，msvcr100 缺失装 2010 版。"
+                        : "结论：未检测到 VC++ 运行库。建议到微软官网安装 VC++ 2015-2022 x64 与 x86 两个版本（本工具离线，不自动下载）。");
+                    string text = sb.ToString();
+                    Logger.Log("系统修复结果 VC++ 运行库检测完成，检测到 " + found + " 类");
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            bar.Style = ProgressBarStyle.Continuous; bar.Value = 100;
+                            status.Text = "VC++ 运行库检测完成，检测到 " + found + " 类";
+                            output.Text = text;
+                            foreach (Button bb in buttons) bb.Enabled = true;
+                        });
+                    }
+                    catch { }
+                });
+                th.IsBackground = true; th.Start();
+            };
+
+            dllRegBtn.Click += delegate
+            {
+                string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                List<string> targets = new List<string>();
+                foreach (string dir in new string[] {
+                    Path.Combine(winDir, "System32"), Path.Combine(winDir, "SysWOW64") })
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (string dll in dllNames)
+                        targets.Add(Path.Combine(dir, dll));
+                }
+                if (MessageBox.Show("将对 " + targets.Count + " 个常用系统 DLL（System32"
+                    + (Environment.Is64BitOperatingSystem ? " 与 SysWOW64" : "")
+                    + "）逐个执行 regsvr32 /s 重新注册。\r\n"
+                    + "没有注册入口的 DLL 会失败跳过，不代表损坏。需管理员权限。确定继续？",
+                    "重新注册系统 DLL", MessageBoxButtons.YesNo, MessageBoxIcon.Question)
+                    != DialogResult.Yes) return;
+                foreach (Button bb in buttons) bb.Enabled = false;
+                bar.Style = ProgressBarStyle.Continuous;
+                bar.Minimum = 0; bar.Maximum = targets.Count; bar.Value = 0;
+                status.Text = "运行中：重新注册系统 DLL（共 " + targets.Count + " 个）";
+                output.Text = "";
+                Logger.Log("系统修复开始 重新注册系统 DLL，共 " + targets.Count + " 个");
+                Thread th = new Thread(delegate()
+                {
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine("=== 重新注册系统 DLL（regsvr32 /s）===");
+                    sb.AppendLine("失败多为该 DLL 无 DllRegisterServer 入口或被占用，跳过即可，不代表损坏。");
+                    sb.AppendLine();
+                    int ok = 0, fail = 0, missing = 0;
+                    for (int i = 0; i < targets.Count; i++)
+                    {
+                        string path = targets[i];
+                        string line;
+                        if (!File.Exists(path))
+                        {
+                            missing++;
+                            line = "跳过（文件不存在）" + path;
+                        }
+                        else
+                        {
+                            int code = -1;
+                            try
+                            {
+                                string regsvr = Path.Combine(Path.GetDirectoryName(path), "regsvr32.exe");
+                                System.Diagnostics.ProcessStartInfo psi =
+                                    new System.Diagnostics.ProcessStartInfo(regsvr, "/s \"" + path + "\"");
+                                psi.UseShellExecute = false;
+                                psi.CreateNoWindow = true;
+                                using (System.Diagnostics.Process proc =
+                                    System.Diagnostics.Process.Start(psi))
+                                {
+                                    if (!proc.WaitForExit(15000))
+                                    {
+                                        try { proc.Kill(); } catch { }
+                                        code = -2;
+                                    }
+                                    else code = proc.ExitCode;
+                                }
+                            }
+                            catch (Exception ex) { line = null; code = -3; sb.AppendLine("失败 " + path + "：" + ex.Message); }
+                            if (code == 0) { ok++; line = "成功 " + path; }
+                            else if (code != -3)
+                            {
+                                fail++;
+                                line = "失败（退出码 " + code + (code == -2 ? "，超时已终止" : "") + "）" + path;
+                            }
+                            else { fail++; line = null; }
+                        }
+                        if (line != null) sb.AppendLine(line);
+                        int done = i + 1;
+                        string snap = sb.ToString();
+                        try
+                        {
+                            BeginInvoke((MethodInvoker)delegate
+                            {
+                                bar.Value = done;
+                                status.Text = "运行中：重新注册系统 DLL " + done + " / " + targets.Count
+                                    + "（成功 " + ok + "，失败 " + fail + "，跳过 " + missing + "）";
+                                output.Text = snap;
+                                output.SelectionStart = output.Text.Length;
+                                output.ScrollToCaret();
+                            });
+                        }
+                        catch { }
+                    }
+                    string summary = "重新注册完成：成功 " + ok + " 个，失败跳过 " + fail
+                        + " 个，文件不存在跳过 " + missing + " 个，共 " + targets.Count + " 个。";
+                    sb.AppendLine();
+                    sb.AppendLine(summary);
+                    sb.AppendLine("仍报 DLL 错误时看「DLL 缺失修复说明」：系统文件损坏先 SFC/DISM，运行库缺失装 VC++。");
+                    Logger.Log("系统修复结果 " + summary);
+                    string finalText = sb.ToString();
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            bar.Value = targets.Count;
+                            status.Text = summary;
+                            output.Text = finalText;
+                            output.SelectionStart = output.Text.Length;
+                            output.ScrollToCaret();
+                            foreach (Button bb in buttons) bb.Enabled = true;
+                        });
+                    }
+                    catch { }
+                });
+                th.IsBackground = true; th.Start();
+            };
+            // 随容器宽高重排：最小窗口不截断；两排按钮整组靠右间距 12
             Action layout = delegate
             {
                 if (output.Parent != content) return;
@@ -1113,8 +1368,10 @@ namespace WinTune
                 bar.Width = inner; status.Width = inner;
                 RightAlignButtons(24 + inner, 152,
                     buttons[0], buttons[1], buttons[2], buttons[3]);
+                RightAlignButtons(24 + inner, 192,
+                    buttons[4], buttons[5], buttons[6]);
                 output.Width = inner;
-                output.Height = Math.Max(100, ch - 196 - 16);
+                output.Height = Math.Max(100, ch - 236 - 16);
             };
             content.Resize += delegate { layout(); };
             layout();
