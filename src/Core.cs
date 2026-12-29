@@ -1,0 +1,1089 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Management;
+using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32;
+
+namespace WinTune
+{
+    public class SysInfo
+    {
+        public string ProductName = "Windows";
+        public string DisplayVersion = "";
+        public int Build;
+        public string Edition = "";
+        public bool Is64;
+        public bool IsLaptop;
+        public bool MachineKnown;
+        public bool IsAdmin;
+        public string UserSid = "";
+        public string CurrentSid = "";
+        public bool IsWin11 { get { return Build >= 22000; } }
+        public string Summary
+        {
+            get
+            {
+                return ProductName + " " + DisplayVersion + " (" + Build + ") " + (Is64 ? "64位" : "32位")
+                    + " · " + (MachineKnown ? (IsLaptop ? "笔记本" : "台式机") : "机型未知")
+                    + " · " + (IsAdmin ? "管理员" : "非管理员");
+            }
+        }
+    }
+
+    public static class AppPaths
+    {
+        public static string BaseDir, ConfigDir, BackupDir, LogDir;
+        public static bool Portable = true;
+        public static void Init()
+        {
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            BaseDir = exeDir;
+            try
+            {
+                string probe = Path.Combine(exeDir, ".wintune_probe");
+                File.WriteAllText(probe, "1");
+                File.Delete(probe);
+            }
+            catch
+            {
+                Portable = false;
+                BaseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinTune");
+            }
+            string dataDir = Path.Combine(BaseDir, "WinTuneData");
+            ConfigDir = Path.Combine(dataDir, "Config");
+            BackupDir = Path.Combine(dataDir, "Backup");
+            LogDir = Path.Combine(dataDir, "Logs");
+            Directory.CreateDirectory(ConfigDir);
+            Directory.CreateDirectory(BackupDir);
+            Directory.CreateDirectory(LogDir);
+            MigrateOld(Path.Combine(BaseDir, "Config"), ConfigDir);
+            MigrateOld(Path.Combine(BaseDir, "Backup"), BackupDir);
+            MigrateOld(Path.Combine(BaseDir, "Logs"), LogDir);
+        }
+        static void MigrateOld(string oldDir, string newDir)
+        {
+            try
+            {
+                if (!Directory.Exists(oldDir)) return;
+                foreach (string f in Directory.GetFiles(oldDir, "*", SearchOption.AllDirectories))
+                {
+                    string rel = f.Substring(oldDir.Length).TrimStart('\\', '/');
+                    string dst = Path.Combine(newDir, rel);
+                    Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                    if (!File.Exists(dst)) File.Move(f, dst);
+                }
+                Directory.Delete(oldDir, true);
+            }
+            catch { }
+        }
+        public static string JournalFile { get { return Path.Combine(BackupDir, "journal.txt"); } }
+    }
+
+    public static class Logger
+    {
+        static object gate = new object();
+        public static void Log(string msg)
+        {
+            try
+            {
+                lock (gate)
+                {
+                    string f = Path.Combine(AppPaths.LogDir, "WinTune-" + DateTime.Now.ToString("yyyyMMdd") + ".log");
+                    File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + "\r\n", Encoding.UTF8);
+                }
+            }
+            catch { }
+        }
+    }
+
+    public static class SysDetect
+    {
+        public static SysInfo Detect()
+        {
+            SysInfo s = new SysInfo();
+            s.Is64 = Environment.Is64BitOperatingSystem;
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    if (k != null)
+                    {
+                        s.ProductName = Convert.ToString(k.GetValue("ProductName"));
+                        s.DisplayVersion = Convert.ToString(k.GetValue("DisplayVersion"));
+                        if (string.IsNullOrEmpty(s.DisplayVersion)) s.DisplayVersion = Convert.ToString(k.GetValue("ReleaseId"));
+                        int b; int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber")), out b);
+                        s.Build = b;
+                        s.Edition = Convert.ToString(k.GetValue("EditionID"));
+                    }
+                }
+            }
+            catch { }
+            if (s.Build >= 22000 && s.ProductName.IndexOf("11") < 0)
+                s.ProductName = s.ProductName.Replace("Windows 10", "Windows 11");
+            try
+            {
+                WindowsPrincipal p = new WindowsPrincipal(WindowsIdentity.GetCurrent());
+                s.IsAdmin = p.IsInRole(WindowsBuiltInRole.Administrator);
+                s.CurrentSid = WindowsIdentity.GetCurrent().User.Value;
+            }
+            catch { }
+            s.UserSid = GetExplorerOwnerSid();
+            if (string.IsNullOrEmpty(s.UserSid)) s.UserSid = s.CurrentSid;
+            DetectMachine(s);
+            return s;
+        }
+
+        static string GetExplorerOwnerSid()
+        {
+            try
+            {
+                using (ManagementObjectSearcher q = new ManagementObjectSearcher(
+                    "SELECT ProcessId FROM Win32_Process WHERE Name='explorer.exe'"))
+                {
+                    foreach (ManagementObject mo in q.Get())
+                    {
+                        ManagementBaseObject outParams = mo.InvokeMethod("GetOwnerSid", null, null);
+                        if (outParams != null)
+                        {
+                            string sid = Convert.ToString(outParams["Sid"]);
+                            if (!string.IsNullOrEmpty(sid)) return sid;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        static void DetectMachine(SysInfo s)
+        {
+            try
+            {
+                bool hasBattery = false;
+                using (ManagementObjectSearcher q = new ManagementObjectSearcher("SELECT * FROM Win32_Battery"))
+                {
+                    foreach (ManagementObject mo in q.Get()) { hasBattery = true; break; }
+                }
+                int chassis = 0;
+                using (ManagementObjectSearcher q = new ManagementObjectSearcher("SELECT ChassisTypes FROM Win32_SystemEnclosure"))
+                {
+                    foreach (ManagementObject mo in q.Get())
+                    {
+                        ushort[] types = mo["ChassisTypes"] as ushort[];
+                        if (types != null && types.Length > 0) chassis = types[0];
+                    }
+                }
+                // 8/9/10/11/12/14/18/21/30/31/32 = portable/laptop/tablet types
+                int[] laptopTypes = new int[] { 8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32 };
+                bool laptopChassis = Array.IndexOf(laptopTypes, chassis) >= 0;
+                s.IsLaptop = laptopChassis || hasBattery;
+                s.MachineKnown = chassis != 0 || hasBattery;
+            }
+            catch { }
+        }
+    }
+
+    public static class Reg
+    {
+        public static SysInfo Sys;
+
+        static RegistryKey BaseKey(string hive)
+        {
+            RegistryView view = Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Registry32;
+            if (hive == "HKLM") return RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+            if (hive == "HKCU")
+            {
+                if (Sys != null && !string.IsNullOrEmpty(Sys.UserSid) && Sys.UserSid != Sys.CurrentSid)
+                    return RegistryKey.OpenBaseKey(RegistryHive.Users, view);
+                return RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, view);
+            }
+            throw new ArgumentException("未知注册表根: " + hive);
+        }
+        static string FullPath(string hive, string path)
+        {
+            if (hive == "HKCU" && Sys != null && !string.IsNullOrEmpty(Sys.UserSid) && Sys.UserSid != Sys.CurrentSid)
+                return Sys.UserSid + "\\" + path;
+            return path;
+        }
+
+        public static RegistryKey OpenKey(string hive, string path, bool writable)
+        {
+            RegistryKey baseKey = BaseKey(hive);
+            string full = FullPath(hive, path);
+            return writable ? baseKey.CreateSubKey(full) : baseKey.OpenSubKey(full, false);
+        }
+
+        // returns string representation, null = absent. Throws on read failure
+        // (access denied etc.) so callers never mistake failure for "absent".
+        public static string Read(RegEntry e)
+        {
+            string value, kind;
+            return TryReadTyped(e, out value, out kind) ? value : null;
+        }
+
+        // true = value exists; value/kind then hold the actual registry type
+        // (DWORD/QWORD/STRING/EXPAND_SZ/MULTI_SZ/BINARY). MULTI_SZ is encoded
+        // length-prefixed ("2:ab1:c") so elements may contain any separator.
+        // false = key or value genuinely absent. Read errors throw.
+        public static bool TryReadTyped(RegEntry e, out string value, out string kind)
+        {
+            value = null; kind = null;
+            using (RegistryKey baseKey = BaseKey(e.Hive))
+            using (RegistryKey k = baseKey.OpenSubKey(FullPath(e.Hive, e.Path), false))
+            {
+                if (k == null) return false;
+                bool exists = false;
+                foreach (string n in k.GetValueNames())
+                    if (string.Equals(n, e.Name, StringComparison.OrdinalIgnoreCase)) { exists = true; break; }
+                if (!exists) return false;
+                RegistryValueKind vk = k.GetValueKind(e.Name);
+                object v = k.GetValue(e.Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                kind = KindName(vk);
+                if (v == null) { value = ""; return true; }
+                if (v is int) value = ((uint)(int)v).ToString();
+                else if (v is long) value = ((ulong)(long)v).ToString();
+                else if (v is byte[]) value = BitConverter.ToString((byte[])v).Replace("-", "");
+                else if (v is string[]) value = EncodeMulti((string[])v);
+                else value = Convert.ToString(v);
+                return true;
+            }
+        }
+
+        static string KindName(RegistryValueKind vk)
+        {
+            if (vk == RegistryValueKind.DWord) return "DWORD";
+            if (vk == RegistryValueKind.QWord) return "QWORD";
+            if (vk == RegistryValueKind.String) return "STRING";
+            if (vk == RegistryValueKind.ExpandString) return "EXPAND_SZ";
+            if (vk == RegistryValueKind.MultiString) return "MULTI_SZ";
+            if (vk == RegistryValueKind.Binary) return "BINARY";
+            return vk.ToString().ToUpperInvariant(); // None/Unknown: restore refuses these
+        }
+
+        static string EncodeMulti(string[] parts)
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (string part in parts)
+            {
+                string x = part ?? "";
+                sb.Append(x.Length).Append(':').Append(x);
+            }
+            return sb.ToString();
+        }
+        static string[] DecodeMulti(string encoded)
+        {
+            List<string> parts = new List<string>();
+            int i = 0;
+            while (i < encoded.Length)
+            {
+                int colon = encoded.IndexOf(':', i);
+                int len;
+                if (colon < 0 || !int.TryParse(encoded.Substring(i, colon - i), out len) || len < 0
+                    || colon + 1 + len > encoded.Length)
+                    throw new FormatException("MULTI_SZ 编码损坏: " + encoded);
+                parts.Add(encoded.Substring(colon + 1, len));
+                i = colon + 1 + len;
+            }
+            return parts.ToArray();
+        }
+
+        public static void Write(RegEntry e, string value)
+        {
+            WriteInternal(e, value, e.Kind, true);
+        }
+
+        // Restore path: write exactly the recorded original type, no upgrading.
+        public static void WriteTyped(RegEntry e, string value, string kind)
+        {
+            WriteInternal(e, value, kind, false);
+        }
+
+        static void WriteInternal(RegEntry e, string value, string kind, bool preserveExisting)
+        {
+            using (RegistryKey baseKey = BaseKey(e.Hive))
+            {
+                string path = FullPath(e.Hive, e.Path);
+                if (value == null)
+                {
+                    using (RegistryKey k = baseKey.OpenSubKey(path, true))
+                    {
+                        if (k != null) k.DeleteValue(e.Name, false);
+                    }
+                    return;
+                }
+                using (RegistryKey k = baseKey.CreateSubKey(path))
+                {
+                    string useKind = (kind ?? "STRING").ToUpperInvariant();
+                    if (preserveExisting)
+                    {
+                        // Catalog STRING/DWORD must not downgrade an existing
+                        // EXPAND_SZ/MULTI_SZ/QWORD (e.g. %SystemRoot% paths).
+                        try
+                        {
+                            foreach (string n in k.GetValueNames())
+                            {
+                                if (!string.Equals(n, e.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                                RegistryValueKind cur = k.GetValueKind(e.Name);
+                                if (useKind == "STRING" && cur == RegistryValueKind.ExpandString) useKind = "EXPAND_SZ";
+                                else if (useKind == "STRING" && cur == RegistryValueKind.MultiString) useKind = "MULTI_SZ";
+                                else if (useKind == "DWORD" && cur == RegistryValueKind.QWord) useKind = "QWORD";
+                                break;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (useKind == "DWORD")
+                    {
+                        long n = long.Parse(value);
+                        k.SetValue(e.Name, unchecked((int)(uint)n), RegistryValueKind.DWord);
+                    }
+                    else if (useKind == "QWORD")
+                    {
+                        ulong n;
+                        if (!ulong.TryParse(value, out n)) n = unchecked((ulong)long.Parse(value));
+                        k.SetValue(e.Name, unchecked((long)n), RegistryValueKind.QWord);
+                    }
+                    else if (useKind == "BINARY")
+                    {
+                        k.SetValue(e.Name, HexToBytes(value), RegistryValueKind.Binary);
+                    }
+                    else if (useKind == "EXPAND_SZ")
+                    {
+                        k.SetValue(e.Name, value, RegistryValueKind.ExpandString);
+                    }
+                    else if (useKind == "MULTI_SZ")
+                    {
+                        // Preserve-existing STRING->MULTI_SZ: value is one element,
+                        // not length-prefixed; only typed restore passes encoding.
+                        string[] parts = preserveExisting && (kind ?? "").ToUpperInvariant() == "STRING"
+                            ? new string[] { value } : DecodeMulti(value);
+                        k.SetValue(e.Name, parts, RegistryValueKind.MultiString);
+                    }
+                    else if (useKind == "STRING")
+                    {
+                        k.SetValue(e.Name, value, RegistryValueKind.String);
+                    }
+                    else
+                    {
+                        throw new NotSupportedException("不支持的注册表类型: " + kind
+                            + "（" + e.Hive + "\\" + e.Path + "\\" + e.Name + "）");
+                    }
+                }
+            }
+        }
+
+        static byte[] HexToBytes(string hex)
+        {
+            hex = hex.Replace(" ", "").Replace("-", "");
+            if (hex.Length % 2 != 0) throw new FormatException("BINARY 十六进制长度为奇数: " + hex);
+            byte[] b = new byte[hex.Length / 2];
+            for (int i = 0; i < b.Length; i++)
+                b[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            return b;
+        }
+
+        public static bool Applicable(TuneItem t, out string reason)
+        {
+            reason = "";
+            if (t.Os == OsScope.Win10 && Sys.IsWin11) { reason = "仅 Windows 10"; return false; }
+            if (t.Os == OsScope.Win11 && !Sys.IsWin11) { reason = "仅 Windows 11"; return false; }
+            if (t.MinBuild > 0 && Sys.Build < t.MinBuild) { reason = "需内部版本 " + t.MinBuild + "+"; return false; }
+            if (t.MaxBuild > 0 && Sys.Build > t.MaxBuild) { reason = "内部版本过高"; return false; }
+            if (t.LaptopOnly && Sys.MachineKnown && !Sys.IsLaptop) { reason = "仅笔记本"; return false; }
+            if (t.DesktopOnly && Sys.MachineKnown && Sys.IsLaptop) { reason = "仅台式机"; return false; }
+            return true;
+        }
+
+        // 已优化 / 默认 / 自定义
+        public static string State(TuneItem t)
+        {
+            if (t.Entries.Count == 0) return "可执行";
+            bool allOpt = true, allDef = true;
+            foreach (RegEntry e in t.Entries)
+            {
+                string cur = null;
+                bool readOk = true;
+                try { cur = Read(e); } catch { readOk = false; }
+                if (!readOk) { allOpt = false; allDef = false; continue; }
+                if (!Eq(cur, e.Optimized, e.Kind)) allOpt = false;
+                // Absent value behaves as the system default, so when Default
+                // is an explicit value, absence still counts as "默认".
+                if (cur != null && !Eq(cur, e.Default, e.Kind)) allDef = false;
+                if (cur == null && e.Optimized == null && e.Default != null)
+                {
+                    // Optimized = delete, Default = explicit: absence is the
+                    // optimized state (checked first below), not default.
+                    allDef = false;
+                }
+            }
+            if (allOpt) return "已优化";
+            if (allDef) return "默认";
+            return "自定义";
+        }
+        static bool Eq(string a, string b, string kind)
+        {
+            if (a == null && b == null) return true;
+            if (a == null || b == null) return false;
+            if (kind == "DWORD")
+            {
+                long x, y;
+                if (long.TryParse(a, out x) && long.TryParse(b, out y)) return (uint)x == (uint)y;
+            }
+            if (kind == "QWORD")
+            {
+                ulong x, y;
+                if (ulong.TryParse(a, out x) && ulong.TryParse(b, out y)) return x == y;
+            }
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    public class BackupRecord
+    {
+        public string ItemId, ItemName, Hive, Path, Name, Kind, Original; // Original null = absent
+    }
+
+    public static class Backup
+    {
+        static string Esc(string s)
+        {
+            if (s == null) return "<absent>";
+            // Escape '<' too, so a literal "<absent>" value encodes as
+            // "\<absent>" and never collides with the absent sentinel.
+            return s.Replace("\\", "\\\\").Replace("<", "\\<")
+                    .Replace("\t", "\\t").Replace("\r", "\\r").Replace("\n", "\\n");
+        }
+        static string Unesc(string s)
+        {
+            if (s == "<absent>") return null;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] == '\\' && i + 1 < s.Length)
+                {
+                    char n = s[++i];
+                    if (n == 't') sb.Append('\t');
+                    else if (n == 'r') sb.Append('\r');
+                    else if (n == 'n') sb.Append('\n');
+                    else sb.Append(n);
+                }
+                else sb.Append(s[i]);
+            }
+            return sb.ToString();
+        }
+
+        public static List<BackupRecord> Capture(List<TuneItem> items)
+        {
+            List<BackupRecord> recs = new List<BackupRecord>();
+            foreach (TuneItem t in items)
+                foreach (RegEntry e in t.Entries)
+                {
+                    BackupRecord r = new BackupRecord();
+                    r.ItemId = t.Id; r.ItemName = t.Name; r.Hive = e.Hive; r.Path = e.Path;
+                    r.Name = e.Name; r.Kind = e.Kind;
+                    try
+                    {
+                        string value, actualKind;
+                        if (Reg.TryReadTyped(e, out value, out actualKind))
+                        {
+                            r.Original = value;
+                            r.Kind = actualKind; // restore original type, not catalog type
+                        }
+                        else r.Original = null; // genuinely absent
+                    }
+                    catch (Exception ex)
+                    {
+                        // Never treat a read failure as "absent": rollback would
+                        // delete a value that actually existed. Abort the apply.
+                        Logger.Log("备份读取失败，已中止 " + t.Name + " " + e.Hive + "\\" + e.Path + "\\" + e.Name + " : " + ex.Message);
+                        throw new Exception("备份读取注册表失败，已中止应用：「" + t.Name + "」"
+                            + e.Hive + "\\" + e.Path + "\\" + e.Name + "：" + ex.Message, ex);
+                    }
+                    recs.Add(r);
+                }
+            return recs;
+        }
+
+        public static void Save(List<BackupRecord> recs, string file, string note)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("# WinTune backup " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + note);
+            foreach (BackupRecord r in recs)
+                sb.AppendLine(string.Join("\t", new string[] {
+                    Esc(r.ItemId), Esc(r.ItemName), Esc(r.Hive), Esc(r.Path), Esc(r.Name), Esc(r.Kind), Esc(r.Original) }));
+            // Atomic write: temp file in same directory + replace, so a crash
+            // or power loss never leaves a half-written backup/journal.
+            string dir = Path.GetDirectoryName(Path.GetFullPath(file));
+            Directory.CreateDirectory(dir);
+            string tmp = Path.Combine(dir, Path.GetFileName(file) + ".tmp-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+                if (File.Exists(file)) File.Replace(tmp, file, null);
+                else File.Move(tmp, file);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
+        }
+
+        public static List<BackupRecord> Load(string file)
+        {
+            List<BackupRecord> recs = new List<BackupRecord>();
+            foreach (string line in File.ReadAllLines(file, Encoding.UTF8))
+            {
+                if (line.StartsWith("#") || line.Trim().Length == 0) continue;
+                string[] p = line.Split('\t');
+                if (p.Length < 7) continue;
+                BackupRecord r = new BackupRecord();
+                r.ItemId = Unesc(p[0]); r.ItemName = Unesc(p[1]); r.Hive = Unesc(p[2]);
+                r.Path = Unesc(p[3]); r.Name = Unesc(p[4]); r.Kind = Unesc(p[5]); r.Original = Unesc(p[6]);
+                recs.Add(r);
+            }
+            return recs;
+        }
+
+        // returns number of failures
+        public static int Restore(List<BackupRecord> recs)
+        {
+            int fail = 0;
+            foreach (BackupRecord r in recs)
+            {
+                try
+                {
+                    RegEntry e = new RegEntry(r.Hive, r.Path, r.Name, r.Kind, null, null);
+                    // Original null = was absent, delete; otherwise restore
+                    // with the recorded original registry type.
+                    Reg.WriteTyped(e, r.Original, r.Kind);
+                }
+                catch (Exception ex)
+                {
+                    fail++;
+                    Logger.Log("回滚失败 " + r.ItemName + " " + r.Hive + "\\" + r.Path + " : " + ex.Message);
+                }
+            }
+            return fail;
+        }
+
+        public static string NewBackupFile(string tag)
+        {
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + tag;
+            string dir = Path.Combine(AppPaths.BackupDir, stamp);
+            for (int i = 2; Directory.Exists(dir); i++)
+                dir = Path.Combine(AppPaths.BackupDir, stamp + "-" + i);
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "backup.txt");
+        }
+    }
+
+    public static class Profile
+    {
+        public static void Save(string file, string name, List<string> ids)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("{");
+            sb.AppendLine("  \"name\": \"" + name.Replace("\"", "'") + "\",");
+            sb.AppendLine("  \"tool\": \"WinTune\", \"version\": 1,");
+            sb.Append("  \"items\": [");
+            for (int i = 0; i < ids.Count; i++)
+                sb.Append((i > 0 ? ", " : "") + "\"" + ids[i] + "\"");
+            sb.AppendLine("]");
+            sb.AppendLine("}");
+            File.WriteAllText(file, sb.ToString(), Encoding.UTF8);
+        }
+        public static List<string> Load(string file)
+        {
+            string text = File.ReadAllText(file, Encoding.UTF8);
+            List<string> ids = new List<string>();
+            int start = text.IndexOf("\"items\"");
+            if (start < 0) return ids;
+            int lb = text.IndexOf('[', start);
+            if (lb < 0) return ids;
+            int rb = text.IndexOf(']', lb);
+            if (rb < 0) return ids;
+            string inner = text.Substring(lb + 1, rb - lb - 1);
+            foreach (string part in inner.Split(','))
+            {
+                string id = part.Trim().Trim('"');
+                if (id.Length > 0) ids.Add(id);
+            }
+            return ids;
+        }
+    }
+
+    public static class Hardware
+    {
+        static List<Dictionary<string, object>> Query(string wql)
+        {
+            List<Dictionary<string, object>> rows = new List<Dictionary<string, object>>();
+            try
+            {
+                using (ManagementObjectSearcher q = new ManagementObjectSearcher(wql))
+                {
+                    foreach (ManagementObject mo in q.Get())
+                    {
+                        Dictionary<string, object> d = new Dictionary<string, object>();
+                        foreach (PropertyData p in mo.Properties) d[p.Name] = p.Value;
+                        rows.Add(d);
+                    }
+                }
+            }
+            catch { }
+            return rows;
+        }
+        static string S(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d.TryGetValue(key, out v) && v != null) return Convert.ToString(v).Trim();
+            return "";
+        }
+        static long L(Dictionary<string, object> d, string key)
+        {
+            object v; long n;
+            if (d.TryGetValue(key, out v) && v != null && long.TryParse(Convert.ToString(v), out n)) return n;
+            return 0;
+        }
+        public static string GB(long bytes)
+        {
+            if (bytes <= 0) return "-";
+            double g = bytes / 1073741824.0;
+            return g >= 100 ? g.ToString("0") + " GB" : g.ToString("0.0") + " GB";
+        }
+        static string WmiDate(string s)
+        {
+            try { return ManagementDateTimeConverter.ToDateTime(s).ToString("yyyy-MM-dd"); }
+            catch { return s; }
+        }
+
+        // returns label/value pairs for the home page
+        public static List<string[]> Collect(SysInfo sys)
+        {
+            List<string[]> rows = new List<string[]>();
+            Action<string, string> add = delegate(string k, string v)
+            { if (!string.IsNullOrEmpty(v)) rows.Add(new string[] { k, v }); };
+
+            add("操作系统", sys.Summary);
+            add("计算机名 / 用户", Environment.MachineName + " / " + Environment.UserName);
+            foreach (Dictionary<string, object> d in Query("SELECT Manufacturer, Model, TotalPhysicalMemory FROM Win32_ComputerSystem"))
+            {
+                string m = (S(d, "Manufacturer") + " " + S(d, "Model")).Trim();
+                if (m.Length > 0 && m.IndexOf("To Be Filled", StringComparison.OrdinalIgnoreCase) < 0)
+                    add("整机型号", m);
+            }
+            foreach (Dictionary<string, object> d in Query("SELECT Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed FROM Win32_Processor"))
+            {
+                string v = S(d, "Name");
+                long cores = L(d, "NumberOfCores"), threads = L(d, "NumberOfLogicalProcessors"), mhz = L(d, "MaxClockSpeed");
+                if (cores > 0) v += "（" + cores + " 核 / " + threads + " 线程";
+                if (mhz > 0) v += "，" + (mhz / 1000.0).ToString("0.00") + " GHz";
+                if (cores > 0) v += "）";
+                add("处理器 CPU", v);
+            }
+            long memTotal = 0; int memCount = 0; long memSpeed = 0;
+            foreach (Dictionary<string, object> d in Query("SELECT Capacity, Speed FROM Win32_PhysicalMemory"))
+            {
+                memTotal += L(d, "Capacity"); memCount++;
+                if (L(d, "Speed") > 0) memSpeed = L(d, "Speed");
+            }
+            if (memTotal > 0)
+                add("内存 RAM", GB(memTotal) + "（" + memCount + " 条" + (memSpeed > 0 ? "，" + memSpeed + " MT/s" : "") + "）");
+            foreach (Dictionary<string, object> d in Query("SELECT Name, AdapterRAM, CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate, DriverVersion FROM Win32_VideoController"))
+            {
+                string v = S(d, "Name");
+                long ram = L(d, "AdapterRAM");
+                if (ram > 0) v += "（显存 " + GB(ram) + (ram >= 4293918720L ? "，实际可能更大" : "") + "）";
+                add("显卡 GPU", v);
+                long w = L(d, "CurrentHorizontalResolution"), h = L(d, "CurrentVerticalResolution"), hz = L(d, "CurrentRefreshRate");
+                if (w > 0 && h > 0)
+                    add("显示器", w + " × " + h + (hz > 0 ? " @ " + hz + " Hz" : ""));
+            }
+            foreach (Dictionary<string, object> d in Query("SELECT Manufacturer, Product FROM Win32_BaseBoard"))
+            {
+                string m = (S(d, "Manufacturer") + " " + S(d, "Product")).Trim();
+                if (m.Length > 0) add("主板", m);
+            }
+            foreach (Dictionary<string, object> d in Query("SELECT SMBIOSBIOSVersion, ReleaseDate FROM Win32_BIOS"))
+                add("BIOS", S(d, "SMBIOSBIOSVersion") + "（" + WmiDate(S(d, "ReleaseDate")) + "）");
+            foreach (Dictionary<string, object> d in Query("SELECT Model, Size, InterfaceType FROM Win32_DiskDrive"))
+                add("硬盘", S(d, "Model") + "（" + GB(L(d, "Size")) + "，" + S(d, "InterfaceType") + "）");
+            foreach (Dictionary<string, object> d in Query("SELECT DeviceID, Size, FreeSpace, FileSystem FROM Win32_LogicalDisk WHERE DriveType=3"))
+                add("分区 " + S(d, "DeviceID"), "共 " + GB(L(d, "Size")) + "，可用 " + GB(L(d, "FreeSpace")) + "（" + S(d, "FileSystem") + "）");
+            foreach (Dictionary<string, object> d in Query("SELECT Description, IPAddress, MACAddress FROM Win32_NetworkAdapterConfiguration WHERE IPEnabled=TRUE"))
+            {
+                string ip = "";
+                object v;
+                if (d.TryGetValue("IPAddress", out v) && v is string[])
+                {
+                    foreach (string a in (string[])v)
+                        if (a.IndexOf(':') < 0) { ip = a; break; }
+                }
+                add("网卡", S(d, "Description") + (ip.Length > 0 ? "（" + ip + "）" : ""));
+            }
+            foreach (Dictionary<string, object> d in Query("SELECT EstimatedChargeRemaining, BatteryStatus FROM Win32_Battery"))
+            {
+                long pct = L(d, "EstimatedChargeRemaining");
+                if (pct > 0) add("电池", pct + "%" + (L(d, "BatteryStatus") == 2 ? "（充电中/已接电源）" : ""));
+            }
+            foreach (Dictionary<string, object> d in Query("SELECT InstallDate, LastBootUpTime FROM Win32_OperatingSystem"))
+            {
+                add("系统安装日期", WmiDate(S(d, "InstallDate")));
+                try
+                {
+                    DateTime boot = ManagementDateTimeConverter.ToDateTime(S(d, "LastBootUpTime"));
+                    TimeSpan up = DateTime.Now - boot;
+                    add("本次开机", boot.ToString("yyyy-MM-dd HH:mm") + "（已运行 "
+                        + (up.Days > 0 ? up.Days + " 天 " : "") + up.Hours + " 小时 " + up.Minutes + " 分）");
+                }
+                catch { }
+            }
+            return rows;
+        }
+    }
+
+    public static class Runner
+    {
+        static string Decode(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0) return "";
+            // strict UTF-8 first, fall back to GBK (936) for legacy console tools
+            try
+            {
+                return new UTF8Encoding(false, true).GetString(bytes);
+            }
+            catch
+            {
+                try { return Encoding.GetEncoding(936).GetString(bytes); }
+                catch { return Encoding.Default.GetString(bytes); }
+            }
+        }
+        static byte[] ReadAll(System.IO.Stream s)
+        {
+            using (System.IO.MemoryStream ms = new System.IO.MemoryStream())
+            {
+                s.CopyTo(ms);
+                return ms.ToArray();
+            }
+        }
+
+        // runs via cmd.exe /c with UTF-8 console, returns exit code
+        public static int Run(string command, out string output) { return Run(command, out output, 120); }
+        public static int Run(string command, out string output, int timeoutSec)
+        {
+            output = "";
+            try
+            {
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
+                psi.FileName = "cmd.exe";
+                psi.Arguments = "/c chcp 65001 >nul & " + command;
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.CreateNoWindow = true;
+                using (System.Diagnostics.Process proc = System.Diagnostics.Process.Start(psi))
+                {
+                    byte[] outBytes = null, errBytes = null;
+                    System.Threading.Thread t1 = new System.Threading.Thread((System.Threading.ThreadStart)delegate
+                    { try { outBytes = ReadAll(proc.StandardOutput.BaseStream); } catch { } });
+                    System.Threading.Thread t2 = new System.Threading.Thread((System.Threading.ThreadStart)delegate
+                    { try { errBytes = ReadAll(proc.StandardError.BaseStream); } catch { } });
+                    t1.Start(); t2.Start();
+                    if (!proc.WaitForExit(timeoutSec * 1000))
+                    {
+                        KillTree(proc);
+                        t1.Join(2000); t2.Join(2000);
+                        string partial = (Decode(outBytes) + Decode(errBytes)).Trim();
+                        output = "命令超时（已终止进程树）" + (partial.Length > 0 ? "\n" + partial : "");
+                        Logger.Log("命令超时 [" + command + "]");
+                        return -1;
+                    }
+                    t1.Join(3000); t2.Join(3000);
+                    output = (Decode(outBytes) + Decode(errBytes)).Trim();
+                    int code = proc.ExitCode;
+                    // sc start on an already-running service: exit 1056 /
+                    // "[SC] StartService FAILED 1056" is success, but only
+                    // for sc start commands and that exact failure line --
+                    // a bare "1056" anywhere in output proves nothing.
+                    if (code != 0 && IsScStart(command)
+                        && (code == 1056 || System.Text.RegularExpressions.Regex.IsMatch(output,
+                            @"\[SC\]\s*StartService\s+(FAILED|失败)\s+1056\b")))
+                        code = 0;
+                    Logger.Log("命令 [" + command + "] 退出码 " + code);
+                    return code;
+                }
+            }
+            catch (Exception ex)
+            {
+                output = ex.Message;
+                return -1;
+            }
+        }
+        static bool IsScStart(string command)
+        {
+            return System.Text.RegularExpressions.Regex.IsMatch(command ?? "",
+                @"(^|[&|]\s*)sc(\.exe)?\s+start\b",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+
+        // Kill cmd.exe and everything it spawned (dism/powershell children
+        // would otherwise keep running after a timeout).
+        static void KillTree(System.Diagnostics.Process proc)
+        {
+            try
+            {
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
+                psi.FileName = "taskkill.exe";
+                psi.Arguments = "/PID " + proc.Id + " /T /F";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                using (System.Diagnostics.Process tk = System.Diagnostics.Process.Start(psi))
+                    tk.WaitForExit(5000);
+            }
+            catch { }
+            try { if (!proc.HasExited) proc.Kill(); } catch { }
+            try { proc.WaitForExit(3000); } catch { }
+        }
+
+        public static string Capture(string command)
+        {
+            string output;
+            Run(command, out output);
+            return output;
+        }
+    }
+
+    public static class LanDiagnose
+    {
+        public static string Collect()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== 局域网共享诊断 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===");
+            sb.AppendLine();
+            string profileOut = Runner.Capture("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-NetConnectionProfile | Format-List Name,InterfaceAlias,NetworkCategory,IPv4Connectivity\"");
+            sb.AppendLine("[网络配置文件]（应为 Private 专用）");
+            sb.AppendLine(profileOut);
+            sb.AppendLine();
+            sb.AppendLine("[本机 IP]");
+            sb.AppendLine(Runner.Capture("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.IPAddress -notlike '169.254*'} | Format-Table InterfaceAlias,IPAddress,PrefixLength -AutoSize\""));
+            sb.AppendLine();
+            sb.AppendLine("[工作组]");
+            sb.AppendLine(Runner.Capture("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"(Get-CimInstance Win32_ComputerSystem).Workgroup\""));
+            sb.AppendLine();
+            sb.AppendLine("[共享服务状态]");
+            List<string> stopped = new List<string>();
+            string[] svcs = new string[] { "FDResPub", "fdPHost", "SSDPSRV", "upnphost", "LanmanServer", "LanmanWorkstation", "NlaSvc", "netprofm", "Dnscache", "Spooler" };
+            foreach (string s in svcs)
+            {
+                string o = Runner.Capture("sc.exe query " + s);
+                string state = "未找到";
+                foreach (string line in o.Split('\n'))
+                    if (line.IndexOf("STATE") >= 0) state = line.Trim();
+                string cfg = Runner.Capture("sc.exe qc " + s);
+                string start = "";
+                foreach (string line in cfg.Split('\n'))
+                    if (line.IndexOf("START_TYPE") >= 0) start = line.Trim();
+                if (state.IndexOf("RUNNING") < 0) stopped.Add(s);
+                sb.AppendLine(s + "  " + state + "  " + start);
+            }
+            sb.AppendLine();
+            string smbOut = Runner.Capture("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-SmbServerConfiguration | Format-List EnableSMB1Protocol,EnableSMB2Protocol\"");
+            sb.AppendLine("[SMB 协议]");
+            sb.AppendLine(smbOut);
+            sb.AppendLine();
+            string shareOut = Runner.Capture("net.exe share");
+            sb.AppendLine("[本机共享列表]");
+            sb.AppendLine(shareOut);
+            sb.AppendLine();
+            sb.AppendLine("[防火墙规则组]（网络发现 / 文件和打印机共享）");
+            sb.AppendLine(Runner.Capture("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-NetFirewallRule | Where-Object {$_.DisplayGroup -match '发现|共享|Discovery|Sharing'} | Group-Object DisplayGroup,Enabled,Profile | Format-Table Count,Name -AutoSize\""));
+            // conclusion at end
+            sb.AppendLine();
+            sb.AppendLine("=== 诊断结论 ===");
+            if (profileOut.IndexOf("Public") >= 0)
+                sb.AppendLine("✗ 当前网络是【公用】：发现与共享会被关闭，这是最常见原因。点「一键修复」改为专用网络。");
+            else if (profileOut.IndexOf("Private") >= 0)
+                sb.AppendLine("✓ 当前网络是【专用】，正常。");
+            if (stopped.Count > 0)
+                sb.AppendLine("△ 未运行的共享服务：" + string.Join(", ", stopped.ToArray()) + "（一键修复会设为自动并启动）");
+            else
+                sb.AppendLine("✓ 共享服务全部运行中。");
+            if (smbOut.IndexOf("EnableSMB1Protocol : True") >= 0)
+                sb.AppendLine("△ SMB1 已启用：老设备需要时保留，否则建议关闭（安全风险）。");
+            foreach (string line in shareOut.Split('\n'))
+            {
+                string s = line.Trim();
+                if (s.Length > 4 && s[1] == ' ' && s.IndexOf(":\\") > 0 && s.IndexOf("$") < 0)
+                    sb.AppendLine("△ 整盘共享：" + s + "（切专用网络后局域网可访问，确认共享权限）");
+            }
+            return sb.ToString();
+        }
+
+        static string FilterFw(string output)
+        {
+            StringBuilder sb = new StringBuilder();
+            int shown = 0;
+            foreach (string line in output.Split('\n'))
+            {
+                string s = line.Trim();
+                if (s.IndexOf("规则名称") >= 0 || s.IndexOf("Rule Name") >= 0
+                    || s.IndexOf("已启用") >= 0 || s.IndexOf("Enabled") >= 0
+                    || s.IndexOf("配置文件") >= 0 || s.IndexOf("Profiles") >= 0)
+                {
+                    sb.AppendLine(s);
+                    if (++shown >= 12) break;
+                }
+            }
+            if (shown == 0) sb.AppendLine(output.Length > 400 ? output.Substring(0, 400) : output);
+            return sb.ToString();
+        }
+
+        public static string TestTarget(string host)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("目标：" + host);
+            try
+            {
+                using (System.Net.NetworkInformation.Ping ping = new System.Net.NetworkInformation.Ping())
+                {
+                    System.Net.NetworkInformation.PingReply r = ping.Send(host, 2000);
+                    sb.AppendLine("Ping：" + r.Status + (r.Status == System.Net.NetworkInformation.IPStatus.Success
+                        ? "（" + r.RoundtripTime + " ms）" : ""));
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("Ping 失败：" + ex.Message); }
+            int[] ports = new int[] { 445, 139 };
+            foreach (int port in ports)
+            {
+                bool open = false;
+                try
+                {
+                    using (System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient())
+                    {
+                        IAsyncResult ar = c.BeginConnect(host, port, null, null);
+                        open = ar.AsyncWaitHandle.WaitOne(2000) && c.Connected;
+                        if (open) c.EndConnect(ar);
+                    }
+                }
+                catch { }
+                sb.AppendLine("端口 " + port + "（SMB）：" + (open ? "通" : "不通"));
+            }
+            sb.AppendLine();
+            sb.AppendLine("445 通 = 对方共享服务正常，连不上多半是权限/凭据问题；");
+            sb.AppendLine("445 不通 = 对方未开共享、防火墙拦截或不在同一网段。");
+            return sb.ToString();
+        }
+    }
+
+    public static class NetStatus
+    {
+        public static string Collect()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== 网络状态 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===");
+            sb.AppendLine();
+            sb.AppendLine("[网卡 / IP / DNS / 网关]");
+            sb.AppendLine(Runner.Capture("ipconfig.exe /all"));
+            sb.AppendLine("[TCP 全局参数（自动调优/拥塞控制/ECN/RSS/RSC 当前值）]");
+            sb.AppendLine(Runner.Capture("netsh.exe interface tcp show global"));
+            sb.AppendLine("[补充 TCP 参数]");
+            sb.AppendLine(Runner.Capture("netsh.exe interface tcp show supplemental"));
+            sb.AppendLine("[系统代理]");
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings", false))
+                {
+                    if (k != null)
+                    {
+                        sb.AppendLine("ProxyEnable=" + k.GetValue("ProxyEnable"));
+                        sb.AppendLine("ProxyServer=" + k.GetValue("ProxyServer"));
+                        sb.AppendLine("AutoConfigURL=" + k.GetValue("AutoConfigURL"));
+                    }
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("读取代理失败: " + ex.Message); }
+            sb.AppendLine(Runner.Capture("netsh.exe winhttp show proxy"));
+            sb.AppendLine("[路由表]");
+            sb.AppendLine(Runner.Capture("route.exe print -4"));
+            sb.AppendLine("[ARP 缓存]");
+            sb.AppendLine(Runner.Capture("arp.exe -a"));
+            return sb.ToString();
+        }
+    }
+
+    // ===== Core 服务层：UI 不直接执行系统修改，统一经此 =====
+    public interface ITuneOperation
+    {
+        string Detect(TuneItem t);
+        void Apply(TuneItem t, bool restoreToDefault);
+        bool Verify(TuneItem t, bool restoreToDefault, out string detail);
+        void Rollback(TuneItem t, List<BackupRecord> records);
+    }
+
+    public static class TuneService
+    {
+        // 执行前统一检查：系统版本/权限/策略接管/依赖，返回问题清单（空=通过）
+        public static List<string> Precheck(TuneItem t)
+        {
+            List<string> issues = new List<string>();
+            string reason;
+            if (!Reg.Applicable(t, out reason)) issues.Add("不适用：" + reason);
+            bool needsAdmin = false;
+            foreach (RegEntry e in t.Entries) if (e.Hive == "HKLM") needsAdmin = true;
+            if (!string.IsNullOrEmpty(t.Command)) needsAdmin = true;
+            if (needsAdmin && Reg.Sys != null && !Reg.Sys.IsAdmin)
+                issues.Add("需要管理员权限，当前非管理员可能失败");
+            foreach (RegEntry e in t.Entries)
+            {
+                if (e.Path.IndexOf("Policies", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    issues.Add("含策略键，若设备被组织策略接管可能被覆盖");
+                    break;
+                }
+            }
+            if (t.Irreversible) issues.Add("不可逆操作：无可靠恢复方式，执行后不能回滚");
+            return issues;
+        }
+
+        public static string Detect(TuneItem t) { return Reg.State(t); }
+
+        public static void Apply(TuneItem t, bool restoreToDefault)
+        {
+            foreach (RegEntry e in t.Entries)
+                Reg.Write(e, restoreToDefault ? e.Default : e.Optimized);
+            string cmd = restoreToDefault ? t.CommandRestore : t.Command;
+            if (!string.IsNullOrEmpty(cmd))
+            {
+                string output;
+                int code = Runner.Run(cmd, out output, t.CommandTimeout > 0 ? t.CommandTimeout : 120);
+                if (code != 0) throw new Exception("命令退出码 " + code + " " + output);
+            }
+        }
+
+        public static bool Verify(TuneItem t, bool restoreToDefault, out string detail)
+        {
+            detail = "";
+            if (t.Entries.Count == 0) { detail = "命令项无回读校验"; return true; }
+            string after = Reg.State(t);
+            string expect = restoreToDefault ? "默认" : "已优化";
+            bool sameValue = true;
+            foreach (RegEntry e in t.Entries)
+                if (!string.Equals(e.Optimized, e.Default, StringComparison.OrdinalIgnoreCase))
+                    sameValue = false;
+            if (after != expect && !sameValue)
+            { detail = "回读状态为「" + after + "」，与预期不符"; return false; }
+            detail = "回读校验通过";
+            return true;
+        }
+
+        public static void Rollback(TuneItem t, List<BackupRecord> records)
+        {
+            List<BackupRecord> mine = new List<BackupRecord>();
+            foreach (BackupRecord r in records) if (r.ItemId == t.Id) mine.Add(r);
+            Backup.Restore(mine);
+        }
+    }
+}

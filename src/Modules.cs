@@ -1,0 +1,500 @@
+using System;
+using System.Collections.Generic;
+
+namespace WinTune
+{
+    public static class Modules
+    {
+        static RegEntry D(string hive, string path, string name, int opt, int? def)
+        { return new RegEntry(hive, path, name, "DWORD", opt.ToString(), def.HasValue ? def.Value.ToString() : null); }
+        static RegEntry S(string hive, string path, string name, string opt, string def)
+        { return new RegEntry(hive, path, name, "STRING", opt, def); }
+
+        static TuneItem I(string module, string id, string cat, string name, string desc, RiskLevel risk,
+            OsScope os, EffectKind effect, string presets, params RegEntry[] entries)
+        {
+            TuneItem t = new TuneItem();
+            t.Id = id; t.Module = module; t.Category = cat; t.Name = name; t.Description = desc;
+            t.Risk = risk; t.Os = os; t.Effect = effect; t.Presets = presets;
+            t.Entries.AddRange(entries);
+            return t;
+        }
+        static TuneItem Cmd(TuneItem t, string cmd, string restore)
+        { t.Command = cmd; t.CommandRestore = restore; return t; }
+        static TuneItem CmdT(TuneItem t, string cmd, string restore, int timeoutSec)
+        { t.Command = cmd; t.CommandRestore = restore; t.CommandTimeout = timeoutSec; return t; }
+        static TuneItem Irr(TuneItem t) { t.ForceIrreversible = true; return t; }
+
+        // service start type: 2 auto, 3 manual, 4 disabled
+        static TuneItem SvcOpt(string id, string cat, string name, string desc, string svc,
+            int optStart, int defStart, RiskLevel risk, string presets)
+        {
+            TuneItem t;
+            if (optStart == defStart)
+            {
+                // Optimized==Default entry would always read 已优化 and the
+                // stop command would never run. Command-only: stop now,
+                // restore starts it again; start type stays at the default.
+                t = I("服务优化", id, cat, name,
+                    desc + "（默认已是该启动类型，本项立即停止服务；取消勾选重新启动。）",
+                    risk, OsScope.All, EffectKind.Immediate, presets);
+                t.Command = "sc.exe stop " + svc + " & exit /b 0";
+                t.CommandRestore = "sc.exe start " + svc + " & exit /b 0";
+                return t;
+            }
+            t = I("服务优化", id, cat, name, desc, risk, OsScope.All, EffectKind.Immediate, presets,
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\" + svc, "Start", optStart, defStart));
+            t.Command = "sc.exe stop " + svc + " & exit /b 0";
+            // Restore must exist or the item counts as irreversible:
+            // auto-default services restart, manual-default get start type
+            // re-asserted via sc config (entry restore writes it too).
+            t.CommandRestore = defStart == 2
+                ? "sc.exe start " + svc + " & exit /b 0"
+                : "sc.exe config " + svc + " start= demand & exit /b 0";
+            return t;
+        }
+
+        public static List<TuneItem> All()
+        {
+            List<TuneItem> L = new List<TuneItem>();
+            RiskLevel SF = RiskLevel.Safe, OP = RiskLevel.Optional, CA = RiskLevel.Caution;
+            OsScope A = OsScope.All, W10 = OsScope.Win10, W11 = OsScope.Win11;
+            EffectKind IM = EffectKind.Immediate, EX = EffectKind.Explorer, LO = EffectKind.Logoff, RB = EffectKind.Reboot;
+            string SVC = "服务优化", NET = "网络优化", PRI = "隐私控制", SEC = "安全管理", CLN = "垃圾清理", FIX = "系统修复", DISK = "磁盘优化";
+
+            // ================= 服务优化 =================
+            L.Add(SvcOpt("svc_sysmain", "性能相关", "禁用 SysMain（原 Superfetch）", "SSD 机器上收益小，常导致磁盘占用高。机械硬盘建议保留。与「延迟启动 Superfetch 服务」互斥，二选一。", "SysMain", 4, 2, OP, "gaming"));
+            L.Add(SvcOpt("svc_diagtrack", "遥测诊断", "禁用诊断跟踪服务 DiagTrack", "向微软发送诊断/遥测数据的核心服务。", "DiagTrack", 4, 2, OP, "privacy"));
+            L.Add(SvcOpt("svc_dmwappush", "遥测诊断", "禁用 WAP Push 消息路由", "遥测相关的推送路由服务，日常用不到。", "dmwappushservice", 4, 3, OP, "privacy"));
+            L.Add(SvcOpt("svc_retaildemo", "无用服务", "禁用零售演示服务", "商场演示模式服务，家用机用不到。", "RetailDemo", 4, 3, SF, "conservative,gaming,privacy"));
+            L.Add(SvcOpt("svc_fax", "无用服务", "禁用传真服务", "不用传真机可禁用。", "Fax", 4, 3, SF, "conservative,gaming"));
+            L.Add(SvcOpt("svc_xblsave", "游戏相关", "禁用 Xbox 游戏存档服务", "不玩 Xbox/微软商店游戏可禁用。", "XblGameSave", 4, 3, OP, ""));
+            L.Add(SvcOpt("svc_xboxnet", "游戏相关", "禁用 Xbox 网络服务", "不玩 Xbox 联机游戏可禁用。", "XboxNetApiSvc", 4, 3, OP, ""));
+            L.Add(SvcOpt("svc_xblauth", "游戏相关", "禁用 Xbox 身份验证服务", "不登录 Xbox 应用可禁用，微软商店游戏可能受影响。", "XblAuthManager", 4, 3, OP, ""));
+            L.Add(SvcOpt("svc_mapsbroker", "无用服务", "禁用下载地图管理器", "不用离线地图可禁用。", "MapsBroker", 4, 2, OP, "gaming,privacy"));
+            L.Add(SvcOpt("svc_lfsvc", "定位相关", "禁用地理位置服务", "关闭系统定位服务，天气/地图等定位功能失效。", "lfsvc", 4, 3, OP, "privacy"));
+            L.Add(SvcOpt("svc_remote_registry", "远程相关", "禁用远程注册表服务", "禁止远程修改本机注册表，更安全。", "RemoteRegistry", 4, 3, SF, "conservative,privacy"));
+            L.Add(SvcOpt("svc_ajrouter", "无用服务", "禁用 AllJoyn 路由服务", "物联网设备发现协议，日常用不到。", "AJRouter", 4, 3, SF, "conservative,gaming"));
+            L.Add(SvcOpt("svc_wallet", "无用服务", "禁用 Wallet 钱包服务", "不用微软钱包/NFC 支付可禁用。", "WalletService", 4, 3, SF, "conservative"));
+            L.Add(SvcOpt("svc_phone", "无用服务", "禁用电话服务 PhoneSvc", "台式机/无 SIM 笔记本用不到。", "PhoneSvc", 4, 3, OP, ""));
+            L.Add(SvcOpt("svc_icssvc", "无用服务", "禁用移动热点服务", "不用电脑开热点可禁用。", "icssvc", 4, 3, OP, ""));
+            L.Add(SvcOpt("svc_wmpnetwork", "媒体相关", "禁用媒体播放器网络共享服务", "不用 Windows Media Player 共享媒体可禁用。", "WMPNetworkSvc", 4, 3, OP, "privacy"));
+            L.Add(SvcOpt("svc_wersvc", "遥测诊断", "禁用错误报告服务", "程序崩溃不再向微软发送报告。", "WerSvc", 4, 3, OP, "privacy"));
+            L.Add(SvcOpt("svc_pcasvc", "无用服务", "禁用程序兼容性助手", "不再弹出兼容性提示，老程序兼容检测失效。", "PcaSvc", 4, 2, OP, "gaming"));
+            L.Add(SvcOpt("svc_trkwks", "无用服务", "禁用分布式链接跟踪客户端", "维护 NTFS 快捷方式链接，日常可禁用。", "TrkWks", 4, 2, OP, "gaming"));
+            L.Add(SvcOpt("svc_remoteaccess", "远程相关", "禁用路由和远程访问服务", "不用 VPN 服务器/路由功能可禁用。", "RemoteAccess", 4, 3, OP, "privacy"));
+            L.Add(SvcOpt("svc_printnotify", "打印相关", "禁用打印机通知服务", "不用打印机可禁用，打印相关弹窗消失。", "PrintNotify", 4, 3, OP, ""));
+            L.Add(SvcOpt("svc_spooler_off", "打印相关", "禁用打印后台处理服务", "完全不用打印机/虚拟打印机时禁用，省资源。需要打印时勿关。", "Spooler", 4, 2, CA, ""));
+            L.Add(SvcOpt("svc_wsearch_manual", "性能相关", "Windows Search 改为手动", "文件索引改为按需启动，减少后台磁盘占用，搜索变慢。与磁盘优化「关闭磁盘索引服务」（禁用）互斥，二选一。", "WSearch", 3, 2, OP, "gaming"));
+            L.Add(SvcOpt("svc_bits_manual", "更新相关", "BITS 后台传输改为手动", "更新下载按需启动，减少后台占用。", "BITS", 3, 3, OP, ""));
+            L.Add(SvcOpt("svc_dosvc_manual", "更新相关", "传递优化服务改为手动", "减少更新分发占用的带宽与后台活动。", "DoSvc", 3, 2, OP, "gaming"));
+            L.Add(SvcOpt("svc_wuauserv_manual", "更新相关", "Windows Update 改为手动", "更新不再自动后台运行，需手动检查更新。注意及时打补丁。", "wuauserv", 3, 3, CA, ""));
+            L.Add(SvcOpt("svc_usosvc_manual", "更新相关", "更新 Orchestrator 改为手动", "减少更新调度后台活动，与上一项配合。", "UsoSvc", 3, 2, CA, ""));
+            L.Add(SvcOpt("svc_dps_manual", "遥测诊断", "诊断策略服务改为手动", "减少诊断后台活动，疑难解答按需启动。", "DPS", 3, 2, OP, "privacy"));
+            L.Add(SvcOpt("svc_wdi_manual", "遥测诊断", "诊断系统主机改为手动", "与诊断策略服务配合，减少后台诊断。", "WdiServiceHost", 3, 3, OP, "privacy"));
+            L.Add(SvcOpt("svc_ssh_agent_manual", "远程相关", "OpenSSH 代理改为手动", "不用 SSH 密钥代理时按需启动。", "ssh-agent", 3, 3, OP, ""));
+            L.Add(SvcOpt("svc_sensor", "定位相关", "禁用传感器服务", "台式机无传感器可禁用。", "SensorService", 4, 3, OP, "privacy"));
+            L.Add(SvcOpt("svc_touch_keyboard_manual", "无用服务", "触摸键盘服务改为手动", "不用触摸键盘/手写时按需启动。", "TabletInputService", 3, 3, OP, ""));
+            L.Add(SvcOpt("svc_bitlocker_off", "加密相关", "禁用 BitLocker 服务", "禁用 BitLocker 驱动器加密服务 BDESVC，不再自动加密。已加密的盘需另行解密。", "BDESVC", 4, 3, OP, "gaming"));
+
+            // ================= 网络优化 =================
+            L.Add(I(NET, "net_throttling", "延迟优化", "关闭网络限流（NetworkThrottlingIndex）", "解除多媒体网络限流，降低游戏/直播延迟。", OP, A, RB, "gaming",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", -1, null)));
+            L.Add(I(NET, "net_responsiveness", "延迟优化", "系统响应度调为游戏模式", "SystemResponsiveness 设 0，前台程序获得更多 CPU。", OP, A, RB, "gaming",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 0, 20)));
+            L.Add(Cmd(I(NET, "net_nagle", "延迟优化", "禁用 Nagle 算法（降低小包延迟）", "所有网卡设置 TcpAckFrequency/TCPNoDelay，游戏与远程桌面更跟手。", CA, A, RB, "gaming"),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces' | ForEach-Object { New-ItemProperty -Path $_.PsPath -Name TcpAckFrequency -Value 1 -PropertyType DWord -Force | Out-Null; New-ItemProperty -Path $_.PsPath -Name TCPNoDelay -Value 1 -PropertyType DWord -Force | Out-Null }\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces' | ForEach-Object { Remove-ItemProperty -Path $_.PsPath -Name TcpAckFrequency -ErrorAction SilentlyContinue; Remove-ItemProperty -Path $_.PsPath -Name TCPNoDelay -ErrorAction SilentlyContinue }\""));
+            L.Add(I(NET, "net_qos", "带宽优化", "QoS 保留带宽设为 0", "解除系统保留的 20% 可保留带宽上限。", OP, A, RB, "gaming,download",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Psched", "NonBestEffortLimit", 0, null)));
+            L.Add(I(NET, "net_dns_cache_ttl", "DNS 优化", "增大 DNS 缓存时间", "DNS 缓存上限提高到 1 天，减少重复解析。", OP, A, RB, "download",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters", "MaxCacheTtl", 86400, null),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters", "MaxNegativeCacheTtl", 0, null)));
+            L.Add(Cmd(I(NET, "net_flush_dns", "DNS 优化", "刷新 DNS 缓存", "立即清空 DNS 解析缓存，解决改解析后不生效。", SF, A, IM, "broadband"),
+                "ipconfig.exe /flushdns", null));
+            L.Add(Cmd(I(NET, "net_autotuning", "带宽优化", "TCP 自动调优设为 normal", "先在网络状态里看当前 autotuninglevel，已是 normal 不用改。确保接收窗口自动调优开启，宽带跑满。", SF, A, IM, "conservative,gaming,broadband,download"),
+                "netsh.exe interface tcp set global autotuninglevel=normal",
+                "netsh.exe interface tcp set global autotuninglevel=normal"));
+            L.Add(Cmd(I(NET, "net_ecn", "带宽优化", "启用 ECN 显式拥塞通知", "先看网络状态当前 ecncapability。支持的网络下减少丢包重传。个别老路由可能异常。", OP, A, IM, "broadband,download"),
+                "netsh.exe interface tcp set global ecncapability=enabled",
+                "netsh.exe interface tcp set global ecncapability=default"));
+            L.Add(Cmd(I(NET, "net_rss", "带宽优化", "启用接收端缩放 RSS", "多核分担网卡中断，高速下载更稳。", SF, A, IM, "gaming,broadband,download"),
+                "netsh.exe interface tcp set global rss=enabled",
+                "netsh.exe interface tcp set global rss=enabled"));
+            L.Add(Cmd(I(NET, "net_rsc_off", "延迟优化", "关闭接收段合并 RSC", "关闭 RSC 可降低部分网卡延迟与兼容问题。", OP, A, IM, "gaming"),
+                "netsh.exe interface tcp set global rsc=disabled",
+                "netsh.exe interface tcp set global rsc=enabled"));
+            L.Add(I(NET, "net_llmnr_off", "安全相关", "禁用 LLMNR 名称解析", "关闭易被投毒的 LLMNR 广播解析。", OP, A, RB, "privacy",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient", "EnableMulticast", 0, null)));
+            L.Add(Cmd(I(NET, "net_netbios_off", "安全相关", "禁用 NetBIOS over TCP/IP", "关闭老旧 NetBIOS，局域网共享走 SMB 直连不受影响。", OP, A, RB, "privacy"),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object {$_.IPEnabled} | ForEach-Object { $_.SetTcpipNetbios(2) | Out-Null }\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object {$_.IPEnabled} | ForEach-Object { $_.SetTcpipNetbios(0) | Out-Null }\""));
+            L.Add(I(NET, "net_ipv6_off", "协议相关", "禁用 IPv6", "网络无 IPv6 或 IPv6 导致卡顿时禁用。部分应用/游戏可能需要 IPv6。", CA, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters", "DisabledComponents", 255, 0)));
+            L.Add(I(NET, "net_delivery_opt_off", "带宽优化", "关闭传递优化（更新 P2P 分发）", "Windows 更新不再向其它电脑上传分发，省上行带宽。", OP, A, IM, "conservative,gaming,privacy,broadband,download",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", 0, null)));
+            L.Add(Cmd(I(NET, "net_rdc_off", "带宽优化", "关闭远程差分压缩", "关闭 RDC 功能，减少文件复制时的 CPU 占用。", OP, A, RB, "gaming"),
+                "dism.exe /online /disable-feature /featurename:MSRDC-Infrastructure /norestart",
+                "dism.exe /online /enable-feature /featurename:MSRDC-Infrastructure /all /norestart"));
+            L.Add(I(NET, "net_smb_signing", "安全相关", "启用 SMB 客户端签名", "要求 SMB 签名防中间人，个别老 NAS 可能连不上。", CA, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature", 1, 0)));
+            L.Add(I(NET, "net_large_system_cache", "带宽优化", "文件系统缓存调为服务器模式", "LargeSystemCache 提高文件共享/大文件传输缓存。内存小慎用。", CA, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargeSystemCache", 1, 0)));
+            L.Add(I(NET, "net_irp_stack_client", "共享相关", "增大共享客户端栈大小", "解决访问共享时资源不足类错误。", OP, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "IRPStackSize", 30, null)));
+
+
+            L.Add(Cmd(I(NET, "net_winsock_reset", "修复入口", "重置 Winsock 目录", "解决代理残留、能上 QQ 不能上网。需重启，VPN/虚拟网卡可能需重装。", CA, A, RB, ""),
+                "netsh.exe winsock reset", null));
+            L.Add(Cmd(I(NET, "net_arp_clear", "修复入口", "清理 ARP 缓存", "清空 ARP 缓存，解决换路由/网关后连不上。", SF, A, IM, ""),
+                "netsh.exe interface ip delete arpcache & exit /b 0", null));
+            L.Add(Cmd(I(NET, "net_route_clear", "修复入口", "清理路由缓存（route -f）", "删除全部路由后自动重建默认路由，执行瞬间会断网几秒。远程桌面慎用。", CA, A, IM, ""),
+                "route.exe -f & ipconfig.exe /renew & exit /b 0", null));
+            L.Add(Cmd(I(NET, "net_dns_ali", "DNS 优化", "DNS 设为阿里 223.5.5.5 / 223.6.6.6", "所有已连接网卡 DNS 改为阿里公共 DNS。取消勾选恢复自动获取。", OP, A, IM, "broadband"),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-DnsClient | Where-Object {$_.InterfaceAlias -notmatch 'Loopback'} | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ServerAddresses ('223.5.5.5','223.6.6.6') -ErrorAction SilentlyContinue }; Clear-DnsClientCache\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-DnsClient | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }; Clear-DnsClientCache\""));
+            L.Add(Cmd(I(NET, "net_dns_114", "DNS 优化", "DNS 设为 114.114.114.114 / 114.114.115.115", "所有已连接网卡 DNS 改为 114 公共 DNS。取消勾选恢复自动获取。", OP, A, IM, ""),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-DnsClient | Where-Object {$_.InterfaceAlias -notmatch 'Loopback'} | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ServerAddresses ('114.114.114.114','114.114.115.115') -ErrorAction SilentlyContinue }; Clear-DnsClientCache\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-DnsClient | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue }; Clear-DnsClientCache\""));
+            L.Add(Cmd(I(NET, "net_congestion_cubic", "带宽优化", "TCP 拥塞控制设为 CUBIC", "先在网络状态看当前 congestionprovider，已是 cubic 不用改。取消勾选恢复默认。", OP, A, IM, "download"),
+                "netsh.exe interface tcp set supplemental template=internet congestionprovider=cubic & exit /b 0",
+                "netsh.exe interface tcp set supplemental template=internet congestionprovider=default & exit /b 0"));
+            L.Add(Cmd(I(NET, "net_congestion_bbr", "延迟优化", "TCP 拥塞控制设为 BBR（Win11/新版 Win10）", "先看网络状态是否支持 bbr，不支持会报错不生效。取消勾选恢复默认。", OP, A, IM, ""),
+                "netsh.exe interface tcp set supplemental template=internet congestionprovider=bbr & exit /b 0",
+                "netsh.exe interface tcp set supplemental template=internet congestionprovider=default & exit /b 0"));
+            L.Add(Cmd(I(NET, "net_proxy_off", "代理", "关闭系统代理", "关闭 Internet 设置里的手动代理，解决代理软件关了还上不了网。", OP, A, IM, ""),
+                "reg.exe add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\" /v ProxyEnable /t REG_DWORD /d 0 /f & exit /b 0",
+                "reg.exe add \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\" /v ProxyEnable /t REG_DWORD /d 0 /f & exit /b 0"));
+
+            // ================= 隐私控制 =================
+            L.Add(I(PRI, "pri_telemetry", "遥测诊断", "遥测级别降到最低", "AllowTelemetry 设 0（企业版为安全级，家庭/专业版为最低级）。", OP, A, RB, "privacy",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 0, null),
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection", "AllowTelemetry", 0, null)));
+            L.Add(I(PRI, "pri_ad_id", "广告跟踪", "关闭广告 ID", "应用不能再用广告 ID 跟踪你。", SF, A, IM, "privacy,conservative",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled", 0, 1)));
+            L.Add(I(PRI, "pri_app_launch_track", "广告跟踪", "关闭应用启动跟踪", "开始菜单不再根据使用习惯推荐应用。", SF, A, IM, "privacy",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackProgs", 0, 1)));
+            L.Add(I(PRI, "pri_activity_history", "活动记录", "关闭活动历史上传", "活动历史不上传云端、不跨设备同步。", OP, A, RB, "privacy",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "PublishUserActivities", 0, null),
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "UploadUserActivities", 0, null)));
+            L.Add(I(PRI, "pri_location", "位置传感器", "关闭系统位置定位", "所有应用不能获取设备位置。", OP, A, IM, "privacy",
+                S("HKCU", @"Software\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}", "Value", "Deny", "Allow")));
+            L.Add(I(PRI, "pri_typing", "输入数据", "关闭打字/墨迹数据收集", "不再发送键入与手写数据改善识别。", OP, A, IM, "privacy",
+                D("HKCU", @"Software\Microsoft\Input\TIPC", "Enabled", 0, 1)));
+            L.Add(I(PRI, "pri_voice_activation", "语音", "关闭语音激活助手", "应用不能在后台监听唤醒词。", OP, A, IM, "privacy",
+                S("HKCU", @"Software\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\{2227E718-087D-4D84-B5D9-964F713FFB9C}", "Value", "Deny", "Allow")));
+            L.Add(I(PRI, "pri_find_device", "位置传感器", "关闭「查找我的设备」", "设备位置不再上报微软账户。", OP, A, IM, "privacy",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\FindMyDevice", "AllowFindMyDevice", 0, null)));
+            L.Add(I(PRI, "pri_clipboard_sync", "剪贴板", "关闭剪贴板云同步", "剪贴板内容不跨设备同步。", OP, A, IM, "privacy",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "AllowCrossDeviceClipboard", 0, null)));
+            L.Add(I(PRI, "pri_timeline_sync", "活动记录", "关闭时间线云同步", "活动记录不跨设备同步。", OP, W10, RB, "privacy",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableActivityFeed", 0, null)));
+            L.Add(I(PRI, "pri_cortana_policy", "搜索", "策略禁用 Cortana", "通过组策略禁用 Cortana。", OP, W10, RB, "privacy",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana", 0, null)));
+            L.Add(I(PRI, "pri_webcam", "摄像头麦克风", "关闭应用摄像头权限", "所有应用默认不能用摄像头。视频会议前需手动打开。", CA, A, IM, "",
+                S("HKCU", @"Software\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\{E5323777-F976-4F5B-9B55-B94699C46E44}", "Value", "Deny", "Allow")));
+            L.Add(I(PRI, "pri_microphone", "摄像头麦克风", "关闭应用麦克风权限", "所有应用默认不能用麦克风。语音通话前需手动打开。", CA, A, IM, "",
+                S("HKCU", @"Software\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\{2EEF81BE-33FA-4800-9670-1CD474972C3F}", "Value", "Deny", "Allow")));
+            L.Add(I(PRI, "pri_notifications_app", "通知", "关闭应用通知记录", "通知中心不保留应用通知历史。", OP, A, IM, "privacy",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled", 0, 1)));
+            L.Add(I(PRI, "pri_tailored", "广告跟踪", "关闭个性化体验与提示", "关闭基于诊断数据的定制提示与推荐。", SF, A, IM, "privacy,conservative",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Privacy", "TailoredExperiencesWithDiagnosticDataEnabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338393Enabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353694Enabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353696Enabled", 0, 1)));
+            L.Add(I(PRI, "pri_feedback", "遥测诊断", "关闭反馈频率", "系统不再弹窗请求反馈。", SF, A, IM, "privacy,conservative",
+                D("HKCU", @"Software\Microsoft\Siuf\Rules", "NumberOfSIUFInPeriod", 0, null)));
+            L.Add(I(PRI, "pri_diag_viewer", "遥测诊断", "关闭诊断数据查看器收集", "不保留本地诊断数据副本。", OP, A, RB, "privacy",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowDiagnosticDataViewer", 0, null)));
+            L.Add(I(PRI, "pri_internet_explorer_suggest", "搜索", "关闭设置应用在线提示", "设置里不显示在线技巧与推荐。", OP, W11, IM, "privacy",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "AllowOnlineTips", 0, null)));
+
+
+            L.Add(I(PRI, "pri_background_apps", "后台应用", "关闭后台应用（全局）", "应用不在前台时不再后台运行，省电省流量；邮件/聊天推送可能延迟。Win11 部分应用需在设置里逐个关。", OP, A, IM, "privacy",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1, 0)));
+            L.Add(I(PRI, "pri_clipboard_history", "剪贴板", "关闭剪贴板历史记录", "Win+V 不再保存复制历史。", OP, A, IM, "privacy",
+                D("HKCU", @"Software\Microsoft\Clipboard", "EnableClipboardHistory", 0, 1)));
+            L.Add(I(PRI, "pri_explorer_recent", "活动记录", "关闭资源管理器最近/常用记录", "快速访问不显示最近文件与常用文件夹。", SF, A, EX, "privacy,conservative",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer", "ShowRecent", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer", "ShowFrequent", 0, 1)));
+            L.Add(I(PRI, "pri_input_personalization", "输入数据", "关闭输入个性化收集", "不再收集键入/手写数据做个性化词库，云端输入建议受影响。", OP, A, IM, "privacy",
+                D("HKCU", @"Software\Microsoft\InputPersonalization", "RestrictImplicitTextCollection", 1, 0),
+                D("HKCU", @"Software\Microsoft\InputPersonalization", "RestrictImplicitInkCollection", 1, 0),
+                D("HKCU", @"Software\Microsoft\InputPersonalization\TrainedDataStore", "HarvestContacts", 0, 1)));
+            L.Add(I(PRI, "pri_windows_tips", "广告跟踪", "关闭 Windows 提示与建议", "关闭开始/锁屏/设置里的提示、建议与推荐内容。", SF, A, IM, "privacy,conservative",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338387Enabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338388Enabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338389Enabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-310093Enabled", 0, 1)));
+            L.Add(I(PRI, "pri_diag_tailored_off", "遥测诊断", "关闭诊断数据个性化体验", "微软不再用诊断数据推送定制体验与广告。", SF, A, IM, "privacy,conservative",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Privacy", "TailoredExperiencesWithDiagnosticDataEnabled", 0, 1)));
+            L.Add(I(PRI, "pri_start_recommend", "广告跟踪", "关闭开始菜单推荐（Win11）", "开始菜单不显示推荐文件与应用。Win10 无此项。", OP, W11, EX, "privacy",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_IrisRecommendations", 0, 1)));
+
+            // ================= 安全管理 =================
+            L.Add(I(SEC, "sec_uac_admin", "账户控制", "UAC 提升时要求确认（管理员）", "管理员提升权限时在安全桌面确认，防静默提权。", SF, A, RB, "conservative",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorAdmin", 2, 5),
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA", 1, 1)));
+            L.Add(I(SEC, "sec_uac_standard", "账户控制", "UAC 标准用户要求输入凭据", "标准用户提升时必须输入管理员凭据。", OP, A, RB, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorUser", 1, 3)));
+            L.Add(I(SEC, "sec_defender_pua", "Defender", "开启 Defender 潜在有害应用防护", "拦截捆绑软件/广告软件类 PUA。", SF, A, IM, "conservative",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender", "PUAProtection", 1, null)));
+            L.Add(I(SEC, "sec_defender_cloud", "Defender", "开启 Defender 云保护", "云端实时判定新威胁。", SF, A, IM, "conservative",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet", "SpynetReporting", 2, null),
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet", "SubmitSamplesConsent", 1, null)));
+            L.Add(I(SEC, "sec_smartscreen", "应用防护", "开启 SmartScreen 应用检查", "运行未知程序时检查信誉。", SF, A, IM, "conservative",
+                S("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen", "1", null),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\AppHost", "EnableWebContentEvaluation", 1, 1)));
+            L.Add(Cmd(I(SEC, "sec_firewall_on", "防火墙", "开启 Windows 防火墙（全部配置文件）", "确保域/专用/公用三类防火墙都开启。取消勾选不关闭防火墙。", SF, A, IM, "conservative"),
+                "netsh.exe advfirewall set allprofiles state on",
+                "netsh.exe advfirewall set allprofiles state on"));
+            L.Add(I(SEC, "sec_rdp_off", "远程访问", "关闭远程桌面", "禁止远程桌面连接本机。不用远程桌面时建议关。取消勾选删除显式值、恢复系统默认（默认拒绝连接），不会开启远程桌面。", OP, A, IM, "privacy",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", 1, null)));
+            L.Add(I(SEC, "sec_remote_assist_off", "远程访问", "关闭远程协助", "禁止远程协助邀请。", SF, A, IM, "conservative,privacy",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Remote Assistance", "fAllowToGetHelp", 0, 1)));
+            L.Add(I(SEC, "sec_autoplay_off", "移动介质", "关闭自动播放/自动运行", "插入 U 盘不自动运行程序，防病毒传播。", SF, A, IM, "conservative",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers", "DisableAutoplay", 1, 0),
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoDriveTypeAutoRun", 255, null)));
+            L.Add(Cmd(I(SEC, "sec_smb1_off", "共享安全", "关闭 SMB1 协议", "关闭过时且高危的 SMB1。老 NAS/打印机可能受影响。", OP, A, RB, "conservative"),
+                "dism.exe /online /disable-feature /featurename:SMB1Protocol /norestart",
+                "dism.exe /online /enable-feature /featurename:SMB1Protocol /all /norestart"));
+            L.Add(I(SEC, "sec_wdigest_off", "凭据保护", "禁止 WDigest 明文凭据缓存", "内存中不再缓存明文密码，防 Mimikatz 抓取。", OP, A, RB, "conservative",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest", "UseLogonCredential", 0, null)));
+            L.Add(I(SEC, "sec_lsass_ppl", "凭据保护", "启用 LSASS 受保护进程", "LSA 作为受保护进程运行，防凭据窃取。个别驱动可能不兼容。", CA, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "RunAsPPL", 1, null)));
+            L.Add(Cmd(I(SEC, "sec_guest_off", "账户控制", "禁用 Guest 来宾账户", "确保来宾账户处于禁用状态。", SF, A, IM, "conservative"),
+                "net.exe user guest /active:no", "net.exe user guest /active:no"));
+            L.Add(I(SEC, "sec_password_expiry", "账户控制", "密码最长使用期限 90 天", "本地账户密码 90 天过期提醒更换。", OP, A, IM, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "PasswordExpiryWarning", 14, null)));
+            L.Add(Cmd(I(SEC, "sec_lockout", "账户控制", "账户锁定策略（5 次锁定 15 分钟）", "密码输错 5 次锁定账户 15 分钟，防暴力破解。", OP, A, IM, ""),
+                "net.exe accounts /lockoutthreshold:5 /lockoutduration:15 /lockoutwindow:15",
+                "net.exe accounts /lockoutthreshold:0"));
+            L.Add(I(SEC, "sec_share_password", "共享安全", "开启共享密码保护", "访问本机共享必须输账户密码（关闭来宾共享模式）。系统默认即开启，本项用于修复被设为来宾模式的值；取消勾选删除显式值、恢复系统默认。", OP, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "forceguest", 0, null)));
+            L.Add(I(SEC, "sec_macro_block", "应用防护", "Office 阻止来自网络的宏", "Word/Excel 打开网络下载文件时阻止宏运行。", OP, A, IM, "conservative",
+                D("HKCU", @"Software\Policies\Microsoft\Office\16.0\Word\Security", "blockcontentexecutionfrominternet", 1, null),
+                D("HKCU", @"Software\Policies\Microsoft\Office\16.0\Excel\Security", "blockcontentexecutionfrominternet", 1, null),
+                D("HKCU", @"Software\Policies\Microsoft\Office\16.0\PowerPoint\Security", "blockcontentexecutionfrominternet", 1, null)));
+            L.Add(I(SEC, "sec_script_host_off", "应用防护", "禁用 Windows 脚本宿主", "禁止 .vbs/.js 脚本直接运行，防脚本病毒。用脚本工具时勿关。", CA, A, IM, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows Script Host\Settings", "Enabled", 0, null)));
+            L.Add(I(SEC, "sec_last_user_hide", "登录安全", "登录界面不显示上次用户名", "登录时需手动输入用户名，防账户枚举。", OP, A, RB, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "DontDisplayLastUserName", 1, 0)));
+            L.Add(I(SEC, "sec_ctrl_alt_del", "登录安全", "登录需按 Ctrl+Alt+Del", "防仿冒登录界面窃取密码。", OP, A, RB, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "DisableCAD", 0, 1)));
+            L.Add(I(SEC, "sec_bitlocker_auto_off", "加密相关", "禁用 BitLocker 自动加密", "阻止系统自动启用设备加密（新装系统/新盘不再自动加密）。", OP, A, RB, "gaming,conservative",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\BitLocker", "PreventDeviceEncryption", 1, null)));
+            L.Add(Cmd(I(SEC, "sec_bitlocker_decrypt", "加密相关", "关闭 BitLocker 并解密系统盘", "对系统盘执行 manage-bde -off 开始解密，解密在后台进行，耗时取决于数据量。取消勾选不重新加密。", CA, A, IM, ""),
+                "manage-bde.exe -off %SystemDrive%", null));
+
+            // ================= 垃圾清理 =================
+            L.Add(Cmd(I(CLN, "cln_user_temp", "临时文件", "清理用户临时文件", "删除 %TEMP% 下临时文件，占用中的自动跳过。", SF, A, IM, "conservative"),
+                "del /q /s /f \"%TEMP%\\*\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_win_temp", "临时文件", "清理 Windows 临时文件", "删除 C:\\Windows\\Temp 下临时文件。", SF, A, IM, "conservative"),
+                "del /q /s /f \"%SystemRoot%\\Temp\\*\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_recycle", "回收站", "清空回收站", "永久删除回收站全部内容，不可恢复。", CA, A, IM, ""),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Clear-RecycleBin -Force -ErrorAction SilentlyContinue\"", null));
+            L.Add(Cmd(I(CLN, "cln_thumb_cache", "缓存", "清理缩略图缓存", "删除资源管理器缩略图缓存，之后自动重建。", SF, A, EX, "conservative"),
+                "del /q /f \"%LocalAppData%\\Microsoft\\Windows\\Explorer\\thumbcache_*.db\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_icon_cache", "缓存", "清理图标缓存", "删除图标缓存，解决图标白板/错乱，之后自动重建。", SF, A, EX, ""),
+                "del /q /f \"%LocalAppData%\\Microsoft\\Windows\\Explorer\\iconcache_*.db\" >nul 2>&1 & del /q /f \"%LocalAppData%\\IconCache.db\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_wu_cache", "系统缓存", "清理 Windows Update 下载缓存", "停更新服务后删除已下载更新包，释放数 GB 空间。", OP, A, IM, ""),
+                "net.exe stop wuauserv /y >nul 2>&1 & del /q /s /f \"%SystemRoot%\\SoftwareDistribution\\Download\\*\" >nul 2>&1 & net.exe start wuauserv >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_delivery_cache", "系统缓存", "清理传递优化缓存", "删除更新分发缓存文件。", SF, A, IM, "conservative"),
+                "del /q /s /f \"%SystemRoot%\\SoftwareDistribution\\DeliveryOptimization\\*\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_crash_dump", "系统缓存", "清理崩溃转储与错误报告", "删除内存转储、WER 错误报告存档。", OP, A, IM, ""),
+                "del /q /s /f \"%SystemRoot%\\Minidump\\*\" >nul 2>&1 & del /q /f \"%SystemRoot%\\MEMORY.DMP\" >nul 2>&1 & del /q /s /f \"%ProgramData%\\Microsoft\\Windows\\WER\\*\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_prefetch", "系统缓存", "清理预读取文件", "删除 Prefetch 预读取记录，之后自动重建。", OP, A, IM, ""),
+                "del /q /f \"%SystemRoot%\\Prefetch\\*.pf\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_edge_cache", "浏览器缓存", "清理 Edge 缓存", "删除 Edge 浏览器缓存（不删收藏/密码/Cookie）。先关闭 Edge。", OP, A, IM, ""),
+                "del /q /s /f \"%LocalAppData%\\Microsoft\\Edge\\User Data\\Default\\Cache\\*\" >nul 2>&1 & del /q /s /f \"%LocalAppData%\\Microsoft\\Edge\\User Data\\Default\\Code Cache\\*\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_chrome_cache", "浏览器缓存", "清理 Chrome 缓存", "删除 Chrome 浏览器缓存（不删收藏/密码/Cookie）。先关闭 Chrome。", OP, A, IM, ""),
+                "del /q /s /f \"%LocalAppData%\\Google\\Chrome\\User Data\\Default\\Cache\\*\" >nul 2>&1 & del /q /s /f \"%LocalAppData%\\Google\\Chrome\\User Data\\Default\\Code Cache\\*\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_directx_cache", "缓存", "清理 DirectX 着色器缓存", "删除着色器缓存，解决部分游戏卡顿/花屏，之后重建。", OP, A, IM, "gaming"),
+                "del /q /s /f \"%LocalAppData%\\D3DSCache\\*\" >nul 2>&1 & del /q /s /f \"%LocalAppData%\\NVIDIA\\DXCache\\*\" >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_font_cache", "缓存", "清理字体缓存", "删除字体缓存，解决字体显示异常，之后重建。", OP, A, RB, ""),
+                "net.exe stop FontCache /y >nul 2>&1 & del /q /f \"%SystemRoot%\\ServiceProfiles\\LocalService\\AppData\\Local\\FontCache\\*\" >nul 2>&1 & net.exe start FontCache >nul 2>&1 & exit /b 0", null));
+            L.Add(Cmd(I(CLN, "cln_old_logs", "系统缓存", "清理系统旧日志文件", "删除 Windows\\Logs 下旧日志。", SF, A, IM, "conservative"),
+                "del /q /s /f \"%SystemRoot%\\Logs\\*.log\" >nul 2>&1 & del /q /s /f \"%SystemRoot%\\Logs\\*.etl\" >nul 2>&1 & exit /b 0", null));
+            L.Add(CmdT(I(CLN, "cln_component_cleanup", "系统缓存", "清理组件存储（WinSxS）", "DISM 清理旧组件版本，释放数 GB。耗时较久，不可回滚。", CA, A, IM, ""),
+                "dism.exe /online /cleanup-image /startcomponentcleanup", null, 3600));
+            L.Add(Cmd(I(CLN, "cln_windows_old", "系统缓存", "删除 Windows.old 旧系统", "升级后旧系统备份，删除后不能回退旧版本。", CA, A, IM, ""),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"if(Test-Path $env:SystemDrive\\Windows.old){ takeown /f $env:SystemDrive\\Windows.old /r /d y | Out-Null; icacls $env:SystemDrive\\Windows.old /grant administrators:F /t | Out-Null; Remove-Item $env:SystemDrive\\Windows.old -Recurse -Force -ErrorAction SilentlyContinue }\"", null));
+
+            // ================= 系统修复 =================
+            L.Add(CmdT(I(FIX, "fix_sfc", "系统文件", "SFC 扫描修复系统文件", "sfc /scannow 检查并修复受保护系统文件。耗时 5-20 分钟。", SF, A, IM, "conservative"),
+                "sfc.exe /scannow", null, 3600));
+            L.Add(CmdT(I(FIX, "fix_dism_restore", "系统文件", "DISM 修复组件存储", "DISM RestoreHealth 从更新源修复组件损坏。耗时较久，需联网或本地源。", OP, A, IM, ""),
+                "dism.exe /online /cleanup-image /restorehealth", null, 3600));
+            L.Add(CmdT(I(FIX, "fix_dism_check", "系统文件", "DISM 检查组件存储健康", "只检查不修复，快速判断组件是否损坏。", SF, A, IM, "conservative"),
+                "dism.exe /online /cleanup-image /checkhealth", null, 600));
+            L.Add(CmdT(I(FIX, "fix_chkdsk_scan", "磁盘", "磁盘扫描（C 盘在线扫描）", "chkdsk /scan 在线扫描文件系统错误，不重启。", SF, A, IM, "conservative"),
+                "chkdsk.exe %SystemDrive% /scan", null, 1800));
+            L.Add(Cmd(I(FIX, "fix_network_reset", "网络", "重置网络栈（Winsock + TCP/IP）", "解决能上 QQ 不能上网、代理残留等问题。需重启，VPN/虚拟网卡可能需重装。", CA, A, RB, ""),
+                "netsh.exe winsock reset & netsh.exe int ip reset & ipconfig.exe /release & ipconfig.exe /renew & ipconfig.exe /flushdns", null));
+            L.Add(Cmd(I(FIX, "fix_firewall_reset", "网络", "重置防火墙为默认", "防火墙规则恢复默认，自定义放行规则会丢失。", CA, A, IM, ""),
+                "netsh.exe advfirewall reset", null));
+            L.Add(Cmd(I(FIX, "fix_wu_reset", "更新", "重置 Windows Update 组件", "停服务、重命名缓存目录、重启服务，解决更新卡住/报错。", OP, A, IM, ""),
+                "net.exe stop wuauserv /y & net.exe stop bits /y & net.exe stop cryptsvc /y & ren \"%SystemRoot%\\SoftwareDistribution\" SoftwareDistribution.old & ren \"%SystemRoot%\\System32\\catroot2\" catroot2.old & net.exe start cryptsvc & net.exe start bits & net.exe start wuauserv & exit /b 0", null));
+            L.Add(Cmd(I(FIX, "fix_store_reset", "应用", "重置微软商店缓存", "wsreset 清理商店缓存，解决商店打不开/下载失败。", SF, A, IM, "conservative"),
+                "wsreset.exe", null));
+            L.Add(Cmd(I(FIX, "fix_time_sync", "时间", "同步系统时间", "重新注册并同步 Windows 时间服务。", SF, A, IM, "conservative"),
+                "net.exe stop w32time /y >nul 2>&1 & w32tm.exe /unregister >nul 2>&1 & w32tm.exe /register >nul 2>&1 & net.exe start w32time & w32tm.exe /resync /force & exit /b 0", null));
+            L.Add(Cmd(I(FIX, "fix_gpupdate", "策略", "刷新组策略", "立即应用组策略变更。", SF, A, IM, ""),
+                "gpupdate.exe /force", null));
+            L.Add(Cmd(I(FIX, "fix_power_restore", "电源", "恢复默认电源计划", "电源计划恢复出厂默认，自定义计划丢失。", CA, A, IM, ""),
+                "powercfg.exe /restoredefaultschemes", null));
+            L.Add(Cmd(I(FIX, "fix_search_rebuild", "搜索", "重建搜索索引", "删除索引数据库并重启 Search 服务，解决搜索无结果。重建需时间。", OP, A, IM, ""),
+                "net.exe stop WSearch /y & del /q /s /f \"%ProgramData%\\Microsoft\\Search\\Data\\Applications\\Windows\\*\" >nul 2>&1 & net.exe start WSearch & exit /b 0", null));
+            L.Add(Cmd(I(FIX, "fix_spooler_reset", "打印", "修复打印服务（清队列重启）", "停 Spooler、清空打印队列、重启服务，解决打印卡住。", SF, A, IM, "conservative"),
+                "net.exe stop Spooler /y & del /q /f \"%SystemRoot%\\System32\\spool\\PRINTERS\\*\" >nul 2>&1 & net.exe start Spooler & exit /b 0", null));
+            L.Add(Cmd(I(FIX, "fix_audio_restart", "声音", "重启音频服务", "重启 Windows Audio，解决突然没声音。", SF, A, IM, "conservative"),
+                "net.exe stop Audiosrv /y & net.exe start Audiosrv & exit /b 0", null));
+            L.Add(Cmd(I(FIX, "fix_explorer_restart", "桌面", "重启资源管理器", "桌面/任务栏卡死时重启 Explorer。", SF, A, IM, "conservative"),
+                "taskkill.exe /f /im explorer.exe & start explorer.exe", null));
+
+            // ================= 按清单新增 =================
+            string SYS = "系统优化", SECU = "安全更新", ORG = "清理组织管理";
+            L.Add(I(SYS, "sys_no_error_report", "系统", "禁止 Windows 发送错误报告", "程序崩溃不再向微软发送错误报告。", OP, A, IM, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\Windows Error Reporting", "Disabled", 1, 0),
+                D("HKCU", @"Software\Microsoft\Windows\Windows Error Reporting", "Disabled", 1, 0)));
+            L.Add(Cmd(I(SYS, "sys_no_restore_point", "系统", "关闭系统保护并删除还原点", "关闭系统保护并删除全部还原点，释放磁盘。删除后不能用还原点恢复。", CA, A, IM, ""),
+                "powershell.exe -NoProfile -Command \"Disable-ComputerRestore -Drive $env:SystemDrive\" & vssadmin.exe delete shadows /all /quiet & exit /b 0", null));
+            L.Add(I(SYS, "sys_no_uac", "系统", "关闭用户账户控制（UAC）", "不再弹 UAC 确认，安全性降低。需重启生效。", CA, A, RB, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA", 0, 1)));
+            L.Add(I(SYS, "sys_no_ceip", "系统", "关闭客户体验改善计划", "不再参加客户体验改善计划（CEIP）。", OP, A, IM, "",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\SQMClient\Windows", "CEIPEnable", 0, 1),
+                D("HKLM", @"SOFTWARE\Microsoft\SQMClient\Windows", "CEIPEnable", 0, 1)));
+            L.Add(I(SYS, "sys_hide_action_center", "任务栏", "隐藏操作中心任务栏图标", "任务栏不再显示操作中心/通知图标。", OP, A, EX, "",
+                D("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableNotificationCenter", 1, null)));
+            L.Add(I(SYS, "sys_no_crash_dump", "系统", "禁用内存转储", "蓝屏不再写内存转储文件，省磁盘。", OP, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled", 0, 3)));
+            L.Add(Cmd(I(SYS, "sys_no_homegroup", "服务", "关闭家庭组", "禁用家庭组监听与提供程序服务（Win10）。", OP, W10, IM, ""),
+                "sc.exe config HomeGroupListener start= disabled & sc.exe stop HomeGroupListener & sc.exe config HomeGroupProvider start= disabled & sc.exe stop HomeGroupProvider & exit /b 0", null));
+            L.Add(I(SYS, "sys_win11_classic_menu", "右键菜单", "Win11 恢复经典右键菜单", "右键直接显示完整菜单，不用再点显示更多选项。", OP, W11, EX, "",
+                S("HKCU", @"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32", "", "", null)));
+            L.Add(I(SYS, "sys_no_recent_docs", "隐私", "禁止最近文档记录", "不再记录我最近的文档。", OP, A, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoRecentDocsHistory", 1, 0)));
+            L.Add(I(SYS, "sys_skip_ie_first_run", "应用", "跳过 IE 首次运行向导", "IE 不再弹首次运行设置向导。", SF, A, IM, "",
+                D("HKCU", @"Software\Policies\Microsoft\Internet Explorer\Main", "DisableFirstRunCustomize", 1, 0)));
+            L.Add(I(SYS, "sys_desktop_this_pc", "桌面", "桌面上显示此电脑", "桌面显示此电脑图标。", SF, A, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel", "{20D04FE0-3AEA-1069-A2D8-08002B30309D}", 0, 1)));
+            L.Add(I(SYS, "sys_desktop_user_folder", "桌面", "桌面上显示个人文件夹", "桌面显示用户个人文件夹图标。", SF, A, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel", "{59031a47-3f72-44a7-89c5-5595fe6b30ee}", 0, 1)));
+            L.Add(I(SYS, "sys_taskbar_combine", "任务栏", "任务栏始终合并", "任务栏按钮始终合并、不显示标签。系统默认即合并，本项用于修复被设为不合并的值；与「任务栏按钮从不合并」互斥，二选一。取消勾选删除显式值、恢复系统默认。", OP, A, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarGlomLevel", 0, null)));
+            L.Add(I(SYS, "sys_tray_all_icons", "任务栏", "始终显示所有托盘图标和通知", "系统托盘不再折叠图标。", OP, A, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer", "EnableAutoTray", 0, 1)));
+            L.Add(I(SYS, "sys_no_shortcut_suffix", "桌面", "去掉快捷方式字样", "新建快捷方式不再带快捷方式后缀。", SF, A, EX, "",
+                new RegEntry("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer", "link", "BINARY", "00000000", "1e000000")));
+            L.Add(I(SYS, "sys_no_shortcut_arrow", "桌面", "去掉快捷方式箭头", "快捷方式图标不再显示小箭头。", OP, A, EX, "",
+                S("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons", "29", "%SystemRoot%\\System32\\shell32.dll,50", null)));
+            L.Add(I(SYS, "sys_sysmain_delayed", "服务", "延迟启动 Superfetch 服务", "SysMain 改为自动延迟启动。与「禁用 SysMain」互斥，二选一。", OP, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\SysMain", "Start", 2, 2),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\SysMain", "DelayedAutoStart", 1, 0)));
+
+            L.Add(Cmd(I(SECU, "sec_firewall_off", "防火墙", "关闭 Windows 防火墙", "关闭全部防火墙配置文件，安全性降低。", CA, A, IM, ""),
+                "netsh.exe advfirewall set allprofiles state off", "netsh.exe advfirewall set allprofiles state on"));
+            L.Add(I(SECU, "sec_defender_off", "Defender", "关闭 Windows Defender", "通过策略关闭 Defender 实时防护，安全性降低。Win11 可能被篡改保护拦截。", CA, A, RB, "",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware", 1, 0),
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring", 1, 0)));
+            L.Add(I(SECU, "sec_wu_service_off", "更新", "禁用 Windows 自动更新服务", "禁用 wuauserv 服务，系统不再自动更新。注意及时手动打补丁。", CA, A, IM, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 4, 3)));
+            L.Add(I(SECU, "sec_smartscreen_off", "应用防护", "关闭 SmartScreen 应用筛选器", "运行未知应用不再弹 SmartScreen 拦截。", CA, A, IM, "",
+                S("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen", "0", "1")));
+            L.Add(I(SECU, "sec_no_auto_driver", "更新", "禁止系统自动安装驱动", "Windows 更新不再自动下载安装驱动（ExcludeWUDriversInQualityUpdate），新设备不再自动联网搜驱动（SearchOrderConfig=0），设备元数据不再联网获取。手动装驱动不受影响；新硬件需自己装驱动。取消勾选恢复默认。含策略键，设置页可能提示组织管理。", OP, A, RB, "",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", 1, null),
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", 0, null),
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork", 1, null)));
+
+            // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
+            // 顺序为策略键 -> Edge -> MDM -> 本地组策略文件 -> 刷新组策略。
+            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含开始菜单/更新策略）", "删除 HKLM/HKCU 的 Policies 策略键（Explorer、Personalization、CloudContent、WindowsUpdate、DataCollection、System、Defender、OneDrive 等，含 WOW6432Node），并删 CurrentVersion\\Policies\\Explorer/System 里的限制值（如 HideRecentlyAddedApps、NoStartMenuMFUprogramsList，保留 UAC 默认值）。WinTune 自身写的策略项也会被清、恢复未优化。不可逆，取消勾选不恢复。", CA, A, IM, ""),
+                OrgPolicy.PolicyCleanCommand(), null, 180));
+            L.Add(Cmd(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理 Edge 浏览器策略注册表项", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理。不可逆，取消勾选不恢复。", CA, A, IM, ""),
+                OrgPolicy.EdgeCleanCommand(), null));
+            L.Add(Cmd(I(ORG, "org_clean_mdm", "组织登记", "清理 MDM 与组织登记残留", "删除 Enrollments、Provisioning\\OMADM/SyncML、PolicyManager（current/providers）、EnterpriseResourceManager、DMClient、WorkplaceJoin 残留键与 EnterpriseMgmt 计划任务。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，取消勾选不恢复。", CA, A, IM, ""),
+                OrgPolicy.MdmCleanCommand(), null));
+            L.Add(Cmd(I(ORG, "org_clean_local_gpo", "组策略", "清理本地组策略文件（Registry.pol）", "先把 GroupPolicy/GroupPolicyUsers 整目录备份到系统盘 WinTune-GPO-Backup-日期，再删其中 Registry.pol 并清组策略历史缓存。只删注册表不删此文件，刷新组策略会把限制重新应用。不可逆（可从备份目录手动拷回）。", CA, A, IM, ""),
+                OrgPolicy.LocalGpoCleanCommand(), null));
+            L.Add(CmdT(I(ORG, "org_gpupdate", "组策略", "刷新组策略（gpupdate /force）", "清理后立即刷新组策略使限制解除生效。开始菜单等用户策略仍提示时注销或重启后再看，并用上方「检测残留策略」复查。", SF, A, IM, ""),
+                "gpupdate.exe /force", null, 300));
+
+
+            L.Add(I(SYS, "sys_no_uac_shield", "桌面", "去除 UAC 小盾牌", "图标不再显示 UAC 盾牌覆盖标记。", OP, A, EX, "",
+                S("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons", "77", "%SystemRoot%\\System32\\shell32.dll,50", null)));
+            L.Add(I(SYS, "sys_no_troubleshoot_svc", "服务", "禁用疑难解答和系统诊断服务", "禁用诊断策略服务与诊断系统主机。", OP, A, IM, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\DPS", "Start", 4, 2),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\WdiServiceHost", "Start", 4, 3),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\WdiSystemHost", "Start", 4, 3)));
+
+
+            L.Add(I(SYS, "sys_no_item_checkbox", "资源管理器", "移除所选项复选框", "文件前不再显示勾选框。", OP, A, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "AutoCheckSelect", 0, 1)));
+            L.Add(Cmd(I(SYS, "sys_cmd_context_menu", "右键菜单", "显示右键命令提示符图标", "文件夹右键直接显示「在此处打开命令窗口」，不用按 Shift。", OP, A, EX, ""),
+                @"reg add ""HKCR\Directory\shell\cmd"" /v HideBasedOnVelocityId /t REG_DWORD /d 0 /f & reg delete ""HKCR\Directory\shell\cmd"" /v Extended /f & reg add ""HKCR\Directory\Background\shell\cmd"" /v HideBasedOnVelocityId /t REG_DWORD /d 0 /f & reg delete ""HKCR\Directory\Background\shell\cmd"" /v Extended /f & exit /b 0",
+                @"reg add ""HKCR\Directory\shell\cmd"" /v Extended /t REG_SZ /d """" /f & reg add ""HKCR\Directory\Background\shell\cmd"" /v Extended /t REG_SZ /d """" /f & exit /b 0"));
+            L.Add(I(SYS, "sys_small_taskbar_icons", "任务栏", "使用小任务栏图标", "任务栏图标变小，高度变窄。", OP, A, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSmallIcons", 1, 0),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSi", 0, 1)));
+            L.Add(I(SYS, "sys_no_download_warning", "安全提示", "禁用下载文件安全警告", "打开下载的文件不再弹安全警告。", CA, A, IM, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Attachments", "SaveZoneInformation", 1, 0),
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments", "SaveZoneInformation", 1, 0)));
+            L.Add(I(SYS, "sys_no_transparency", "主题", "禁用主题 Aero 透明效果", "窗口与任务栏不再透明。", OP, A, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0, 1)));
+            L.Add(I(SYS, "sys_no_update_reboot", "更新", "禁用 Windows 更新后自动重启", "更新后不自动重启电脑。", OP, A, IM, "",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU", "NoAutoRebootWithLoggedOnUsers", 1, 0)));
+            L.Add(I(SYS, "sys_no_first_logon_anim", "登录", "禁用 Windows 10 首次登录动画", "新用户首次登录不再播放动画。", OP, W10, IM, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "EnableFirstLogonAnimation", 0, 1)));
+            L.Add(I(SYS, "sys_no_lock_screen", "锁屏", "禁用 Windows 10 锁屏", "开机不再显示锁屏界面。", OP, W10, IM, "",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Personalization", "NoLockScreen", 1, null)));
+            L.Add(I(SYS, "sys_skip_lock_to_desktop", "锁屏", "启动跳过锁屏直接进入桌面", "锁定时不显示锁屏，直接到登录/桌面。", OP, A, IM, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableLockWorkstation", 1, 0)));
+            L.Add(I(SYS, "sys_hide_task_view", "任务栏", "隐藏 Windows 10 任务视图按钮", "任务栏不再显示任务视图按钮。", OP, W10, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", 0, 1)));
+            L.Add(I(SYS, "sys_hide_security_center_icon", "任务栏", "关闭任务栏安全中心图标", "任务栏托盘不再显示 Windows 安全中心图标（HideSCAHealth），安全中心本身仍运行。取消勾选恢复默认。", OP, A, EX, "",
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HideSCAHealth", 1, null)));
+            L.Add(Cmd(I(SYS, "sys_no_reserved_storage", "磁盘", "隐藏 Windows 10 系统保留空间", "关闭系统保留存储，释放约 7GB 空间。", OP, W10, IM, ""),
+                "dism /Online /Set-ReservedStorageState /State:Disabled & exit /b 0",
+                "dism /Online /Set-ReservedStorageState /State:Enabled & exit /b 0"));
+            L.Add(Irr(Cmd(I(SYS, "sys_remove_onedrive", "应用", "移除 OneDrive 安装", "卸载 OneDrive 并禁止自动安装。不可逆：取消勾选只解除禁止安装策略，不会自动装回 OneDrive，需手动重装。", CA, A, IM, ""),
+                @"taskkill /f /im OneDrive.exe & %SystemRoot%\SysWOW64\OneDriveSetup.exe /uninstall & %SystemRoot%\System32\OneDriveSetup.exe /uninstall & reg add ""HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive"" /v DisableFileSyncNGSC /t REG_DWORD /d 1 /f & exit /b 0",
+                @"reg delete ""HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive"" /v DisableFileSyncNGSC /f & exit /b 0")));
+            L.Add(I(SYS, "sys_mergeide", "硬盘", "使用 MergeIDE 工具绕过硬盘控制接口检查", "AHCI/IDE 驱动设为开机启动，换主板/接口模式不蓝屏。", CA, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\msahci", "Start", 0, 3),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\pciide", "Start", 0, 3),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\iaStorV", "Start", 0, 3),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\storahci", "Start", 0, 3)));
+            L.Add(I(SYS, "sys_no_crash_reboot", "故障", "禁用系统故障时自动重启", "蓝屏时停留显示错误，不自动重启。", OP, A, IM, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\CrashControl", "AutoReboot", 0, 1)));
+            L.Add(I(SYS, "sys_usb_power_off_remove", "USB", "安全移除后关闭 USB 设备", "安全删除硬件后切断 USB 设备电源。", OP, A, IM, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\usbhub", "DisableOnSoftRemove", 1, 0),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\usbstor", "DisableOnSoftRemove", 1, 0)));
+
+            // ================= 磁盘优化 =================
+            // 勾选=优化、点应用才执行；命令项无恢复命令的为不可逆，说明里标注。
+            L.Add(Cmd(I(DISK, "disk_no_index", "索引与服务", "关闭磁盘索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。与「Windows Search 改为手动」互斥，二选一。取消勾选恢复自动并启动。", OP, A, IM, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\WSearch", "Start", 4, 2)),
+                "sc.exe stop WSearch & exit /b 0", "sc.exe start WSearch & exit /b 0"));
+            L.Add(I(DISK, "disk_no_8dot3", "文件系统", "关闭 8.3 短文件名创建", "新建文件不再生成 8.3 短文件名，减少目录项开销；老软件可能依赖短文件名。只影响新建文件，已有短文件名不删除。重启生效，取消勾选恢复默认（按卷）。", CA, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisable8dot3NameCreation", 1, 2)));
+            // 最后访问时间：0x80000003=系统托管禁用，0x80000002=系统托管启用（Win10 1803+/Win11，
+            // 与 fsutil behavior set disablelastaccess 3/2 等效），这样未改过的机器状态显示为默认。
+            L.Add(I(DISK, "disk_no_last_access", "文件系统", "关闭最后访问时间更新", "NTFS 不再更新文件最后访问时间，减少元数据写入，SSD 友好；依赖访问时间的备份软件注意。重启生效，取消勾选恢复系统托管启用。", OP, A, RB, "",
+                new RegEntry("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableLastAccessUpdate", "DWORD", "2147483651", "2147483650")));
+            L.Add(Cmd(I(DISK, "disk_no_defrag_schedule", "优化执行", "关闭磁盘碎片整理计划", "禁用计划碎片整理任务。SSD 建议关（TRIM 仍可手动优化）；机械硬盘建议保留计划。取消勾选重新启用计划。", OP, A, IM, ""),
+                "schtasks.exe /change /tn \"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\" /disable & exit /b 0",
+                "schtasks.exe /change /tn \"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\" /enable & exit /b 0"));
+            L.Add(Cmd(I(DISK, "disk_trim_on", "优化执行", "启用 SSD TRIM", "fsutil 开启 NTFS 删除通知（TRIM），SSD 回收已删数据块、保持写入速度。已开启时重复执行无害。不可逆：本工具不提供关闭入口，取消勾选不会关闭 TRIM。", SF, A, IM, ""),
+                "fsutil.exe behavior set DisableDeleteNotify 0", null));
+            L.Add(CmdT(I(DISK, "disk_optimize_now", "优化执行", "立即优化系统盘", "对系统盘执行优化：SSD 做 TRIM 回收，机械硬盘做碎片整理。耗时较久，运行中不要关机。不可逆：执行后不能回滚。", OP, A, IM, ""),
+                "defrag.exe %SystemDrive% /O /U", null, 3600));
+            L.Add(Cmd(I(DISK, "disk_no_hibernate", "空间释放", "关闭休眠释放磁盘空间", "关闭休眠并删除 hiberfil.sys，释放数 GB；快速启动同时失效。已删除的休眠文件/休眠会话不可恢复，取消勾选可重新开启休眠（重新生成文件）。与响应/游戏/电源同名项为同一设置，二选一，不要重复勾选。", CA, A, IM, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Power", "HibernateEnabled", 0, 1)),
+                "powercfg.exe /hibernate off", "powercfg.exe /hibernate on"));
+            L.Add(I(DISK, "disk_no_autorun", "安全", "禁用驱动器自动运行", "插入 U 盘/移动硬盘不自动运行程序，防病毒传播。取消勾选恢复默认。", SF, A, IM, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoDriveTypeAutoRun", 255, null)));
+
+            return L;
+        }
+    }
+}

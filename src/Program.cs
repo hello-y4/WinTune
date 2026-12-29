@@ -1,0 +1,1612 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Management;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace WinTune
+{
+    static class Program
+    {
+        static void OnThreadException(object sender, ThreadExceptionEventArgs e)
+        {
+            try { Logger.Log("未处理异常: " + e.Exception); } catch { }
+            try
+            {
+                MessageBox.Show("发生未处理异常，已记录日志。\n" + e.Exception.Message,
+                    "WinTune", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            catch { }
+        }
+
+        [STAThread]
+        static void Main()
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            bool createdNew;
+            Mutex mutex = new Mutex(true, @"Local\WinTune.SingleInstance", out createdNew);
+            if (!createdNew)
+            {
+                MessageBox.Show("WinTune 已在运行，请切换到已打开的窗口。", "WinTune",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                mutex.Dispose();
+                return;
+            }
+            try
+            {
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += OnThreadException;
+                AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+                {
+                    try { Logger.Log("未处理异常(AppDomain): " + e.ExceptionObject); } catch { }
+                };
+                MintTheme.Refresh(); // 薄荷绿主题，浅色/深色跟随系统
+                AppPaths.Init();
+                Reg.Sys = SysDetect.Detect();
+                Logger.Log("启动 " + Reg.Sys.Summary + " 便携目录=" + AppPaths.BaseDir);
+                Application.Run(new MainForm());
+            }
+            finally
+            {
+                try { mutex.ReleaseMutex(); } catch { }
+                mutex.Dispose();
+            }
+        }
+    }
+
+    public partial class MainForm : Form
+    {
+        static readonly string[] Modules = new string[] {
+            "首页", "系统优化", "隐私控制", "网络优化", "安全更新", "垃圾清理", "软件卸载", "启动管理",
+            "共享修复", "系统修复", "磁盘优化", "备份还原", "Windows工具", "清理组织管理", "用户目录迁移" };
+
+        ListBox nav;
+        Panel content;
+        Label sysLabel;
+        // registry page controls
+        ListView list;
+        TextBox searchBox;
+        Label detailLabel, countLabel;
+        MintProgressBar progress;
+        bool restorePointEnabled = false;
+
+        List<TuneItem> allItems;
+        Dictionary<string, TuneItem> byId = new Dictionary<string, TuneItem>();
+        HashSet<string> checkedIds = new HashSet<string>();
+        Dictionary<string, bool> pendingChecks = new Dictionary<string, bool>();
+        // 本次运行已执行的开关型命令项（有恢复命令）：列表保持勾选，取消勾选点应用执行恢复命令。
+        HashSet<string> appliedCommandIds = new HashSet<string>();
+        string currentModule = "系统优化";
+        bool rebuilding = false;
+        bool applying = false;
+        Dictionary<Control, bool> savedEnabled = new Dictionary<Control, bool>();
+        int hwLoadSeq = 0;
+
+        public MainForm()
+        {
+            Text = "WinTune - Windows 10/11 个性化优化工具";
+            Width = 1180; Height = 760;
+            MinimumSize = new Size(960, 620);
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            BackColor = MintTheme.Salt;
+            ForeColor = MintTheme.Ink;
+
+            allItems = Catalog.All();
+            foreach (TuneItem it in allItems)
+            {
+                if (it.Module == "注册表优化" || it.Module == "服务优化")
+                    it.Module = "系统优化";
+                else if (it.Module == "局域网共享修复") it.Module = "共享修复";
+                else if (it.Module == "安全管理" || it.Module == "系统修复")
+                    it.Module = "安全更新";
+                // 隐私控制 / 网络优化 独立模块，不合并
+            }
+            string[] sysOnly = new string[] {
+                "sys_no_error_report", "sys_no_restore_point", "sys_no_uac", "svc_pcasvc",
+                "sys_no_ceip", "sys_hide_action_center", "sec_remote_assist_off", "net_delivery_opt_off",
+                "sys_no_defrag_schedule", "sys_no_crash_dump", "sys_no_uac_shield", "sys_no_homegroup",
+                "power_no_hibernate", "sys_win11_classic_menu", "sec_smartscreen_off", "net_ipv6_off",
+                "sys_no_recent_docs", "sys_skip_ie_first_run", "sys_desktop_this_pc", "sys_desktop_user_folder",
+                "sys_taskbar_combine", "sys_tray_all_icons", "sys_no_search_ad", "tb_search_icon",
+                "sys_no_shortcut_suffix", "sys_no_shortcut_arrow", "exp_ext", "sys_no_search_index",
+                "sys_no_troubleshoot_svc", "sys_sysmain_delayed", "sys_no_item_checkbox", "sys_cmd_context_menu", "sys_small_taskbar_icons", "sys_no_download_warning", "sys_no_transparency", "sys_no_update_reboot", "sys_no_first_logon_anim", "sys_no_lock_screen", "sys_skip_lock_to_desktop", "sys_hide_task_view", "sys_hide_security_center_icon", "tb_hide_news", "tb_hide_widgets", "sys_no_reserved_storage", "sys_remove_onedrive", "sys_mergeide", "sys_no_crash_reboot", "sys_usb_power_off_remove" };
+            string[] secOnly = new string[] {
+                "svc_bitlocker_off", "sec_firewall_off", "sec_defender_off", "sec_wu_service_off", "sec_no_auto_driver" };
+            List<TuneItem> filtered = new List<TuneItem>();
+            foreach (TuneItem it in allItems)
+            {
+                if (it.Module == "安全更新" || it.Id == "svc_bitlocker_off")
+                {
+                    if (Array.IndexOf(secOnly, it.Id) >= 0)
+                    { it.Module = "安全更新"; filtered.Add(it); }
+                    continue;
+                }
+                if (it.Module == "隐私控制" || it.Module == "网络优化")
+                { filtered.Add(it); continue; }
+                if (it.Module != "系统优化" && it.Id != "sec_remote_assist_off" && it.Id != "sec_smartscreen_off")
+                { filtered.Add(it); continue; }
+                if (Array.IndexOf(sysOnly, it.Id) >= 0)
+                { it.Module = "系统优化"; filtered.Add(it); }
+            }
+            Dictionary<string, int> origIndex = new Dictionary<string, int>();
+            for (int oi = 0; oi < filtered.Count; oi++)
+                if (!origIndex.ContainsKey(filtered[oi].Id)) origIndex[filtered[oi].Id] = oi;
+            filtered.Sort(delegate(TuneItem a, TuneItem b)
+            {
+                int ia = Array.IndexOf(sysOnly, a.Id), ib = Array.IndexOf(sysOnly, b.Id);
+                if (ia < 0) ia = 999; if (ib < 0) ib = 999;
+                int cmp = ia.CompareTo(ib);
+                if (cmp != 0) return cmp;
+                int oa, ob;
+                if (!origIndex.TryGetValue(a.Id, out oa)) oa = 9999;
+                if (!origIndex.TryGetValue(b.Id, out ob)) ob = 9999;
+                return oa.CompareTo(ob);
+            });
+            allItems = filtered;
+            foreach (TuneItem t in allItems) byId[t.Id] = t;
+
+            TableLayoutPanel root = new TableLayoutPanel();
+            root.Dock = DockStyle.Fill;
+            root.ColumnCount = 2; root.RowCount = 2;
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 178));
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            root.Margin = new Padding(0); root.Padding = new Padding(0);
+            Controls.Add(root);
+
+            Panel top = new MintGradientPanel();
+            top.Dock = DockStyle.Fill;
+            Label title = new Label();
+            title.Text = "WinTune";
+            title.Font = new Font("Microsoft YaHei UI", 16f, FontStyle.Bold);
+            title.Tag = "onprimary"; title.ForeColor = MintTheme.OnPrimary;
+            title.AutoSize = true; title.Location = new Point(14, 8);
+            sysLabel = new Label();
+            sysLabel.Text = Reg.Sys.Summary + (AppPaths.Portable ? " · 便携模式" : " · 数据目录在 LocalAppData");
+            sysLabel.Tag = "onprimary"; sysLabel.ForeColor = MintTheme.OnPrimary;
+            sysLabel.AutoSize = true; sysLabel.Location = new Point(140, 15);
+            top.Controls.Add(title); top.Controls.Add(sysLabel);
+            root.Controls.Add(top, 0, 0);
+            root.SetColumnSpan(top, 2);
+
+            nav = new ListBox();
+            nav.Dock = DockStyle.Fill;
+            nav.Font = new Font("Microsoft YaHei UI", 10.5f);
+            nav.IntegralHeight = false;
+            nav.HorizontalScrollbar = false;
+            nav.BorderStyle = BorderStyle.None;
+            nav.Tag = "nav";
+            nav.BackColor = MintTheme.Mint50;
+            nav.ForeColor = MintTheme.Ink;
+            nav.ItemHeight = 34;
+            nav.DrawMode = DrawMode.OwnerDrawFixed;
+            nav.DrawItem += delegate(object sender, DrawItemEventArgs e)
+            {
+                if (e.Index < 0) return;
+                bool selected = (e.State & DrawItemState.Selected) != 0;
+                using (Brush b = new SolidBrush(selected ? MintTheme.Mint100 : MintTheme.Mint50))
+                    e.Graphics.FillRectangle(b, e.Bounds);
+                if (selected)
+                    using (Brush b = new SolidBrush(MintTheme.Mint500))
+                        e.Graphics.FillRectangle(b, e.Bounds.X, e.Bounds.Y, 4, e.Bounds.Height);
+                Font font = selected
+                    ? new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold) : nav.Font;
+                TextRenderer.DrawText(e.Graphics, Convert.ToString(nav.Items[e.Index]), font,
+                    e.Bounds, selected ? MintTheme.Teal900 : MintTheme.Ink,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                if (selected) font.Dispose();
+            };
+            foreach (string m in Modules) nav.Items.Add("    " + m);
+            nav.SelectedIndexChanged += delegate { ShowModule(Convert.ToString(nav.SelectedItem).Trim()); };
+            root.Controls.Add(nav, 0, 1);
+
+            content = new Panel();
+            content.Dock = DockStyle.Fill;
+            content.BackColor = MintTheme.Mint50;
+            root.Controls.Add(content, 1, 1);
+
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (applying) e.Cancel = true;
+            };
+            // SelectedIndex 0 已触发 ShowModule("首页")，不要再显式调用一遍，
+            // 否则首页建两次、硬件采集跑两遍且互相覆盖。
+            nav.SelectedIndex = 0;
+            if (content.Controls.Count == 0) ShowModule("首页");
+            Load += delegate { CheckJournal(); };
+            // 系统切换浅色/深色时跟随
+            SystemEvents.UserPreferenceChanged += delegate
+            {
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (!MintTheme.Refresh()) return;
+                        MintTheme.Apply(this);
+                        nav.Invalidate();
+                        if (list != null && !list.IsDisposed) RebuildList();
+                    });
+                }
+                catch { }
+            };
+        }
+
+        void CheckJournal()
+        {
+            try
+            {
+                if (File.Exists(AppPaths.JournalFile))
+                {
+                    DialogResult r = MessageBox.Show(
+                        "检测到上次操作未正常完成（可能崩溃或断电）。\n是否按事务日志回滚到操作前状态？",
+                        "异常检测", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    if (r == DialogResult.Yes)
+                    {
+                        int fail = Backup.Restore(Backup.Load(AppPaths.JournalFile));
+                        Logger.Log("启动时事务回滚完成，失败 " + fail + " 条记录");
+                        if (fail == 0) File.Delete(AppPaths.JournalFile);
+                        else Logger.Log("事务回滚有失败，保留事务日志供下次重试");
+                        MessageBox.Show(fail == 0 ? "回滚完成。"
+                            : "回滚未全部成功，失败 " + fail + " 条记录，事务日志已保留，详见日志。", "WinTune");
+                    }
+                    else Logger.Log("用户取消事务回滚，保留事务日志");
+                    if (list != null && !list.IsDisposed) RebuildList();
+                }
+            }
+            catch (Exception ex) { Logger.Log("事务日志检查失败: " + ex.Message); }
+        }
+
+        void ShowModule(string module)
+        {
+            if (string.IsNullOrEmpty(module)) return;
+            if (applying) return;
+            currentModule = module;
+            list = null; searchBox = null;
+            detailLabel = null; countLabel = null; progress = null;
+            while (content.Controls.Count > 0)
+            {
+                Control old = content.Controls[0];
+                content.Controls.Remove(old);
+                old.Dispose();
+            }
+            if (module == "系统修复") BuildRepairPage();
+            else if (module == "Windows工具") BuildWinToolsPage();
+            else if (module == "用户目录迁移") BuildMigratePage();
+            else if (module == "启动管理") BuildStartupPage();
+            else if (module == "软件卸载") BuildUninstallPage();
+            else if (module == "垃圾清理") BuildCleanPage();
+            else if (module == "系统优化" || module == "共享修复" || module == "安全更新"
+                || module == "隐私控制" || module == "网络优化" || module == "磁盘优化"
+                || module == "清理组织管理") BuildItemPage(module);
+            else if (module == "首页") BuildHomePage();
+            else if (module == "备份还原") BuildBackupPage();
+            else BuildPlaceholderPage(module);
+            MintTheme.Apply(this);
+            nav.Invalidate();
+        }
+
+        Label MakeLabel(string text, int x, int y, float size, bool bold)
+        {
+            Label l = new Label();
+            l.Text = text; l.AutoSize = true; l.Location = new Point(x, y);
+            l.ForeColor = MintTheme.Ink; l.BackColor = Color.Transparent;
+            l.Font = new Font("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular);
+            return l;
+        }
+        // 所有页面按钮统一等宽等高（Windows 工具页网格按钮除外，见 BuildWinToolsPage）。
+        const int BtnW = 150, BtnH = 32;
+        Button MakeButton(string text, int x, int y)
+        {
+            Button b = new MintButton();
+            b.Text = text; b.Location = new Point(x, y); b.Width = BtnW; b.Height = BtnH;
+            return b;
+        }
+
+        // 可用宽度：容器宽与窗口可见内容宽取较小值，DPI/布局时序下
+        // 靠右按钮组不被推出右边缘。
+        int VisibleAvail(Control container)
+        {
+            int avail = container.ClientSize.Width;
+            int visible = ClientSize.Width - (nav == null ? 0 : nav.Width);
+            if (visible > 0) avail = Math.Min(avail, visible);
+            if (content != null && content.ClientSize.Width > 0)
+                avail = Math.Min(avail, content.ClientSize.Width);
+            return avail;
+        }
+
+        // 整组靠右对齐（右边距 12）：controls 按从左到右顺序传入，
+        // 最后一个最靠右，相邻间距 gap。
+        void LayoutRightRow(Control container, int y, int gap, params Control[] controls)
+        {
+            LayoutRightRow(container, y, gap, container.ClientSize.Width, controls);
+        }
+        void LayoutRightRow(Control container, int y, int gap, int availWidth, params Control[] controls)
+        {
+            if (availWidth <= 0 || controls == null) return;
+            int right = availWidth - 12;
+            for (int i = controls.Length - 1; i >= 0; i--)
+            {
+                if (controls[i] == null || controls[i].IsDisposed) continue;
+                controls[i].Location = new Point(right - controls[i].Width, y);
+                right = controls[i].Left - gap;
+            }
+        }
+
+        // 应用执行期间禁用导航与页面内可交互控件，防重入/切页；
+        // 恢复时还原各控件原 Enabled 状态。进度条/标签不禁用。
+        void SetApplying(bool busy)
+        {
+            if (applying == busy) return;
+            applying = busy;
+            if (busy)
+            {
+                savedEnabled.Clear();
+                if (nav != null && !nav.IsDisposed)
+                {
+                    savedEnabled[nav] = nav.Enabled;
+                    nav.Enabled = false;
+                }
+                SaveAndDisable(content);
+                Cursor = Cursors.WaitCursor;
+            }
+            else
+            {
+                foreach (KeyValuePair<Control, bool> kv in savedEnabled)
+                    if (kv.Key != null && !kv.Key.IsDisposed) kv.Key.Enabled = kv.Value;
+                savedEnabled.Clear();
+                Cursor = Cursors.Default;
+            }
+        }
+        void SaveAndDisable(Control parent)
+        {
+            if (parent == null || parent.IsDisposed) return;
+            foreach (Control c in parent.Controls)
+            {
+                if (c is Button || c is ListView || c is ListBox || c is TextBox
+                    || c is ComboBox || c is CheckBox || c is RadioButton)
+                {
+                    if (!savedEnabled.ContainsKey(c)) savedEnabled[c] = c.Enabled;
+                    c.Enabled = false;
+                }
+                SaveAndDisable(c);
+            }
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        // 输入框内占位提示（.NET Framework 无 PlaceholderText，用 EM_SETCUEBANNER）。
+        static void SetPlaceholder(TextBox box, string text)
+        {
+            EventHandler apply = delegate
+            {
+                try { SendMessage(box.Handle, 0x1501, (IntPtr)1, text); } catch { }
+            };
+            if (box.IsHandleCreated) apply(box, EventArgs.Empty);
+            box.HandleCreated += apply;
+        }
+
+        List<string[]> hwRows = null;
+
+        void BuildHomePage()
+        {
+            TableLayoutPanel page = new TableLayoutPanel();
+            page.Dock = DockStyle.Fill;
+            page.ColumnCount = 1; page.RowCount = 3;
+            // 列宽必须百分比：不设时按内容自适应，内容宽于窗口会把靠右按钮推出右边缘。
+            page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            page.Margin = new Padding(0); page.Padding = new Padding(0);
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
+            page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+            content.Controls.Add(page);
+
+            Panel head = new Panel(); head.Dock = DockStyle.Fill;
+            head.Controls.Add(MakeLabel("电脑配置信息", 20, 12, 16, true));
+            page.Controls.Add(head, 0, 0);
+
+            ListView hw = new ListView();
+            hw.Dock = DockStyle.Fill;
+            hw.View = View.Details;
+            hw.FullRowSelect = true;
+            hw.GridLines = true;
+            hw.Columns.Add("配置", 170);
+            hw.Columns.Add("详情", 760);
+            hw.Font = new Font("Microsoft YaHei UI", 10f);
+            page.Controls.Add(hw, 0, 1);
+
+            Panel foot = new Panel(); foot.Dock = DockStyle.Fill;
+            // 四个按钮等宽等高（150×32），整组靠右对齐，窗口缩放保持靠右。
+            Button go = MakeButton("进入系统优化", 0, 10);
+            go.Click += delegate { nav.SelectedIndex = 1; };
+            Button refresh = MakeButton("刷新配置", 0, 10);
+            Button copy = MakeButton("复制配置信息", 0, 10);
+            Button export = MakeButton("导出为文本", 0, 10);
+            foot.Controls.Add(go); foot.Controls.Add(refresh);
+            foot.Controls.Add(copy); foot.Controls.Add(export);
+            Action layoutFoot = delegate
+            {
+                int y = Math.Max(0, (foot.ClientSize.Height - BtnH) / 2);
+                LayoutRightRow(foot, y, 12, go, refresh, copy, export);
+            };
+            foot.Resize += delegate { layoutFoot(); };
+            layoutFoot();
+            page.Controls.Add(foot, 0, 2);
+
+            Action<List<string[]>> populate = delegate(List<string[]> rows)
+            {
+                if (hw.IsDisposed) return;
+                hw.BeginUpdate();
+                try
+                {
+                    hw.Items.Clear();
+                    foreach (string[] r in rows)
+                    {
+                        ListViewItem li = new ListViewItem(r[0]);
+                        li.SubItems.Add(r[1]);
+                        li.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
+                        li.SubItems[1].Font = new Font("Microsoft YaHei UI", 10f);
+                        hw.Items.Add(li);
+                    }
+                }
+                finally { hw.EndUpdate(); }
+            };
+            // 有缓存直接显示不重采；刷新强制重采。序号防并发覆盖：
+            // 只有最新一次采集能写 hwRows/界面，旧线程晚完成直接丢弃。
+            Action<bool> load = delegate(bool force)
+            {
+                if (!force && hwRows != null) { populate(hwRows); return; }
+                int seq = ++hwLoadSeq;
+                if (!refresh.IsDisposed) refresh.Enabled = false;
+                hw.Items.Clear();
+                hw.Items.Add(new ListViewItem(new string[] { "正在读取…", "通过系统 WMI 读取本机配置，不联网" }));
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    List<string[]> rows;
+                    try { rows = Hardware.Collect(Reg.Sys); }
+                    catch (Exception ex)
+                    {
+                        rows = new List<string[]>();
+                        rows.Add(new string[] { "读取失败", ex.Message });
+                    }
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            if (seq != hwLoadSeq) return;
+                            hwRows = rows;
+                            if (!refresh.IsDisposed) refresh.Enabled = true;
+                            populate(rows);
+                        });
+                    }
+                    catch { }
+                });
+            };
+            refresh.Click += delegate { load(true); };
+            copy.Click += delegate
+            {
+                if (hwRows == null) return;
+                StringBuilder sb = new StringBuilder();
+                foreach (string[] r in hwRows) sb.AppendLine(r[0] + "：" + r[1]);
+                try { Clipboard.SetText(sb.ToString()); MessageBox.Show("已复制到剪贴板。", "WinTune"); }
+                catch { }
+            };
+            export.Click += delegate
+            {
+                if (hwRows == null) return;
+                using (SaveFileDialog d = new SaveFileDialog())
+                {
+                    d.Filter = "文本文件 (*.txt)|*.txt";
+                    d.FileName = "电脑配置信息.txt";
+                    d.InitialDirectory = AppPaths.BaseDir;
+                    if (d.ShowDialog() != DialogResult.OK) return;
+                    StringBuilder sb = new StringBuilder();
+                    foreach (string[] r in hwRows) sb.AppendLine(r[0] + "：" + r[1]);
+                    File.WriteAllText(d.FileName, sb.ToString(), Encoding.UTF8);
+                    MessageBox.Show("已导出。", "WinTune");
+                }
+            };
+            load(false);
+        }
+
+        void BuildPlaceholderPage(string module)
+        {
+            content.Controls.Add(MakeLabel(module, 24, 20, 16, true));
+            content.Controls.Add(MakeLabel("该模块在下一阶段实现。框架（备份、日志、对比、回滚、配置）已就绪，", 24, 64, 10.5f, false));
+            content.Controls.Add(MakeLabel("注册表模块先行验证单项/批量/还原闭环，确认无误后逐个补齐其余模块。", 24, 92, 10.5f, false));
+        }
+
+        bool ShowInapplicableFlag = true;
+
+        void BuildBackupPage()
+        {
+            Panel page = new Panel();
+            page.Dock = DockStyle.Fill;
+            content.Controls.Add(page);
+            page.Controls.Add(MakeLabel("备份与还原", 24, 20, 16, true));
+            ListBox lb = new ListBox();
+            lb.Location = new Point(24, 60); lb.Width = 760; lb.Height = 420;
+            lb.Font = new Font("Microsoft YaHei UI", 10f);
+            List<string> files = new List<string>();
+            try
+            {
+                foreach (string dir in Directory.GetDirectories(AppPaths.BackupDir))
+                {
+                    string f = Path.Combine(dir, "backup.txt");
+                    if (File.Exists(f)) files.Add(f);
+                }
+            }
+            catch (Exception ex) { Logger.Log("读取备份目录失败: " + ex.Message); }
+            files.Sort(); files.Reverse();
+            foreach (string f in files)
+            {
+                string name = Path.GetFileName(Path.GetDirectoryName(f));
+                try { lb.Items.Add(name + "   (" + Backup.Load(f).Count + " 条记录)"); }
+                catch (Exception ex)
+                {
+                    Logger.Log("读取备份失败 " + f + ": " + ex.Message);
+                    lb.Items.Add(name + "   (读取失败：" + ex.Message + ")");
+                }
+            }
+            if (files.Count == 0) lb.Items.Add("（暂无备份，应用任意优化后自动生成）");
+            page.Controls.Add(lb);
+
+            Button restore = MakeButton("还原所选备份", 0, 496);
+            restore.Click += delegate
+            {
+                if (lb.SelectedIndex < 0 || lb.SelectedIndex >= files.Count) { MessageBox.Show("先选择一个备份。", "WinTune"); return; }
+                if (MessageBox.Show("确定按该备份还原全部记录？", "确认", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+                try
+                {
+                    int fail = Backup.Restore(Backup.Load(files[lb.SelectedIndex]));
+                    Logger.Log("按备份还原 " + files[lb.SelectedIndex] + " 失败 " + fail + " 条记录");
+                    MessageBox.Show(fail == 0 ? "还原完成。"
+                        : "还原未全部成功，失败 " + fail + " 条记录，详见日志。", "WinTune");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log("按备份还原失败 " + files[lb.SelectedIndex] + ": " + ex.Message);
+                    MessageBox.Show("还原失败：" + ex.Message, "WinTune",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            };
+            page.Controls.Add(restore);
+            Button open = MakeButton("打开备份目录", 0, 496);
+            open.Click += delegate
+            {
+                try
+                {
+                    Directory.CreateDirectory(AppPaths.BackupDir);
+                    Process.Start("explorer.exe", AppPaths.BackupDir);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log("打开备份目录失败: " + ex.Message);
+                    MessageBox.Show("打开备份目录失败：" + ex.Message + "\n目录：" + AppPaths.BackupDir,
+                        "WinTune", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            };
+            page.Controls.Add(open);
+            Action layoutPage = delegate
+            {
+                lb.Width = Math.Max(200, page.ClientSize.Width - 48);
+                lb.Height = Math.Max(120, page.ClientSize.Height - 124);
+                LayoutRightRow(page, Math.Max(0, page.ClientSize.Height - 52), 12, restore, open);
+            };
+            page.Resize += delegate { layoutPage(); };
+            layoutPage();
+        }
+
+        void BuildItemPage(string module)
+        {
+            TableLayoutPanel page = new TableLayoutPanel();
+            page.Dock = DockStyle.Fill;
+            page.ColumnCount = 1; page.RowCount = 3;
+            // 列宽必须百分比：不设时按内容自适应，内容宽于窗口会把靠右按钮推出右边缘。
+            page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            page.Margin = new Padding(0); page.Padding = new Padding(0);
+            // 磁盘优化页顶栏放磁盘信息表 + 入口按钮，需要更高。
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, module == "磁盘优化" ? 208 : 84));
+            page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 118));
+            content.Controls.Add(page);
+            Panel bar = new Panel();
+            bar.Dock = DockStyle.Fill;
+            searchBox = null;
+            // 搜索与保存/导入只在系统优化页显示，输入后搜索整个项目的优化项；
+            // 搜索框排在保存/导入按钮前面，按钮靠右，三者同高 32 并在顶栏上下居中
+            // （见下方 layoutToolbar）。「搜索」二字作占位提示放框内，不再用框外标签。
+            MintSearchPanel searchWrap = null;
+            if (module == "系统优化")
+            {
+                searchBox = new TextBox();
+                searchWrap = new MintSearchPanel();
+                searchWrap.Location = new Point(12, 26);
+                searchWrap.Width = 320; searchWrap.Height = 32;
+                searchWrap.Cursor = Cursors.IBeam;
+                searchBox.BorderStyle = BorderStyle.None;
+                searchBox.BackColor = MintTheme.Salt;
+                SetPlaceholder(searchBox, "搜索");
+                searchBox.TextChanged += delegate { RebuildList(); };
+                searchWrap.Controls.Add(searchBox);
+                searchWrap.Click += delegate { searchBox.Focus(); };
+                Action layoutSearch = delegate
+                {
+                    searchBox.Location = new Point(6,
+                        Math.Max(0, (searchWrap.ClientSize.Height - searchBox.PreferredHeight) / 2));
+                    searchBox.Width = Math.Max(40, searchWrap.ClientSize.Width - 12);
+                };
+                searchWrap.Resize += delegate { layoutSearch(); };
+                layoutSearch();
+                bar.Controls.Add(searchWrap);
+            }
+
+            if (module == "共享修复")
+            {
+                // 顺序：对方输入框最前，然后一键诊断、测试共享连接，一键修复最后。
+                // 对方框与按钮等高 32、圆角同搜索框，上下居中对齐（同 y=44）；
+                // 「对方」二字作占位提示放框内，不再用框外标签。宽 150 与按钮一致。
+                MintSearchPanel targetWrap = new MintSearchPanel();
+                targetWrap.Location = new Point(12, 44);
+                targetWrap.Width = BtnW; targetWrap.Height = BtnH;
+                targetWrap.Cursor = Cursors.IBeam;
+                TextBox target = new TextBox();
+                target.BorderStyle = BorderStyle.None;
+                target.BackColor = MintTheme.Salt;
+                target.Text = "";
+                SetPlaceholder(target, "对方");
+                targetWrap.Controls.Add(target);
+                targetWrap.Click += delegate { target.Focus(); };
+                Action layoutTarget = delegate
+                {
+                    target.Location = new Point(6,
+                        Math.Max(0, (targetWrap.ClientSize.Height - target.PreferredHeight) / 2));
+                    target.Width = Math.Max(40, targetWrap.ClientSize.Width - 12);
+                };
+                targetWrap.Resize += delegate { layoutTarget(); };
+                layoutTarget();
+                bar.Controls.Add(targetWrap);
+                Button diag = MakeButton("一键诊断", 174, 44);
+                diag.Click += delegate { ShowLanDiagnose(); };
+                bar.Controls.Add(diag);
+                Button test = MakeButton("测试共享连接", 336, 44);
+                test.Click += delegate
+                {
+                    string host = target.Text.Trim();
+                    if (host.Length == 0) { MessageBox.Show("先输入对方 IP 或主机名。", "WinTune"); return; }
+                    ShowTextDialog("共享连接测试", LanDiagnose.TestTarget(host));
+                };
+                bar.Controls.Add(test);
+                Button fix = MakeButton("一键修复（预勾选安全项）", 498, 44);
+                fix.BackColor = Color.FromArgb(0, 120, 110); fix.ForeColor = Color.White;
+                fix.Click += delegate { ApplyPreset("lanfix"); };
+                bar.Controls.Add(fix);
+                // 整排靠右对齐（右边距 12，间距 12）：对方框最前，然后一键诊断、
+                // 测试共享连接、一键修复。布局宽度取顶栏宽与窗口可见内容宽的
+                // 较小值，窗口缩放/DPI 下整组不被推出右边缘。
+                Action layoutLanBar = delegate
+                {
+                    LayoutRightRow(bar, 44, 12, VisibleAvail(bar), targetWrap, diag, test, fix);
+                };
+                bar.Resize += delegate { layoutLanBar(); };
+                page.Resize += delegate { layoutLanBar(); };
+                layoutLanBar();
+            }
+            if (module == "隐私控制")
+            {
+                string[,] jumps = new string[,] {
+                    { "隐私设置", "ms-settings:privacy" }, { "摄像头", "ms-settings:privacy-webcam" },
+                    { "麦克风", "ms-settings:privacy-microphone" }, { "位置", "ms-settings:privacy-location" },
+                    { "通知", "ms-settings:notifications" }, { "后台应用", "ms-settings:privacy-backgroundapps" } };
+                List<Button> jumpBtns = new List<Button>();
+                for (int ji = 0; ji < jumps.GetLength(0); ji++)
+                {
+                    string uri = jumps[ji, 1];
+                    Button jb = MakeButton("打开" + jumps[ji, 0], 0, 44);
+                    jb.Click += delegate { try { System.Diagnostics.Process.Start(uri); } catch { } };
+                    bar.Controls.Add(jb);
+                    jumpBtns.Add(jb);
+                }
+                Label tip = MakeLabel("无法用受支持接口控制的项请在系统设置里改（Win10/Win11 页面略有差异）；下方勾选=优化，点应用才执行。", 12, 76, 8.5f, false);
+                tip.AutoSize = false; tip.Height = 16;
+                bar.Controls.Add(tip);
+                Action layoutPrivacy = delegate
+                {
+                    int avail = VisibleAvail(bar);
+                    LayoutRightRow(bar, 44, 12, avail, jumpBtns.ToArray());
+                    tip.Width = Math.Max(200, avail - 24);
+                };
+                bar.Resize += delegate { layoutPrivacy(); };
+                page.Resize += delegate { layoutPrivacy(); };
+                layoutPrivacy();
+            }
+            if (module == "网络优化")
+            {
+                Button status = MakeButton("查看网络状态", 0, 44);
+                status.Click += delegate { ShowTextDialog("网络状态", NetStatus.Collect()); };
+                bar.Controls.Add(status);
+                string[,] presets = new string[,] {
+                    { "默认预设", "netdefault" }, { "普通宽带", "broadband" },
+                    { "游戏低延迟", "gaming" }, { "下载优化", "download" } };
+                List<Button> presetBtns = new List<Button>();
+                presetBtns.Add(status);
+                for (int pi = 0; pi < presets.GetLength(0); pi++)
+                {
+                    string key = presets[pi, 1];
+                    Button pb = MakeButton(presets[pi, 0], 0, 44);
+                    pb.Click += delegate { ApplyPreset(key); };
+                    bar.Controls.Add(pb);
+                    presetBtns.Add(pb);
+                }
+                Label tip = MakeLabel("预设只勾选、点应用才执行；保存/导入配置在系统优化页。改 TCP 前先看网络状态里的当前值。", 12, 76, 8.5f, false);
+                tip.AutoSize = false; tip.Height = 16;
+                bar.Controls.Add(tip);
+                Action layoutNet = delegate
+                {
+                    int avail = VisibleAvail(bar);
+                    LayoutRightRow(bar, 44, 12, avail, presetBtns.ToArray());
+                    tip.Width = Math.Max(200, avail - 24);
+                };
+                bar.Resize += delegate { layoutNet(); };
+                page.Resize += delegate { layoutNet(); };
+                layoutNet();
+            }
+            if (module == "清理组织管理")
+            {
+                Button detect = MakeButton("检测残留策略", 0, 44);
+                detect.Click += delegate
+                {
+                    Cursor = Cursors.WaitCursor;
+                    string text;
+                    try { text = OrgPolicy.Scan(); }
+                    finally { Cursor = Cursors.Default; }
+                    Logger.Log("残留策略检测完成");
+                    ShowTextDialog("残留策略检测", text);
+                };
+                bar.Controls.Add(detect);
+                Label tip = MakeLabel("先检测看还剩哪些策略键；全部勾选点应用清理，完成后注销/重启再检测复查。域/MDM 管理的机器策略会被重新下发。", 12, 50, 8.5f, false);
+                tip.AutoSize = false; tip.Height = 28;
+                bar.Controls.Add(tip);
+                Action layoutOrg = delegate
+                {
+                    LayoutRightRow(bar, 44, 12, VisibleAvail(bar), detect);
+                    tip.Width = Math.Max(200, detect.Left - 24);
+                };
+                bar.Resize += delegate { layoutOrg(); };
+                page.Resize += delegate { layoutOrg(); };
+                layoutOrg();
+            }
+            if (module == "磁盘优化") BuildDiskBar(bar);
+            // 保存/导入只在系统优化页显示，其它页不显示。
+            if (module == "系统优化")
+            {
+                Button saveCfg = MakeButton("保存配置", 0, 26);
+                saveCfg.Click += delegate { SaveProfile(); };
+                Button loadCfg = MakeButton("导入配置", 0, 26);
+                loadCfg.Click += delegate { LoadProfile(); };
+                bar.Controls.Add(saveCfg); bar.Controls.Add(loadCfg);
+                // 保存/导入靠右；搜索框在保存按钮前面填满剩余宽度；
+                // 三者同高 32，在顶栏上下居中对齐。
+                Action layoutToolbar = delegate
+                {
+                    int y = Math.Max(0, (bar.ClientSize.Height - BtnH) / 2);
+                    LayoutRightRow(bar, y, 12, saveCfg, loadCfg);
+                    searchWrap.Location = new Point(12, y);
+                    searchWrap.Width = Math.Max(180, saveCfg.Left - 12 - searchWrap.Left);
+                };
+                bar.Resize += delegate { layoutToolbar(); };
+                layoutToolbar();
+            }
+            page.Controls.Add(bar, 0, 0);
+
+            Panel bottom = new Panel();
+            bottom.Dock = DockStyle.Fill;
+            detailLabel = MakeLabel("勾选或取消勾选后点「应用」生效（该禁用的禁用、该启用的启用，取消勾选 = 恢复默认）。", 12, 6, 9.5f, false);
+            detailLabel.AutoSize = false; detailLabel.Width = 600; detailLabel.Height = 40;
+            bottom.Controls.Add(detailLabel);
+            countLabel = MakeLabel("", 12, 50, 9.5f, true);
+            bottom.Controls.Add(countLabel);
+            progress = new MintProgressBar();
+            progress.Location = new Point(12, 76); progress.Width = 300; progress.Height = 18;
+            bottom.Controls.Add(progress);
+            Button checkAll = MakeButton("全部勾选", 0, 68);
+            checkAll.Click += delegate { CheckAllVisible(true); };
+            Button uncheckAll = MakeButton("取消勾选", 0, 68);
+            uncheckAll.Click += delegate { CheckAllVisible(false); };
+            Button recommend = MakeButton("推荐优化", 0, 68);
+            recommend.Click += delegate { CheckRecommended(); };
+            Button applyPending = MakeButton("应用", 0, 68);
+            applyPending.BackColor = Color.FromArgb(0, 120, 110); applyPending.ForeColor = Color.White;
+            applyPending.Click += delegate { ApplyPending(); };
+            bottom.Controls.Add(checkAll); bottom.Controls.Add(uncheckAll);
+            bottom.Controls.Add(recommend); bottom.Controls.Add(applyPending);
+            // 四按钮等大、整组靠右对齐（右边距 12）；进度条缩短封顶 300，
+            // 不再填满左侧剩余宽度挤压按钮组。布局宽度取底栏宽与窗口可见
+            // 内容宽（窗体客户区 - 左侧导航）的较小值：底栏实际宽于可见区时
+            // （DPI 缩放/布局时序），靠右按钮也不会被推出右边缘截断。
+            // 默认窗口 1180：可见内容约 986，按钮组 636，应用右缘距右 12；
+            // 最小窗口 960：可见内容约 766，进度条自动缩到约 94，四按钮仍完整。
+            Action layoutBottom = delegate
+            {
+                int avail = VisibleAvail(bottom);
+                LayoutRightRow(bottom, 68, 12, avail, checkAll, uncheckAll, recommend, applyPending);
+                progress.Width = Math.Max(80, Math.Min(300, checkAll.Left - 24));
+                detailLabel.Width = Math.Max(200, avail - 24);
+            };
+            bottom.Resize += delegate { layoutBottom(); };
+            page.Resize += delegate { layoutBottom(); };
+            layoutBottom();
+            page.Controls.Add(bottom, 0, 2);
+
+            list = new ListView();
+            list.Dock = DockStyle.Fill;
+            list.View = View.Details;
+            list.CheckBoxes = true;
+            list.FullRowSelect = true;
+            list.GridLines = true;
+            list.Columns.Add("项目", 380);
+            list.Columns.Add("状态", 90);
+            list.Columns.Add("说明", 560);
+            list.ShowGroups = true;
+            list.ItemChecked += delegate(object sender, ItemCheckedEventArgs e)
+            {
+                if (rebuilding) return;
+                TuneItem t = e.Item.Tag as TuneItem;
+                if (t == null) return;
+                string reason;
+                if (!Reg.Applicable(t, out reason))
+                {
+                    rebuilding = true; e.Item.Checked = false; rebuilding = false;
+                    return;
+                }
+                pendingChecks[t.Id] = e.Item.Checked;
+                detailLabel.Text = "已勾选 " + pendingChecks.Count + " 项待应用，点「应用」生效。";
+            };
+            list.SelectedIndexChanged += delegate
+            {
+                if (list.SelectedItems.Count > 0)
+                {
+                    TuneItem t = list.SelectedItems[0].Tag as TuneItem;
+                    if (t != null) detailLabel.Text = t.Name + "：" + t.Description;
+                }
+            };
+            list.DoubleClick += delegate
+            {
+                if (list.SelectedItems.Count > 0)
+                {
+                    TuneItem t = list.SelectedItems[0].Tag as TuneItem;
+                    if (t != null) ShowDetail(t);
+                }
+            };
+            page.Controls.Add(list, 0, 1);
+            RebuildList();
+        }
+
+        static string DisplayState(string state)
+        {
+            if (state == "已优化") return "已优化";
+            if (state == "默认") return "未优化";
+            if (state == "可执行") return "勾选执行";
+            return state;
+        }
+
+        static string CleanCategory(TuneItem t)
+        {
+            string c = t.Category;
+            if (t.Module == "共享修复" && c.IndexOf("服务") >= 0) return "共享服务";
+            switch (c)
+            {
+                case "任务栏/开始/搜索": return "任务栏与开始菜单";
+                case "桌面/窗口/外观": return "桌面与窗口";
+                case "鼠标/键盘/输入": return "鼠标与键盘";
+                case "锁屏/登录/通知": return "锁屏与通知";
+                case "响应/游戏/电源": return "游戏与电源";
+                case "文件系统/应用默认": return "文件与应用";
+                case "性能相关": return "性能";
+                case "遥测诊断": return "遥测";
+                case "游戏相关": return "游戏";
+                case "定位相关": case "媒体相关": case "远程相关": case "加密相关": return "其他服务";
+                case "打印相关": return "打印";
+                case "更新相关": return "更新";
+                case "延迟优化": return "延迟";
+                case "带宽优化": return "带宽";
+                case "DNS 优化": return "DNS";
+                case "安全相关": case "协议相关": case "共享相关": return "安全与协议";
+                case "广告跟踪": return "广告";
+                case "位置传感器": return "位置";
+                case "输入数据": case "语音": return "输入与语音";
+                case "剪贴板": case "搜索": case "通知": return "搜索与通知";
+                case "摄像头麦克风": return "摄像头与麦克风";
+                case "账户控制": return "账户";
+                case "防火墙": case "远程访问": case "移动介质": case "共享安全": return "网络与远程";
+                case "凭据保护": case "登录安全": return "登录与凭据";
+                case "系统缓存": return "系统";
+                case "浏览器缓存": return "浏览器";
+                case "系统文件": case "磁盘": case "策略": case "电源": case "桌面": return "系统修复";
+                case "网络": return "网络修复";
+                case "更新": case "应用": case "时间": case "打印": case "声音": return "服务修复";
+                case "常见错误修复": return "常见错误";
+                default: return c;
+            }
+        }
+
+        // 系统优化页输入关键词时搜索整个项目（所有模块），清空后回到本模块列表。
+        bool GlobalSearchActive()
+        {
+            return currentModule == "系统优化" && searchBox != null && !searchBox.IsDisposed
+                && searchBox.Text.Trim().Length > 0;
+        }
+
+        static bool SearchMatches(TuneItem t, string kw)
+        {
+            return t.Name.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0
+                || t.Description.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0
+                || t.Module.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0
+                || t.Category.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0
+                || t.Id.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        void RebuildList()
+        {
+            if (list == null || list.IsDisposed) return;
+            rebuilding = true;
+            list.BeginUpdate();
+            try
+            {
+                list.Items.Clear();
+                list.Groups.Clear();
+                string kw = (searchBox == null || searchBox.IsDisposed) ? "" : searchBox.Text.Trim();
+                bool globalSearch = GlobalSearchActive();
+                foreach (TuneItem t in allItems)
+                {
+                    if (!globalSearch && t.Module != currentModule) continue;
+                    string reason;
+                    bool applicable = Reg.Applicable(t, out reason);
+                    if (!applicable && !ShowInapplicableFlag) continue;
+                    if (kw.Length > 0 && !SearchMatches(t, kw)) continue;
+                    string state = applicable ? Reg.State(t) : "不适用";
+                    ListViewItem li = new ListViewItem(t.Name);
+                    li.SubItems.Add(applicable ? DisplayState(state) : "不适用（" + reason + "）");
+                    li.SubItems.Add(t.Description);
+                    string catName = globalSearch ? t.Module + " / " + CleanCategory(t) : CleanCategory(t);
+                    ListViewGroup grp = null;
+                    foreach (ListViewGroup g in list.Groups) if (g.Header == catName) { grp = g; break; }
+                    if (grp == null) { grp = new ListViewGroup(catName); list.Groups.Add(grp); }
+                    li.Group = grp;
+                    li.Tag = t;
+                    if (!applicable) li.ForeColor = MintTheme.Muted;
+                    else if (state == "已优化") li.SubItems[1].ForeColor = MintTheme.Teal700;
+                    if (t.Risk == RiskLevel.Caution) li.ForeColor = MintTheme.Danger;
+                    list.Items.Add(li);
+                    bool pendingVal;
+                    li.Checked = pendingChecks.TryGetValue(t.Id, out pendingVal) ? pendingVal
+                        : (state == "已优化" || appliedCommandIds.Contains(t.Id));
+                }
+            }
+            finally
+            {
+                if (list != null && !list.IsDisposed) list.EndUpdate();
+                rebuilding = false;
+            }
+            UpdateCount();
+        }
+
+        void UpdateCount()
+        {
+            if (countLabel == null || countLabel.IsDisposed) return;
+            int moduleTotal = 0, enabled = 0;
+            foreach (TuneItem t in allItems)
+                if (t.Module == currentModule)
+                { moduleTotal++; if (Reg.State(t) == "已优化") enabled++; }
+            int shown = (list == null || list.IsDisposed) ? 0 : list.Items.Count;
+            countLabel.Text = GlobalSearchActive()
+                ? "全项目搜索「" + searchBox.Text.Trim() + "」显示 " + shown + " 项"
+                : "本模块已优化 " + enabled + " / " + moduleTotal + " 项（列表显示 " + shown + " 项）";
+        }
+
+        void ApplyPreset(string key)
+        {
+            if (key == "netdefault")
+            {
+                int dn = 0;
+                foreach (TuneItem t in allItems)
+                    if (t.Module == currentModule) { pendingChecks[t.Id] = false; dn++; }
+                RebuildList();
+                if (detailLabel != null)
+                    detailLabel.Text = "默认预设：已取消勾选 " + dn + " 项（只勾选，未执行）。点「应用」恢复默认。";
+                return;
+            }
+            List<TuneItem> items = new List<TuneItem>();
+            foreach (TuneItem t in allItems)
+            {
+                if (t.Module != currentModule) continue;
+                string reason;
+                if (!Reg.Applicable(t, out reason)) continue;
+                if (Reg.State(t) == "已优化") continue;
+                if (t.Presets != null && ("," + t.Presets + ",").IndexOf("," + key + ",") >= 0)
+                    items.Add(t);
+            }
+            if (items.Count == 0) { MessageBox.Show("预设项目都已开启。", "WinTune"); return; }
+            foreach (TuneItem t in items) pendingChecks[t.Id] = true;
+            RebuildList();
+            if (detailLabel != null)
+                detailLabel.Text = "已勾选一键修复 " + items.Count + " 项（只勾选，未优化）。确认后点「应用」生效。";
+        }
+
+        void CheckAllVisible(bool check)
+        {
+            if (list == null || list.IsDisposed) return;
+            rebuilding = true;
+            int n = 0;
+            try
+            {
+                foreach (ListViewItem li in list.Items)
+                {
+                    TuneItem t = li.Tag as TuneItem;
+                    if (t == null) continue;
+                    string reason;
+                    if (!Reg.Applicable(t, out reason)) continue;
+                    li.Checked = check;
+                    pendingChecks[t.Id] = check;
+                    n++;
+                }
+            }
+            finally { rebuilding = false; }
+            RebuildList();
+            if (detailLabel != null)
+                detailLabel.Text = (check ? "已全选勾选当前窗口 " : "已取消当前窗口勾选 ") + n
+                    + " 项（只勾选，未优化）。确认后点「应用」生效。";
+        }
+
+        void CheckRecommended()
+        {
+            if (list == null || list.IsDisposed) return;
+            int n = 0;
+            foreach (ListViewItem li in list.Items)
+            {
+                TuneItem t = li.Tag as TuneItem;
+                if (t == null) continue;
+                string reason;
+                if (!Reg.Applicable(t, out reason)) continue;
+                bool rec = t.Risk == RiskLevel.Safe
+                    || (t.Presets != null && ("," + t.Presets + ",").IndexOf(",conservative,") >= 0);
+                if (t.Risk == RiskLevel.Caution) rec = false;
+                // 不可逆项、纯命令一次性项（含安全更新页的修复命令）不算推荐优化
+                if (t.Irreversible) rec = false;
+                if (t.Entries.Count == 0) rec = false;
+                if (t.Entries.Count == 0 && t.Module == "安全更新") rec = false;
+                // only check recommended items; never uncheck others,
+                // otherwise Apply would restore items the user already optimized
+                if (rec)
+                {
+                    bool pendingVal;
+                    bool wasChecked = pendingChecks.TryGetValue(t.Id, out pendingVal)
+                        ? pendingVal : li.Checked;
+                    pendingChecks[t.Id] = true;
+                    if (!wasChecked) n++;
+                }
+            }
+            RebuildList();
+            if (detailLabel != null && !detailLabel.IsDisposed)
+                detailLabel.Text = "已新勾选当前窗口推荐优化 " + n + " 项（只勾选，未优化）。确认后点「应用」生效。";
+        }
+
+        static bool NeedsConfirm(List<TuneItem> items)
+        {
+            foreach (TuneItem t in items)
+                if (t.Risk == RiskLevel.Caution || t.Irreversible) return true;
+            return false;
+        }
+
+        static void AppendConfirmItems(StringBuilder pv, List<TuneItem> items)
+        {
+            foreach (TuneItem t in items)
+            {
+                pv.AppendLine("· " + t.Name + "（" + DisplayState(TuneService.Detect(t)) + "，" + t.RiskText
+                    + "，" + t.EffectText + (t.Irreversible ? "，不可逆" : "") + "）");
+                foreach (string issue in TuneService.Precheck(t))
+                    pv.AppendLine("    预检：" + issue);
+            }
+        }
+
+        // Precheck 报「不适用」的项硬拦截，整批不执行。
+        static List<TuneItem> InapplicableItems(List<TuneItem> items)
+        {
+            List<TuneItem> bad = new List<TuneItem>();
+            foreach (TuneItem t in items)
+                foreach (string issue in TuneService.Precheck(t))
+                    if (issue.StartsWith("不适用")) { bad.Add(t); break; }
+            return bad;
+        }
+
+        void ApplyPending()
+        {
+            if (applying) return;
+            List<TuneItem> toOptimize = new List<TuneItem>();
+            List<TuneItem> toRestore = new List<TuneItem>();
+            List<string> doneKeys = new List<string>();
+            foreach (KeyValuePair<string, bool> kv in pendingChecks)
+            {
+                TuneItem t;
+                if (!byId.TryGetValue(kv.Key, out t)) continue;
+                // normally only current window; global search results may span modules
+                if (t.Module != currentModule
+                    && !(GlobalSearchActive() && SearchMatches(t, searchBox.Text.Trim()))) continue;
+                doneKeys.Add(kv.Key);
+                if (t.Entries.Count == 0)
+                {
+                    if (kv.Value) toOptimize.Add(t); // command item: checked = execute
+                    // 开关型命令项本次已执行过：取消勾选执行恢复命令（如碎片整理计划）
+                    else if (t.CommandRestore != null && appliedCommandIds.Contains(t.Id))
+                        toRestore.Add(t);
+                    continue;
+                }
+                bool optimized = Reg.State(t) == "已优化";
+                if (kv.Value && !optimized) toOptimize.Add(t);
+                if (!kv.Value && optimized) toRestore.Add(t);
+            }
+            if (toOptimize.Count == 0 && toRestore.Count == 0)
+            {
+                foreach (string k in doneKeys) pendingChecks.Remove(k);
+                if (detailLabel != null && !detailLabel.IsDisposed)
+                    detailLabel.Text = "当前窗口勾选状态与优化状态一致，无需应用。";
+                RebuildList();
+                return;
+            }
+            // 不适用硬拦截：整批不执行，pending 保留。
+            List<TuneItem> all = new List<TuneItem>();
+            all.AddRange(toOptimize); all.AddRange(toRestore);
+            List<TuneItem> bad = InapplicableItems(all);
+            if (bad.Count > 0)
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("以下项目不适用当前系统，已整批拦截、未执行：");
+                foreach (TuneItem t in bad) sb.AppendLine("· " + t.Name);
+                Logger.Log("应用被不适用项拦截 " + bad.Count + " 项");
+                MessageBox.Show(sb.ToString(), "WinTune", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            // 含谨慎/不可逆项：合并预览确认一次，取消不执行、pending 保留。
+            if (NeedsConfirm(all))
+            {
+                StringBuilder pv = new StringBuilder();
+                if (toOptimize.Count > 0)
+                {
+                    pv.AppendLine("将优化，共 " + toOptimize.Count + " 项：");
+                    AppendConfirmItems(pv, toOptimize);
+                }
+                if (toRestore.Count > 0)
+                {
+                    pv.AppendLine("将取消优化，共 " + toRestore.Count + " 项：");
+                    AppendConfirmItems(pv, toRestore);
+                }
+                pv.AppendLine();
+                pv.AppendLine("包含「谨慎」或「不可逆」项，请确认已了解其说明。");
+                pv.AppendLine("应用前自动备份，失败项自动回滚。确定继续？");
+                if (!ConfirmList("确认应用", pv.ToString()))
+                {
+                    Logger.Log("用户取消应用（谨慎/不可逆确认）");
+                    return;
+                }
+            }
+            HashSet<string> actionable = new HashSet<string>();
+            foreach (TuneItem t in all) actionable.Add(t.Id);
+            List<string> succeeded = new List<string>();
+            bool completed = false;
+            try
+            {
+                completed = true;
+                if (toOptimize.Count > 0
+                    && !ApplyItems(toOptimize, false, false, true, succeeded)) completed = false;
+                if (completed && toRestore.Count > 0
+                    && !ApplyItems(toRestore, true, false, true, succeeded)) completed = false;
+            }
+            catch (Exception ex)
+            {
+                completed = false;
+                Logger.Log("应用异常: " + ex);
+                MessageBox.Show("应用过程中发生异常，未成功项的勾选已保留，可重试。\n" + ex.Message,
+                    "WinTune", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            // 只清已成功项；全部执行完才连无操作项一起清。
+            // 取消/拦截/异常/失败项的 pending 一律保留，不丢失。
+            foreach (string id in succeeded) pendingChecks.Remove(id);
+            if (completed)
+                foreach (string k in doneKeys)
+                    if (!actionable.Contains(k)) pendingChecks.Remove(k);
+            RebuildList();
+        }
+
+        void EnableSafe()
+        {
+            List<TuneItem> items = new List<TuneItem>();
+            foreach (TuneItem t in allItems)
+            {
+                if (t.Module != currentModule) continue;
+                string reason;
+                if (!Reg.Applicable(t, out reason)) continue;
+                if (t.Risk == RiskLevel.Safe && t.Entries.Count > 0 && Reg.State(t) != "已优化")
+                    items.Add(t);
+            }
+            if (items.Count == 0) { MessageBox.Show("安全项都已开启。", "WinTune"); return; }
+            ApplyItems(items, false, true);
+        }
+
+        void DisableModuleAll()
+        {
+            List<TuneItem> items = new List<TuneItem>();
+            foreach (TuneItem t in allItems)
+            {
+                if (t.Module != currentModule) continue;
+                if (t.Entries.Count > 0 && Reg.State(t) == "已优化") items.Add(t);
+            }
+            if (items.Count == 0) { MessageBox.Show("本模块没有已开启的项目。", "WinTune"); return; }
+            ApplyItems(items, true, true);
+        }
+
+        void SaveProfile()
+        {
+            checkedIds.Clear();
+            foreach (TuneItem t in allItems)
+                if (t.Entries.Count > 0 && Reg.State(t) == "已优化") checkedIds.Add(t.Id);
+            if (checkedIds.Count == 0) { MessageBox.Show("当前没有已开启的项目可保存。", "WinTune"); return; }
+            using (SaveFileDialog d = new SaveFileDialog())
+            {
+                d.Filter = "WinTune 配置 (*.json)|*.json";
+                d.InitialDirectory = AppPaths.ConfigDir;
+                d.FileName = "我的配置.json";
+                if (d.ShowDialog() != DialogResult.OK) return;
+                Profile.Save(d.FileName, Path.GetFileNameWithoutExtension(d.FileName), new List<string>(checkedIds));
+                Logger.Log("保存配置 " + d.FileName + "（" + checkedIds.Count + " 项）");
+                MessageBox.Show("配置已保存。", "WinTune");
+            }
+        }
+
+        void LoadProfile()
+        {
+            if (applying) return;
+            try
+            {
+                using (OpenFileDialog d = new OpenFileDialog())
+                {
+                    d.Filter = "WinTune 配置 (*.json)|*.json";
+                    d.InitialDirectory = AppPaths.ConfigDir;
+                    if (d.ShowDialog() != DialogResult.OK) return;
+                    List<string> ids = Profile.Load(d.FileName);
+                    checkedIds.Clear();
+                    int skipped = 0;
+                    foreach (string id in ids)
+                    {
+                        TuneItem t;
+                        string reason;
+                        if (byId.TryGetValue(id, out t) && Reg.Applicable(t, out reason)) checkedIds.Add(id);
+                        else skipped++;
+                    }
+                    Logger.Log("导入配置 " + d.FileName + "，" + checkedIds.Count + " 项，跳过不适用 " + skipped + " 项");
+                    List<TuneItem> items = new List<TuneItem>();
+                    foreach (string id in checkedIds)
+                    {
+                        TuneItem t;
+                        if (byId.TryGetValue(id, out t) && Reg.State(t) != "已优化") items.Add(t);
+                    }
+                    if (items.Count == 0) { MessageBox.Show("配置项目都已开启。", "WinTune"); return; }
+                    StringBuilder pv = new StringBuilder();
+                    pv.AppendLine("导入配置：" + Path.GetFileName(d.FileName));
+                    pv.AppendLine("将优化 " + items.Count + " 项（跳过不适用/未知 " + skipped + " 项，已开启的不重复执行）：");
+                    pv.AppendLine();
+                    AppendConfirmItems(pv, items);
+                    if (NeedsConfirm(items))
+                        pv.AppendLine("\n包含「谨慎」或「不可逆」项，请确认已了解其说明。");
+                    pv.AppendLine("\n应用前自动备份，失败项自动回滚。确定导入并应用？");
+                    if (!ConfirmList("导入配置预览", pv.ToString()))
+                    {
+                        Logger.Log("用户取消导入配置");
+                        return;
+                    }
+                    ApplyItems(items, false, false, true, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("导入配置失败: " + ex);
+                MessageBox.Show("导入配置失败：" + ex.Message, "WinTune",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        void ShowDetail(TuneItem t)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine(t.Name);
+            sb.AppendLine();
+            sb.AppendLine("分类：" + t.Category + "　风险：" + t.RiskText + "　适用：" + t.OsText + "　生效：" + t.EffectText);
+            sb.AppendLine("当前状态：" + Reg.State(t));
+            sb.AppendLine();
+            sb.AppendLine(t.Description);
+            sb.AppendLine();
+            sb.AppendLine("注册表明细（优化值 / 默认值）：");
+            foreach (RegEntry e in t.Entries)
+            {
+                string cur = null;
+                try { cur = Reg.Read(e); } catch { }
+                sb.AppendLine(e.Hive + "\\" + e.Path);
+                sb.AppendLine("  " + (e.Name.Length == 0 ? "(默认)" : e.Name) + " [" + e.Kind + "] 当前=" + (cur ?? "<无>")
+                    + " 优化=" + (e.Optimized ?? "<删除>") + " 默认=" + (e.Default ?? "<无>"));
+            }
+            if (!string.IsNullOrEmpty(t.Command)) sb.AppendLine("执行命令：" + t.Command);
+            MessageBox.Show(sb.ToString(), "项目详情", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        void CreateRestorePoint()
+        {
+            try
+            {
+                ManagementClass mc = new ManagementClass(@"\\.\root\default:SystemRestore");
+                ManagementBaseObject inParams = mc.GetMethodParameters("CreateRestorePoint");
+                inParams["Description"] = "WinTune " + DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+                inParams["RestorePointType"] = 12; // MODIFY_SETTINGS
+                inParams["EventType"] = 100;        // BEGIN_SYSTEM_CHANGE
+                ManagementBaseObject outParams = mc.InvokeMethod("CreateRestorePoint", inParams, null);
+                uint ret = Convert.ToUInt32(outParams["ReturnValue"]);
+                Logger.Log("创建还原点结果代码 " + ret);
+            }
+            catch (Exception ex) { Logger.Log("创建还原点失败（已跳过）: " + ex.Message); }
+        }
+
+        bool ConfirmList(string title, string text)
+        {
+            using (Form f = new Form())
+            {
+                f.Text = title; f.Width = 720; f.Height = 560;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Font = new Font("Microsoft YaHei UI", 9.5f);
+                f.MinimizeBox = false; f.MaximizeBox = false;
+                TextBox tb = new TextBox();
+                tb.Multiline = true; tb.ReadOnly = true; tb.ScrollBars = ScrollBars.Vertical;
+                tb.Dock = DockStyle.Fill;
+                tb.Text = text;
+                f.Controls.Add(tb);
+                Panel foot = new Panel(); foot.Dock = DockStyle.Bottom; foot.Height = 52;
+                Button ok = MakeButton("确定", 0, 10);
+                ok.BackColor = Color.FromArgb(0, 120, 110); ok.ForeColor = Color.White;
+                ok.DialogResult = DialogResult.Yes;
+                Button cancel = MakeButton("取消", 0, 10);
+                cancel.DialogResult = DialogResult.No;
+                foot.Controls.Add(ok); foot.Controls.Add(cancel);
+                Action layoutFoot = delegate
+                {
+                    int y = Math.Max(0, (foot.ClientSize.Height - BtnH) / 2);
+                    LayoutRightRow(foot, y, 12, ok, cancel);
+                };
+                foot.Resize += delegate { layoutFoot(); };
+                layoutFoot();
+                f.Controls.Add(foot);
+                f.AcceptButton = ok; f.CancelButton = cancel;
+                MintTheme.Apply(f);
+                return f.ShowDialog(this) == DialogResult.Yes;
+            }
+        }
+
+        bool ApplyItems(List<TuneItem> items, bool restoreToDefault, bool preview)
+        {
+            return ApplyItems(items, restoreToDefault, preview, false, null);
+        }
+
+        // 返回 false = 未执行（不适用拦截/用户取消/重入）；true = 已执行（可能含失败项）。
+        // succeededIds 非空时回填成功项 Id，供调用方只清这些 pending。
+        bool ApplyItems(List<TuneItem> items, bool restoreToDefault, bool preview,
+            bool alreadyConfirmed, List<string> succeededIds)
+        {
+            if (items.Count == 0) return true;
+            if (applying) return false;
+
+            // Precheck 不适用硬拦截：整批不执行。
+            List<TuneItem> bad = InapplicableItems(items);
+            if (bad.Count > 0)
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("以下项目不适用当前系统，已整批拦截、未执行：");
+                foreach (TuneItem t in bad) sb.AppendLine("· " + t.Name);
+                Logger.Log("应用被不适用项拦截 " + bad.Count + " 项");
+                MessageBox.Show(sb.ToString(), "WinTune", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+
+            StringBuilder pv = new StringBuilder();
+            pv.AppendLine((restoreToDefault ? "将取消优化" : "将优化") + "，共 " + items.Count + " 项：");
+            pv.AppendLine();
+            bool hasCaution = false, hasIrreversible = false;
+            bool needExplorer = false, needReboot = false;
+            foreach (TuneItem t in items)
+            {
+                if (t.Risk == RiskLevel.Caution) hasCaution = true;
+                if (t.Irreversible) hasIrreversible = true;
+                if (t.Effect == EffectKind.Explorer) needExplorer = true;
+                if (t.Effect == EffectKind.Reboot) needReboot = true;
+            }
+            AppendConfirmItems(pv, items);
+            if (hasCaution || hasIrreversible)
+                pv.AppendLine("\n包含「谨慎」或「不可逆」项，请确认已了解其说明。");
+            pv.AppendLine("\n应用前自动备份，失败项自动回滚。确定继续？");
+            if (!alreadyConfirmed && (preview || hasCaution || hasIrreversible))
+            {
+                if (!ConfirmList(restoreToDefault ? "确认取消优化" : "确认应用", pv.ToString()))
+                {
+                    Logger.Log("用户取消应用");
+                    return false;
+                }
+            }
+
+            if (!Reg.Sys.IsAdmin)
+                MessageBox.Show("当前不是管理员权限，系统级项目可能失败。建议右键以管理员身份运行。", "提示",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+
+            SetApplying(true);
+            try
+            {
+                if (restorePointEnabled) CreateRestorePoint();
+
+                List<BackupRecord> recs = Backup.Capture(items);
+                string backupFile = Backup.NewBackupFile(restoreToDefault ? "restore" : "apply");
+                Backup.Save(recs, backupFile, restoreToDefault ? "还原前备份" : "应用前备份");
+                Backup.Save(recs, AppPaths.JournalFile, "事务日志");
+                Logger.Log((restoreToDefault ? "开始禁用 " : "开始开启 ") + items.Count + " 项，备份 " + backupFile);
+
+                Dictionary<string, string> before = new Dictionary<string, string>();
+                foreach (TuneItem t in items) before[t.Id] = Reg.State(t);
+
+                if (progress != null && !progress.IsDisposed)
+                {
+                    progress.Minimum = 0; progress.Maximum = items.Count; progress.Value = 0;
+                }
+                List<string> compare = new List<string>();
+                int ok = 0, fail = 0, rollbackFail = 0, rolledBack = 0, irreversibleFail = 0;
+                foreach (TuneItem t in items)
+                {
+                    string result;
+                    try
+                    {
+                        // UI 只编排，检测/应用/验证/回滚经 Core 服务层
+                        foreach (string issue in TuneService.Precheck(t))
+                            Logger.Log("预检 " + t.Name + "：" + issue);
+                        TuneService.Apply(t, restoreToDefault);
+                        string detail;
+                        if (!TuneService.Verify(t, restoreToDefault, out detail))
+                            throw new Exception(detail);
+                        result = t.Irreversible && !restoreToDefault ? "成功（不可逆，无回滚）" : "成功"; ok++;
+                        if (succeededIds != null) succeededIds.Add(t.Id);
+                        if (t.Entries.Count == 0 && t.CommandRestore != null)
+                        {
+                            if (restoreToDefault) appliedCommandIds.Remove(t.Id);
+                            else appliedCommandIds.Add(t.Id);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        fail++;
+                        if (t.Irreversible)
+                        {
+                            irreversibleFail++;
+                            result = "失败（不可逆操作，无法可靠回滚）：" + ex.Message;
+                        }
+                        else
+                        {
+                            List<BackupRecord> mine = new List<BackupRecord>();
+                            foreach (BackupRecord r in recs) if (r.ItemId == t.Id) mine.Add(r);
+                            int rbFail = Backup.Restore(mine);
+                            rollbackFail += rbFail;
+                            if (rbFail == 0) { rolledBack++; result = "失败已回滚：" + ex.Message; }
+                            else result = "失败，回滚失败 " + rbFail + " 条记录：" + ex.Message;
+                        }
+                        Logger.Log("失败 " + t.Name + " : " + ex.Message);
+                    }
+                    compare.Add(t.Name + "\t" + before[t.Id] + "\t" + Reg.State(t) + "\t" + result);
+                    Logger.Log((restoreToDefault ? "禁用 " : "开启 ") + t.Name + " -> " + result);
+                    if (progress != null && !progress.IsDisposed && progress.Value < progress.Maximum)
+                        progress.Value++;
+                    Application.DoEvents();
+                }
+                // journal 仅全部成功才删；有失败保留供下次启动回滚重试。
+                bool journalKept = fail > 0 || rollbackFail > 0;
+                if (!journalKept)
+                {
+                    try { File.Delete(AppPaths.JournalFile); } catch { }
+                }
+                else Logger.Log("应用有失败（失败 " + fail + " 项，回滚失败 " + rollbackFail
+                    + " 条记录），保留事务日志");
+
+                string compareFile = Path.Combine(AppPaths.LogDir,
+                    "对比-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt");
+                StringBuilder csb = new StringBuilder();
+                csb.AppendLine("项目\t优化前\t优化后\t结果");
+                foreach (string c in compare) csb.AppendLine(c);
+                try { File.WriteAllText(compareFile, csb.ToString(), Encoding.UTF8); } catch { }
+
+                RebuildList();
+                StringBuilder msg = new StringBuilder();
+                msg.AppendLine("完成：成功 " + ok + " 项，失败 " + fail + " 项。");
+                if (fail > 0)
+                    msg.AppendLine("其中已回滚 " + rolledBack + " 项，回滚失败 " + rollbackFail
+                        + " 条记录，不可逆失败 " + irreversibleFail + " 项。");
+                msg.AppendLine("备份：" + backupFile);
+                msg.AppendLine("前后对比：" + compareFile);
+                if (journalKept) msg.AppendLine("事务日志已保留，下次启动可按日志回滚。");
+                if (needReboot) msg.AppendLine("部分项目重启后生效。");
+                if (fail > 0)
+                    MessageBox.Show(msg.ToString(), "结果", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                else if (detailLabel != null && !detailLabel.IsDisposed)
+                    detailLabel.Text = "完成：成功 " + ok + " 项" + (needReboot ? "，部分项目重启后生效" : "")
+                        + (needExplorer ? "，部分项目重启资源管理器后生效" : "") + "。";
+                return true;
+            }
+            finally { SetApplying(false); }
+        }
+
+        void ShowTextDialog(string title, string text)
+        {
+            using (Form f = new Form())
+            {
+                f.Text = title; f.Width = 820; f.Height = 620;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Font = new Font("Microsoft YaHei UI", 9f);
+                TextBox tb = new TextBox();
+                tb.Multiline = true; tb.ReadOnly = true; tb.ScrollBars = ScrollBars.Both;
+                tb.Dock = DockStyle.Fill;
+                tb.Font = new Font("Consolas", 9.5f);
+                tb.Text = text;
+                f.Controls.Add(tb);
+                Panel foot = new Panel(); foot.Dock = DockStyle.Bottom; foot.Height = 48;
+                Button copy = MakeButton("复制全部", 0, 8);
+                copy.Click += delegate { try { Clipboard.SetText(text); } catch { } };
+                Button close = MakeButton("关闭", 0, 8);
+                close.Click += delegate { f.Close(); };
+                foot.Controls.Add(copy); foot.Controls.Add(close);
+                Action layoutFoot = delegate
+                {
+                    int y = Math.Max(0, (foot.ClientSize.Height - BtnH) / 2);
+                    LayoutRightRow(foot, y, 12, copy, close);
+                };
+                foot.Resize += delegate { layoutFoot(); };
+                layoutFoot();
+                f.Controls.Add(foot);
+                MintTheme.Apply(f);
+                f.ShowDialog(this);
+            }
+        }
+
+        void ShowLanDiagnose()
+        {
+            Cursor = Cursors.WaitCursor;
+            string text;
+            try { text = LanDiagnose.Collect(); }
+            finally { Cursor = Cursors.Default; }
+            Logger.Log("局域网共享诊断完成");
+            ShowTextDialog("局域网共享诊断", text);
+        }
+
+        void RestartExplorer()
+        {
+            try
+            {
+                foreach (Process p in Process.GetProcessesByName("explorer"))
+                {
+                    try { p.Kill(); } catch { }
+                }
+                System.Threading.Thread.Sleep(800);
+                Process.Start("explorer.exe");
+                Logger.Log("已重启资源管理器");
+            }
+            catch (Exception ex) { Logger.Log("重启资源管理器失败: " + ex.Message); }
+        }
+    }
+}

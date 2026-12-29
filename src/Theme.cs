@@ -1,0 +1,470 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace WinTune
+{
+    // 薄荷绿主题，配色取自 CF-DoH-UI；浅色/深色跟随系统 AppsUseLightTheme。
+    static class MintTheme
+    {
+        public static bool Dark;
+        // 旧代码用这两个 BackColor 标记主按钮/危险按钮，主题据此画渐变。
+        public static readonly Color PrimaryMarker = Color.FromArgb(0, 120, 110);
+        public static readonly Color DangerMarker = Color.FromArgb(200, 60, 0);
+
+        static Color Hex(int rgb) { return Color.FromArgb(255, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); }
+
+        public static Color Salt { get { return Hex(Dark ? 0x07231D : 0xF4FBF8); } }
+        public static Color Mint50 { get { return Hex(Dark ? 0x0A2E26 : 0xE6F7F0); } }
+        public static Color Mint100 { get { return Hex(Dark ? 0x0E3D31 : 0xCDEEDD); } }
+        public static Color Mint300 { get { return Hex(Dark ? 0x2F8A6D : 0x8FD8BD); } }
+        public static Color Mint500 { get { return Hex(Dark ? 0x4FD3A5 : 0x3DBB8F); } }
+        public static Color Teal700 { get { return Hex(Dark ? 0x7FE3C3 : 0x14705C); } }
+        public static Color Teal900 { get { return Hex(Dark ? 0xD9FFF1 : 0x0B3D34); } }
+        public static Color Ink { get { return Hex(Dark ? 0xE2FFF4 : 0x173F36); } }
+        public static Color Muted { get { return Hex(Dark ? 0x93C4B2 : 0x5B8578); } }
+        public static Color Card { get { return Hex(Dark ? 0x0A2E26 : 0xF7FCF9); } }
+        public static Color Border { get { return Hex(Dark ? 0x1E4A3E : 0xBFE6D6); } }
+        public static Color Danger { get { return Hex(Dark ? 0xFF8A7A : 0xC0392B); } }
+        public static Color Warn { get { return Hex(Dark ? 0xF2C94C : 0xB7791F); } }
+        // 浅色白字: 起点加深到 #177A5E(对白对比度约 4.9:1), 原 Mint500 仅约 2.3:1。
+        public static Color PrimaryStart { get { return Dark ? Mint300 : Hex(0x177A5E); } }
+        public static Color PrimaryEnd { get { return Dark ? Mint500 : Hex(0x0F5C4B); } }
+        // 禁用态: 灰绿底 + 灰字 + 明显描边, 与可用态一眼可分。
+        public static Color DisabledBg { get { return Hex(Dark ? 0x16332B : 0xDCE6E1); } }
+        public static Color DisabledFg { get { return Hex(Dark ? 0x648276 : 0x72857D); } }
+        public static Color OnPrimary { get { return Dark ? Salt : Color.White; } }
+
+        // 读取系统深浅色；返回是否与上次不同。
+        public static bool Refresh()
+        {
+            bool dark = false;
+            try
+            {
+                // 经 Reg 读 HKCU: 提权进程的 HKCU 是管理员时, Reg 会映射到桌面用户 SID。
+                using (RegistryKey k = Reg.OpenKey("HKCU",
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", false))
+                {
+                    object v = k == null ? null : k.GetValue("AppsUseLightTheme");
+                    if (v != null) dark = Convert.ToInt32(v) == 0;
+                }
+            }
+            catch { }
+            bool changed = dark != Dark;
+            Dark = dark;
+            return changed;
+        }
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        static extern int SetWindowTheme(IntPtr hwnd, string subAppName, string subIdList);
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+        // 句柄未创建时先登记, HandleCreated 后补应用(只登记一次, 防重复订阅)。
+        static readonly HashSet<Control> pendingNative = new HashSet<Control>();
+
+        static void NativeTheme(Control c)
+        {
+            try
+            {
+                if (!c.IsHandleCreated)
+                {
+                    if (pendingNative.Add(c))
+                    {
+                        EventHandler h = null;
+                        h = delegate
+                        {
+                            c.HandleCreated -= h;
+                            pendingNative.Remove(c);
+                            NativeTheme(c);
+                        };
+                        c.HandleCreated += h;
+                    }
+                    return;
+                }
+                SetWindowTheme(c.Handle, Dark ? "DarkMode_Explorer" : "Explorer", null);
+                if (c is Form)
+                {
+                    // 深色标题栏: Win11/新 Win10 用 20, 旧 Win10(1809~1909)用 19。
+                    int dark = Dark ? 1 : 0;
+                    if (DwmSetWindowAttribute(c.Handle, 20, ref dark, 4) != 0)
+                        DwmSetWindowAttribute(c.Handle, 19, ref dark, 4);
+                }
+            }
+            catch { }
+        }
+
+        public static void Apply(Control root)
+        {
+            if (root == null) return;
+            ApplyOne(root);
+            foreach (Control c in root.Controls) Apply(c);
+        }
+
+        static void ApplyOne(Control c)
+        {
+            MintButton btn = c as MintButton;
+            if (btn != null)
+            {
+                if (btn.BackColor == PrimaryMarker) btn.ForeColor = OnPrimary;
+                else if (btn.BackColor == DangerMarker) btn.ForeColor = Dark ? Salt : Color.White;
+                else { btn.BackColor = Card; btn.ForeColor = Teal700; }
+                btn.Invalidate();
+                return;
+            }
+            if (c is MintGradientPanel) { c.Invalidate(); return; }
+            Form f = c as Form;
+            if (f != null) { f.BackColor = Salt; f.ForeColor = Ink; NativeTheme(f); return; }
+            Label lb = c as Label;
+            if (lb != null)
+            {
+                lb.ForeColor = Convert.ToString(lb.Tag) == "onprimary" ? OnPrimary : Ink;
+                lb.BackColor = Color.Transparent;
+                return;
+            }
+            if (c is ListView || c is ListBox || c is TreeView)
+            {
+                c.BackColor = c is ListBox && Convert.ToString(c.Tag) == "nav" ? Mint50 : Card;
+                c.ForeColor = Ink;
+                NativeTheme(c);
+                c.Invalidate();
+                return;
+            }
+            if (c is TextBox || c is ComboBox || c is NumericUpDown || c is DateTimePicker)
+            {
+                c.BackColor = Salt;
+                c.ForeColor = Ink;
+                NativeTheme(c);
+                return;
+            }
+            if (c is CheckBox || c is RadioButton || c is GroupBox)
+            {
+                c.BackColor = Color.Transparent;
+                c.ForeColor = Ink;
+                return;
+            }
+            if (c is MintProgressBar || c is MintSearchPanel) { c.Invalidate(); return; }
+            ProgressBar pb = c as ProgressBar;
+            if (pb != null) { pb.ForeColor = Mint500; pb.BackColor = Mint100; return; }
+            if (c is Panel || c is TableLayoutPanel || c is TabPage || c is SplitContainer)
+            {
+                c.BackColor = Mint50;
+                c.ForeColor = Ink;
+            }
+        }
+
+        public static GraphicsPath Rounded(Rectangle r, int radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            if (r.Width <= 0 || r.Height <= 0) return p;
+            // 半径钳制到短边一半, 否则小尺寸下弧线交叉抛异常/画坏。
+            radius = Math.Max(0, Math.Min(radius, Math.Min(r.Width, r.Height) / 2));
+            if (radius == 0) { p.AddRectangle(r); return p; }
+            int d = radius * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    // 薄荷渐变主按钮 / 描边幽灵按钮（与 DoH 的 button / button.ghost 对应）。
+    class MintButton : Button
+    {
+        bool hover, down;
+        // 长文字换行显示（Windows 工具按钮），不截断。
+        public bool WrapText;
+
+        public MintButton()
+        {
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            UseVisualStyleBackColor = false;
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            hover = false; down = false;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { down = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (Width > 0 && Height > 0)
+            {
+                Region old = Region;
+                using (GraphicsPath p = MintTheme.Rounded(new Rectangle(0, 0, Width, Height), 8))
+                    Region = new Region(p);
+                if (old != null) old.Dispose();
+            }
+            else Region = null;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Width <= 1 || Height <= 1) return; // 零/极小尺寸不建渐变, 防崩
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+            bool primary = BackColor == MintTheme.PrimaryMarker;
+            bool danger = BackColor == MintTheme.DangerMarker;
+            using (GraphicsPath path = MintTheme.Rounded(r, 8))
+            {
+                if (!Enabled)
+                {
+                    using (Brush b = new SolidBrush(MintTheme.DisabledBg)) g.FillPath(b, path);
+                    using (Pen pen = new Pen(MintTheme.DisabledFg)) g.DrawPath(pen, path);
+                }
+                else if (primary || danger)
+                {
+                    Color start = danger ? MintTheme.Danger : MintTheme.PrimaryStart;
+                    Color end = danger
+                        ? (MintTheme.Dark ? Color.FromArgb(192, 57, 43) : Color.FromArgb(146, 43, 33))
+                        : MintTheme.PrimaryEnd;
+                    using (LinearGradientBrush b = new LinearGradientBrush(r, start, end, 45f))
+                        g.FillPath(b, path);
+                }
+                else
+                {
+                    using (Brush b = new SolidBrush(hover ? MintTheme.Mint100 : MintTheme.Card))
+                        g.FillPath(b, path);
+                    using (Pen pen = new Pen(Focused ? MintTheme.Mint500 : MintTheme.Border))
+                        g.DrawPath(pen, path);
+                }
+                if (Enabled && (hover || down))
+                {
+                    int alpha = down ? 36 : 18;
+                    Color overlay = MintTheme.Dark
+                        ? Color.FromArgb(alpha, 255, 255, 255)
+                        : Color.FromArgb(alpha, 11, 61, 52);
+                    using (Brush b = new SolidBrush(overlay)) g.FillPath(b, path);
+                }
+            }
+            Color text = !Enabled ? MintTheme.DisabledFg
+                : primary ? MintTheme.OnPrimary
+                : danger ? (MintTheme.Dark ? MintTheme.Salt : Color.White)
+                : MintTheme.Teal700;
+            Rectangle textRect = Rectangle.Inflate(ClientRectangle, -6, -2);
+            // 长文字同宽不截断：先自动缩字号（最低 7pt），仍放不下则换行显示。
+            Font drawFont = Font;
+            if (!WrapText && Text.Length > 0)
+            {
+                float size = Font.Size;
+                while (size > 7f && TextRenderer.MeasureText(Text, drawFont).Width > textRect.Width)
+                {
+                    size -= 0.5f;
+                    Font smaller = new Font(Font.FontFamily, size, Font.Style);
+                    if (drawFont != Font) drawFont.Dispose();
+                    drawFont = smaller;
+                }
+            }
+            TextRenderer.DrawText(g, Text, drawFont, textRect, text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
+                | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak);
+            if (drawFont != Font) drawFont.Dispose();
+        }
+    }
+
+    // 圆角搜索框外框：内嵌无边框 TextBox，聚焦时边框变薄荷绿。
+    class MintSearchPanel : Panel
+    {
+        public MintSearchPanel()
+        {
+            DoubleBuffered = true;
+            BackColor = MintTheme.Salt;
+            Cursor = Cursors.IBeam;
+        }
+
+        // 点框内边距(文本框外区域)也聚焦到内嵌文本框, 光标置末尾。
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            foreach (Control c in Controls)
+            {
+                TextBox tb = c as TextBox;
+                if (tb != null && tb.Enabled)
+                {
+                    tb.Focus();
+                    tb.SelectionStart = tb.Text.Length;
+                    tb.SelectionLength = 0;
+                    break;
+                }
+            }
+        }
+
+        protected override void OnControlAdded(ControlEventArgs e)
+        {
+            base.OnControlAdded(e);
+            TextBox tb = e.Control as TextBox;
+            if (tb != null)
+            {
+                tb.GotFocus += delegate { Invalidate(); };
+                tb.LostFocus += delegate { Invalidate(); };
+            }
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (Width > 0 && Height > 0)
+            {
+                Region old = Region;
+                using (GraphicsPath p = MintTheme.Rounded(new Rectangle(0, 0, Width, Height), 8))
+                    Region = new Region(p);
+                if (old != null) old.Dispose();
+            }
+            else Region = null;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Width <= 1 || Height <= 1) return;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+            bool focused = false;
+            foreach (Control c in Controls) if (c.Focused) focused = true;
+            using (GraphicsPath path = MintTheme.Rounded(r, 8))
+            {
+                using (Brush b = new SolidBrush(MintTheme.Salt)) g.FillPath(b, path);
+                using (Pen pen = new Pen(focused ? MintTheme.Mint500 : MintTheme.Border))
+                    g.DrawPath(pen, path);
+            }
+        }
+    }
+
+    // 圆角进度条：薄荷轨道 + 渐变填充，接口与 ProgressBar 常用成员一致。
+    class MintProgressBar : Control
+    {
+        int minimum, maximum = 100, curValue;
+        ProgressBarStyle style = ProgressBarStyle.Continuous;
+        readonly Timer marqueeTimer;
+        int marqueePos;
+
+        public MintProgressBar()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw
+                | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            marqueeTimer = new Timer();
+            marqueeTimer.Interval = 30;
+            marqueeTimer.Tick += delegate
+            {
+                marqueePos += 6;
+                if (marqueePos > Width + MarqueeWidth) marqueePos = -MarqueeWidth;
+                Invalidate();
+            };
+        }
+
+        int MarqueeWidth { get { return Math.Max(40, Width / 4); } }
+
+        public int Minimum
+        {
+            get { return minimum; }
+            set { minimum = value; if (value > maximum) maximum = value; Value = curValue; }
+        }
+
+        public int Maximum
+        {
+            get { return maximum; }
+            set { maximum = value; if (value < minimum) minimum = value; Value = curValue; }
+        }
+
+        public int Value
+        {
+            get { return curValue; }
+            set
+            {
+                int v = Math.Max(minimum, Math.Min(maximum, value));
+                if (v != curValue) { curValue = v; Invalidate(); }
+            }
+        }
+
+        public ProgressBarStyle Style
+        {
+            get { return style; }
+            set
+            {
+                style = value;
+                if (style == ProgressBarStyle.Marquee) { marqueePos = -MarqueeWidth; marqueeTimer.Start(); }
+                else marqueeTimer.Stop();
+                Invalidate();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) marqueeTimer.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Width <= 1 || Height <= 1) return; // 零尺寸建渐变会抛异常
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+            int radius = Math.Min(Height / 2, 10);
+            using (GraphicsPath track = MintTheme.Rounded(r, radius))
+            {
+                using (Brush b = new SolidBrush(MintTheme.Mint100)) g.FillPath(b, track);
+                Rectangle fill;
+                if (style == ProgressBarStyle.Marquee)
+                {
+                    fill = new Rectangle(marqueePos, 0, MarqueeWidth, Height);
+                }
+                else
+                {
+                    double frac = maximum > minimum
+                        ? (double)(curValue - minimum) / (maximum - minimum) : 0;
+                    fill = new Rectangle(0, 0, (int)Math.Round(Width * frac), Height);
+                }
+                if (fill.Width > 0)
+                {
+                    GraphicsState state = g.Save();
+                    g.SetClip(track);
+                    using (LinearGradientBrush b = new LinearGradientBrush(
+                        new Rectangle(0, 0, Math.Max(1, Width), Math.Max(1, Height)),
+                        MintTheme.PrimaryStart, MintTheme.PrimaryEnd, 0f))
+                        g.FillRectangle(b, fill);
+                    g.Restore(state);
+                }
+                using (Pen pen = new Pen(MintTheme.Border)) g.DrawPath(pen, track);
+            }
+        }
+    }
+
+    // 顶栏薄荷渐变（mint-500 -> teal-700，深色 mint-300 -> mint-500）。
+    class MintGradientPanel : Panel
+    {
+        public MintGradientPanel() { DoubleBuffered = true; }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Rectangle r = ClientRectangle;
+            if (r.Width <= 0 || r.Height <= 0) return; // 零尺寸渐变抛异常
+            Rectangle grad = new Rectangle(0, 0, Math.Max(1, r.Width), Math.Max(1, r.Height));
+            using (LinearGradientBrush b = new LinearGradientBrush(
+                grad, MintTheme.PrimaryStart, MintTheme.PrimaryEnd, 45f))
+                e.Graphics.FillRectangle(b, r);
+        }
+    }
+}
