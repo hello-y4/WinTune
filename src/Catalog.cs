@@ -15,6 +15,9 @@ namespace WinTune
         public string Kind;      // DWORD / STRING / BINARY
         public string Optimized; // null = delete value
         public string Default;   // null = value absent by default
+        // Absent value already behaves as optimized (system default is the
+        // optimized state, e.g. game mode / admin shares / ClearType).
+        public bool AbsentOptimized;
         public RegEntry(string hive, string path, string name, string kind, string opt, string def)
         { Hive = hive; Path = path; Name = name; Kind = kind; Optimized = opt; Default = def; }
     }
@@ -29,6 +32,10 @@ namespace WinTune
         public string Command, CommandRestore;
         public int CommandTimeout; // seconds, 0 = default 120
         public bool LaptopOnly, DesktopOnly;
+        // Multi-value item where the system Settings switch writes only one
+        // of the values (e.g. animation: MinAnimate vs TaskbarAnimations):
+        // any key value at its optimized state counts as 已优化.
+        public bool DetectAny;
         public List<RegEntry> Entries = new List<RegEntry>();
         // 配置描述与执行分离：TuneItem 只描述，执行走 Core.TuneService
         // Explicitly irreversible even though a partial restore exists
@@ -116,6 +123,8 @@ namespace WinTune
             return t;
         }
         static TuneItem Irr(TuneItem t) { t.ForceIrreversible = true; return t; }
+        static TuneItem Any(TuneItem t) { t.DetectAny = true; return t; }
+        static RegEntry Abs(RegEntry e) { e.AbsentOptimized = true; return e; }
         static TuneItem Lap(TuneItem t) { t.LaptopOnly = true; return t; }
         static TuneItem Dsk(TuneItem t) { t.DesktopOnly = true; return t; }
 
@@ -207,10 +216,10 @@ namespace WinTune
             L.Add(I("start_no_track_progs", "任务栏/开始/搜索", "关闭最常用应用跟踪", "开始菜单不再按使用频率排应用。", OP, A, EX, "privacy", D("HKCU", ADV, "Start_TrackProgs", 0, 1)));
             L.Add(I("start_no_account_notice", "任务栏/开始/搜索", "关闭开始菜单账户通知", "开始菜单不再弹账户相关推广通知。", SF, W11, EX, "conservative,privacy",
                 D("HKCU", ADV, "Start_AccountNotifications", 0, 1)));
-            L.Add(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议与动态搜索框亮点）。", SF, A, EX, "conservative,privacy",
+            L.Add(Any(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议与动态搜索框亮点）。", SF, A, EX, "conservative,privacy",
                 D("HKCU", POL_EXP, "DisableSearchBoxSuggestions", 1, null),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1)));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1))));
             L.Add(I("alttab_no_edge", "任务栏/开始/搜索", "Alt+Tab 不显示 Edge 标签页", "Alt+Tab 只切换窗口，不混入浏览器标签。", OP, A, IM, "", D("HKCU", ADV, "MultiTaskingAltTabFilter", 3, 0)));
             L.Add(I("snap_no_assist", "任务栏/开始/搜索", "关闭贴靠辅助", "窗口贴边后不再弹出贴靠候选。", OP, A, IM, "", D("HKCU", ADV, "SnapAssist", 0, 1)));
             L.Add(I("no_aero_shake", "任务栏/开始/搜索", "关闭窗口摇晃最小化", "拖动窗口摇晃不再最小化其它窗口。", OP, A, IM, "gaming", D("HKCU", ADV, "DisallowShaking", 1, 0)));
@@ -222,8 +231,8 @@ namespace WinTune
                 S("HKCU", DESK + @"\WindowMetrics", "IconVerticalSpacing", "-1500", "-1125")));
             L.Add(I("desk_no_shortcut_suffix", "桌面/窗口/外观", "新建快捷方式不加「- 快捷方式」后缀", "新建快捷方式直接用原名。", OP, A, EX, "",
                 S("HKCU", EXP + @"\NamingTemplates", "ShortcutNameTemplate", "%s.lnk", null)));
-            L.Add(I("ui_dark", "桌面/窗口/外观", "深色模式（系统+应用）", "系统界面和应用都切换深色。", OP, A, IM, "",
-                D("HKCU", PERSON, "AppsUseLightTheme", 0, 1), D("HKCU", PERSON, "SystemUsesLightTheme", 0, 1)));
+            L.Add(Any(I("ui_dark", "桌面/窗口/外观", "深色模式（系统+应用）", "系统界面和应用都切换深色。", OP, A, IM, "",
+                D("HKCU", PERSON, "AppsUseLightTheme", 0, 1), D("HKCU", PERSON, "SystemUsesLightTheme", 0, 1))));
             L.Add(I("ui_no_transparency", "桌面/窗口/外观", "关闭透明效果", "关闭亚克力透明，低配机器更流畅。", OP, A, IM, "gaming", D("HKCU", PERSON, "EnableTransparency", 0, 1)));
             L.Add(I("ui_color_prevalence", "桌面/窗口/外观", "强调色用于任务栏和标题栏", "任务栏、开始菜单、窗口标题栏使用强调色。", OP, A, IM, "",
                 D("HKCU", PERSON, "ColorPrevalence", 1, 0),
@@ -237,9 +246,8 @@ namespace WinTune
                 S("HKCU", DESK + @"\WindowMetrics", "ScrollHeight", "-375", "-255")));
             L.Add(I("ui_hover_time", "桌面/窗口/外观", "鼠标悬停延迟调低", "悬停触发时间 400ms 降到 100ms。", OP, A, LO, "gaming", S("HKCU", MOUSE, "MouseHoverTime", "100", "400")));
             L.Add(I("ui_wallpaper_quality", "桌面/窗口/外观", "壁纸 JPEG 质量设为最高", "设置壁纸时不再压缩到 85% 质量。", OP, A, LO, "", D("HKCU", DESK, "JPEGImportQuality", 100, null)));
-            L.Add(I("ui_cleartype", "桌面/窗口/外观", "启用 ClearType 字体平滑", "开启字体平滑与 ClearType 渲染。系统默认即开启，本项用于修复被改掉的值；取消勾选删除显式值、恢复系统默认。", SF, A, LO, "conservative",
-                S("HKCU", DESK, "FontSmoothing", "2", null), D("HKCU", DESK, "FontSmoothingType", 2, null)));
-
+            L.Add(Any(I("ui_cleartype", "桌面/窗口/外观", "启用 ClearType 字体平滑", "开启字体平滑与 ClearType 渲染。系统默认即开启，本项用于修复被改掉的值；取消勾选删除显式值、恢复系统默认。", SF, A, LO, "conservative",
+                Abs(S("HKCU", DESK, "FontSmoothing", "2", null)), Abs(D("HKCU", DESK, "FontSmoothingType", 2, null)))));
             // ---------- 鼠标/键盘/输入 ----------
             L.Add(I("mouse_no_accel", "鼠标/键盘/输入", "关闭鼠标加速", "关闭「提高指针精确度」，指针移动与手部 1:1，游戏必备。", OP, A, IM, "gaming",
                 S("HKCU", MOUSE, "MouseSpeed", "0", "1"),
@@ -322,9 +330,9 @@ namespace WinTune
             L.Add(I("game_no_dvr", "响应/游戏/电源", "关闭游戏录制后台（Game DVR）", "关闭后台录制，减少游戏帧率损耗。", OP, A, IM, "gaming",
                 D("HKCU", @"System\GameConfigStore", "GameDVR_Enabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0, 1)));
-            L.Add(I("game_mode_on", "响应/游戏/电源", "开启游戏模式", "游戏时系统优先保障游戏资源。系统默认开启，本项用于修复被关闭的值；取消勾选删除显式值、恢复系统默认。", OP, A, IM, "gaming",
-                D("HKCU", @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1, null),
-                D("HKCU", @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1, null)));
+            L.Add(Any(I("game_mode_on", "响应/游戏/电源", "开启游戏模式", "游戏时系统优先保障游戏资源。系统默认开启，本项用于修复被关闭的值；取消勾选删除显式值、恢复系统默认。", OP, A, IM, "gaming",
+                Abs(D("HKCU", @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1, null)),
+                Abs(D("HKCU", @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1, null)))));
             L.Add(I("game_no_bar_panel", "响应/游戏/电源", "关闭 Game Bar 启动提示", "游戏启动不再弹 Game Bar 提示面板。", OP, A, IM, "gaming",
                 D("HKCU", @"Software\Microsoft\GameBar", "ShowStartupPanel", 0, 1)));
             L.Add(I("game_no_fso", "响应/游戏/电源", "全局关闭全屏优化", "所有游戏默认禁用全屏优化（个别游戏异常时可还原）。", CA, A, IM, "",
@@ -405,8 +413,8 @@ namespace WinTune
             L.Add(Lan(I("lan_blank_password", "访问权限", "允许空密码账户网络登录", "本机账户没设密码时，局域网也能登录访问。降低安全性。", CA, A, IM, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0, 1))));
             L.Add(Lan(I("lan_admin_shares", "访问权限", "启用管理共享 C$ / ADMIN$", "恢复默认管理共享，管理员可远程访问各盘。系统默认（值不存在）即启用，本项用于修复被设为 0 的值；取消勾选删除显式值、恢复系统默认。", OP, A, RB, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "AutoShareWks", 1, null),
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "AutoShareServer", 1, null))));
+                Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "AutoShareWks", 1, null)),
+                Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "AutoShareServer", 1, null)))));
             L.Add(Lan(I("lan_irp_stack", "常见错误修复", "修复 IRPStackSize（共享内存不足错误）", "访问共享报「服务器存储空间不足」时把 IRPStackSize 设为 30。", OP, A, RB, "lanfix",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "IRPStackSize", 30, null))));
             L.Add(Lan(I("lan_printer_pointprint", "打印机共享", "修复共享打印机驱动安装被拦", "非管理员也能安装共享打印机驱动（Point and Print 限制放宽，降安全）。不在一键修复预设内，需手动勾选。", CA, A, IM, "",

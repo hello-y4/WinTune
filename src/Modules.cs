@@ -24,6 +24,8 @@ namespace WinTune
         static TuneItem CmdT(TuneItem t, string cmd, string restore, int timeoutSec)
         { t.Command = cmd; t.CommandRestore = restore; t.CommandTimeout = timeoutSec; return t; }
         static TuneItem Irr(TuneItem t) { t.ForceIrreversible = true; return t; }
+        static TuneItem Any(TuneItem t) { t.DetectAny = true; return t; }
+        static RegEntry Abs(RegEntry e) { e.AbsentOptimized = true; return e; }
 
         // service start type: 2 auto, 3 manual, 4 disabled
         static TuneItem SvcOpt(string id, string cat, string name, string desc, string svc,
@@ -401,11 +403,10 @@ namespace WinTune
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 4, 3)));
             L.Add(I(SECU, "sec_smartscreen_off", "应用防护", "关闭 SmartScreen 应用筛选器", "运行未知应用不再弹 SmartScreen 拦截。", CA, A, IM, "",
                 S("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen", "0", "1")));
-            L.Add(I(SECU, "sec_no_auto_driver", "更新", "禁止系统自动安装驱动", "Windows 更新不再自动下载安装驱动（ExcludeWUDriversInQualityUpdate），新设备不再自动联网搜驱动（SearchOrderConfig=0），设备元数据不再联网获取。手动装驱动不受影响；新硬件需自己装驱动。取消勾选恢复默认。含策略键，设置页可能提示组织管理。", OP, A, RB, "",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", 1, null),
-                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", 0, null),
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork", 1, null)));
-
+            L.Add(Any(I(SECU, "sec_no_auto_driver", "更新", "禁止系统自动安装驱动", "Windows 更新不再自动下载安装驱动（ExcludeWUDriversInQualityUpdate），新设备不再自动联网搜驱动（SearchOrderConfig=0），设备元数据不再联网获取。手动装驱动不受影响；新硬件需自己装驱动。取消勾选恢复默认。含策略键，设置页可能提示组织管理。", OP, A, RB, "",
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", 1, 0),
+                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", 0, 1),
+                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork", 1, 0))));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
             // 顺序为策略键 -> Edge -> MDM -> 本地组策略文件 -> 刷新组策略。
             L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含开始菜单/更新策略）", "删除 HKLM/HKCU 的 Policies 策略键（Explorer、Personalization、CloudContent、WindowsUpdate、DataCollection、System、Defender、OneDrive 等，含 WOW6432Node），并删 CurrentVersion\\Policies\\Explorer/System 里的限制值（如 HideRecentlyAddedApps、NoStartMenuMFUprogramsList，保留 UAC 默认值）。WinTune 自身写的策略项也会被清、恢复未优化。不可逆，取消勾选不恢复。", CA, A, IM, ""),
@@ -433,9 +434,9 @@ namespace WinTune
             L.Add(Cmd(I(SYS, "sys_cmd_context_menu", "右键菜单", "显示右键命令提示符图标", "文件夹右键直接显示「在此处打开命令窗口」，不用按 Shift。", OP, A, EX, ""),
                 @"reg add ""HKCR\Directory\shell\cmd"" /v HideBasedOnVelocityId /t REG_DWORD /d 0 /f & reg delete ""HKCR\Directory\shell\cmd"" /v Extended /f & reg add ""HKCR\Directory\Background\shell\cmd"" /v HideBasedOnVelocityId /t REG_DWORD /d 0 /f & reg delete ""HKCR\Directory\Background\shell\cmd"" /v Extended /f & exit /b 0",
                 @"reg add ""HKCR\Directory\shell\cmd"" /v Extended /t REG_SZ /d """" /f & reg add ""HKCR\Directory\Background\shell\cmd"" /v Extended /t REG_SZ /d """" /f & exit /b 0"));
-            L.Add(I(SYS, "sys_small_taskbar_icons", "任务栏", "使用小任务栏图标", "任务栏图标变小，高度变窄。", OP, A, EX, "",
+            L.Add(Any(I(SYS, "sys_small_taskbar_icons", "任务栏", "使用小任务栏图标", "任务栏图标变小，高度变窄。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSmallIcons", 1, 0),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSi", 0, 1)));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSi", 0, 1))));
             L.Add(I(SYS, "sys_no_download_warning", "安全提示", "禁用下载文件安全警告", "打开下载的文件不再弹安全警告。", CA, A, IM, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Attachments", "SaveZoneInformation", 1, 0),
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments", "SaveZoneInformation", 1, 0)));
@@ -443,11 +444,11 @@ namespace WinTune
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0, 1)));
             L.Add(I(SYS, "sys_always_scrollbars", "视觉效果", "始终显示滚动条", "滚动条始终显示，不再自动隐藏（辅助功能>视觉效果同名开关）。取消勾选恢复默认自动隐藏，注销后完全生效。", SF, A, LO, "",
                 D("HKCU", @"Control Panel\Accessibility", "DynamicScrollbars", 0, 1)));
-            L.Add(I(SYS, "sys_no_animation", "视觉效果", "关闭动画效果", "关闭窗口最小化/最大化动画与任务栏动画（辅助功能>视觉效果同名开关），响应更干脆。取消勾选恢复默认开启，注销后完全生效。", OP, A, LO, "gaming",
+            L.Add(Any(I(SYS, "sys_no_animation", "视觉效果", "关闭动画效果", "关闭窗口最小化/最大化动画与任务栏动画（辅助功能>视觉效果同名开关），响应更干脆。取消勾选恢复默认开启，注销后完全生效。", OP, A, LO, "gaming",
                 S("HKCU", @"Control Panel\Desktop\WindowMetrics", "MinAnimate", "0", "1"),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAnimations", 0, 1)));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAnimations", 0, 1))));
             L.Add(I(SYS, "sys_open_maximized", "视觉效果", "以最大化方式打开应用", "新打开的应用窗口自动最大化（Win11 辅助功能>视觉效果同名开关，新版本系统才有此功能，旧版本写入无效果）。取消勾选恢复默认按上次大小打开。", OP, W11, IM, "",
-                D("HKCU", @"Software\Microsoft\Accessibility", "MaximizeWindowsByDefault", 1, null)));
+                D("HKCU", @"Software\Microsoft\Accessibility", "MaximizeWindowsByDefault", 1, 0)));
             L.Add(I(SYS, "sys_notify_duration", "通知", "通知关闭时间延长到 10 秒", "通知横幅停留时间从默认 5 秒延长到 10 秒（辅助功能>视觉效果「在此时间后关闭通知」），不容易错过。取消勾选恢复默认 5 秒。", OP, A, IM, "",
                 D("HKCU", @"Control Panel\Accessibility", "MessageDuration", 10, 5)));
             L.Add(I(SYS, "sys_ime_default_english", "输入法", "输入法默认模式设为英语", "微软拼音/五笔默认以英语模式启动，需要中文时按 Shift 切换（输入法设置>常规>默认模式）。取消勾选恢复默认中文模式。", OP, A, IM, "",
@@ -463,7 +464,7 @@ namespace WinTune
             L.Add(I(SYS, "sys_hide_task_view", "任务栏", "隐藏 Windows 10 任务视图按钮", "任务栏不再显示任务视图按钮。", OP, W10, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", 0, 1)));
             L.Add(I(SYS, "sys_hide_security_center_icon", "任务栏", "关闭任务栏安全中心图标", "任务栏托盘不再显示 Windows 安全中心图标（HideSCAHealth），安全中心本身仍运行。取消勾选恢复默认。", OP, A, EX, "",
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HideSCAHealth", 1, null)));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HideSCAHealth", 1, 0)));
             L.Add(Cmd(I(SYS, "sys_no_reserved_storage", "磁盘", "隐藏 Windows 10 系统保留空间", "关闭系统保留存储，释放约 7GB 空间。", OP, W10, IM, ""),
                 "dism /Online /Set-ReservedStorageState /State:Disabled & exit /b 0",
                 "dism /Online /Set-ReservedStorageState /State:Enabled & exit /b 0"));

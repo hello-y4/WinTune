@@ -131,30 +131,48 @@ namespace WinTune
             catch { }
             s.UserSid = GetExplorerOwnerSid();
             if (string.IsNullOrEmpty(s.UserSid)) s.UserSid = s.CurrentSid;
+            // Desktop user's hive must be loaded under HKEY_USERS, otherwise
+            // every HKCU read would miss and report 未优化: fall back to the
+            // current (elevated) account in that case.
+            if (!string.IsNullOrEmpty(s.UserSid) && s.UserSid != s.CurrentSid)
+            {
+                try
+                {
+                    using (RegistryKey u = Registry.Users.OpenSubKey(s.UserSid, false))
+                        if (u == null) s.UserSid = s.CurrentSid;
+                }
+                catch { s.UserSid = s.CurrentSid; }
+            }
             DetectMachine(s);
             return s;
         }
 
         static string GetExplorerOwnerSid()
         {
+            // Prefer the explorer in our own session (multi-user / RDP:
+            // the first explorer overall may belong to another desktop).
+            string fallback = "";
             try
             {
+                int mySession = System.Diagnostics.Process.GetCurrentProcess().SessionId;
                 using (ManagementObjectSearcher q = new ManagementObjectSearcher(
-                    "SELECT ProcessId FROM Win32_Process WHERE Name='explorer.exe'"))
+                    "SELECT ProcessId, SessionId FROM Win32_Process WHERE Name='explorer.exe'"))
                 {
                     foreach (ManagementObject mo in q.Get())
                     {
                         ManagementBaseObject outParams = mo.InvokeMethod("GetOwnerSid", null, null);
-                        if (outParams != null)
-                        {
-                            string sid = Convert.ToString(outParams["Sid"]);
-                            if (!string.IsNullOrEmpty(sid)) return sid;
-                        }
+                        if (outParams == null) continue;
+                        string sid = Convert.ToString(outParams["Sid"]);
+                        if (string.IsNullOrEmpty(sid)) continue;
+                        int session = -1;
+                        try { session = Convert.ToInt32(mo["SessionId"]); } catch { }
+                        if (session == mySession) return sid;
+                        if (fallback.Length == 0) fallback = sid;
                     }
                 }
             }
             catch { }
-            return "";
+            return fallback;
         }
 
         static void DetectMachine(SysInfo s)
@@ -397,30 +415,57 @@ namespace WinTune
         }
 
         // 已优化 / 默认 / 自定义
+        // Per-entry classification, then combine:
+        //  absent value = system default behavior (counts 默认, or 已优化
+        //  when AbsentOptimized / optimized means delete);
+        //  Optimized==Default entries are neutral unless set to something
+        //  else (e.g. EnableLUA=1 alongside ConsentPromptBehaviorAdmin);
+        //  explicit opposite boolean with no recorded default = 默认
+        //  (policy value 0 when optimized is 1, and vice versa);
+        //  multi-value: DetectAny items need any key value optimized,
+        //  other multi-value items need at least half optimized with the
+        //  rest at default/absent (Settings writes only a subset).
         public static string State(TuneItem t)
         {
             if (t.Entries.Count == 0) return "可执行";
-            bool allOpt = true, allDef = true;
+            int opt = 0, def = 0, other = 0, unknown = 0;
             foreach (RegEntry e in t.Entries)
             {
                 string cur = null;
-                bool readOk = true;
-                try { cur = Read(e); } catch { readOk = false; }
-                if (!readOk) { allOpt = false; allDef = false; continue; }
-                if (!Eq(cur, e.Optimized, e.Kind)) allOpt = false;
-                // Absent value behaves as the system default, so when Default
-                // is an explicit value, absence still counts as "默认".
-                if (cur != null && !Eq(cur, e.Default, e.Kind)) allDef = false;
-                if (cur == null && e.Optimized == null && e.Default != null)
+                try { cur = Read(e); }
+                catch { unknown++; continue; }
+                bool sameOptDef = e.Optimized != null && e.Default != null
+                    && Eq(e.Optimized, e.Default, e.Kind);
+                if (cur == null)
                 {
-                    // Optimized = delete, Default = explicit: absence is the
-                    // optimized state (checked first below), not default.
-                    allDef = false;
+                    if (e.Optimized == null && e.Default != null) opt++;
+                    else if (e.AbsentOptimized) opt++;
+                    else if (sameOptDef) { /* neutral */ }
+                    else def++;
+                    continue;
                 }
+                if (Eq(cur, e.Optimized, e.Kind))
+                {
+                    if (!sameOptDef) opt++;
+                    continue;
+                }
+                if (e.Default != null && Eq(cur, e.Default, e.Kind)) { def++; continue; }
+                if (e.Default == null && IsOppositeBool(cur, e.Optimized)) { def++; continue; }
+                other++;
             }
-            if (allOpt) return "已优化";
-            if (allDef) return "默认";
+            if (unknown > 0 && opt == 0) return "自定义";
+            if (other == 0 && unknown == 0 && def == 0 && opt > 0) return "已优化";
+            if (t.DetectAny && opt > 0 && other == 0) return "已优化";
+            if (opt > 0 && other == 0 && unknown == 0 && opt >= def) return "已优化";
+            if (opt == 0 && other == 0 && unknown == 0) return "默认";
             return "自定义";
+        }
+        static bool IsOppositeBool(string cur, string optimized)
+        {
+            long c, o;
+            if (!long.TryParse((cur ?? "").Trim(), out c)) return false;
+            if (!long.TryParse((optimized ?? "").Trim(), out o)) return false;
+            return (o == 1 && c == 0) || (o == 0 && c == 1);
         }
         static bool Eq(string a, string b, string kind)
         {
@@ -436,6 +481,10 @@ namespace WinTune
                 ulong x, y;
                 if (ulong.TryParse(a, out x) && ulong.TryParse(b, out y)) return x == y;
             }
+            // Numeric STRING values (e.g. MinAnimate "0") may be stored as
+            // DWORD or with padding by Settings/other tools: compare numbers.
+            long nx, ny;
+            if (long.TryParse(a.Trim(), out nx) && long.TryParse(b.Trim(), out ny)) return nx == ny;
             return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         }
     }
@@ -1069,6 +1118,15 @@ namespace WinTune
             if (t.Entries.Count == 0) { detail = "命令项无回读校验"; return true; }
             string after = Reg.State(t);
             string expect = restoreToDefault ? "默认" : "已优化";
+            // Restoring an AbsentOptimized item deletes the explicit value;
+            // absence is both system default and the optimized state.
+            if (restoreToDefault && after == "已优化")
+            {
+                bool allAbsentDefault = true;
+                foreach (RegEntry e in t.Entries)
+                    if (e.Default != null) allAbsentDefault = false;
+                if (allAbsentDefault) { detail = "回读校验通过（已恢复系统默认）"; return true; }
+            }
             bool sameValue = true;
             foreach (RegEntry e in t.Entries)
                 if (!string.Equals(e.Optimized, e.Default, StringComparison.OrdinalIgnoreCase))
