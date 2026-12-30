@@ -122,7 +122,9 @@ namespace WinTune
             Label lb = c as Label;
             if (lb != null)
             {
-                lb.ForeColor = Convert.ToString(lb.Tag) == "onprimary" ? OnPrimary : Ink;
+                string tag = Convert.ToString(lb.Tag);
+                lb.ForeColor = tag == "onprimary" ? OnPrimary
+                    : tag == "muted" ? Muted : Ink;
                 lb.BackColor = Color.Transparent;
                 return;
             }
@@ -280,9 +282,12 @@ namespace WinTune
         }
     }
 
-    // 圆角搜索框外框：内嵌无边框 TextBox，聚焦时边框变薄荷绿。
+    // 圆角输入框外框：内嵌无边框 TextBox / 下拉框，悬停、聚焦时
+    // 边框逐级变薄荷绿，禁用时灰绿底，与 MintButton 同圆角同描边。
     class MintSearchPanel : Panel
     {
+        bool hover;
+
         public MintSearchPanel()
         {
             DoubleBuffered = true;
@@ -290,32 +295,44 @@ namespace WinTune
             Cursor = Cursors.IBeam;
         }
 
-        // 点框内边距(文本框外区域)也聚焦到内嵌文本框, 光标置末尾。
+        protected override void OnMouseEnter(EventArgs e)
+        { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e)
+        { hover = false; Invalidate(); base.OnMouseLeave(e); }
+
+        // 点框内边距(控件外区域)也聚焦到内嵌控件；文本框光标置末尾。
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
             foreach (Control c in Controls)
             {
+                if (!c.Enabled) continue;
+                c.Focus();
                 TextBox tb = c as TextBox;
-                if (tb != null && tb.Enabled)
+                if (tb != null)
                 {
-                    tb.Focus();
                     tb.SelectionStart = tb.Text.Length;
                     tb.SelectionLength = 0;
-                    break;
                 }
+                break;
             }
         }
 
         protected override void OnControlAdded(ControlEventArgs e)
         {
             base.OnControlAdded(e);
-            TextBox tb = e.Control as TextBox;
-            if (tb != null)
+            Control c = e.Control;
+            c.GotFocus += delegate { Invalidate(); };
+            c.LostFocus += delegate { Invalidate(); };
+            c.MouseEnter += delegate { hover = true; Invalidate(); };
+            c.MouseLeave += delegate { hover = false; Invalidate(); };
+            c.EnabledChanged += delegate
             {
-                tb.GotFocus += delegate { Invalidate(); };
-                tb.LostFocus += delegate { Invalidate(); };
-            }
+                // 内嵌控件底色跟随外框，禁用时不露原生灰块。
+                c.BackColor = c.Enabled ? MintTheme.Salt : MintTheme.DisabledBg;
+                c.ForeColor = c.Enabled ? MintTheme.Ink : MintTheme.DisabledFg;
+                Invalidate();
+            };
         }
 
         protected override void OnResize(EventArgs e)
@@ -338,12 +355,21 @@ namespace WinTune
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
-            bool focused = false;
-            foreach (Control c in Controls) if (c.Focused) focused = true;
+            bool focused = false, enabled = Enabled;
+            foreach (Control c in Controls)
+            {
+                if (c.Focused) focused = true;
+                if (!c.Enabled) enabled = false;
+            }
             using (GraphicsPath path = MintTheme.Rounded(r, 8))
             {
-                using (Brush b = new SolidBrush(MintTheme.Salt)) g.FillPath(b, path);
-                using (Pen pen = new Pen(focused ? MintTheme.Mint500 : MintTheme.Border))
+                using (Brush b = new SolidBrush(
+                    enabled ? MintTheme.Salt : MintTheme.DisabledBg))
+                    g.FillPath(b, path);
+                Color border = !enabled ? MintTheme.Border
+                    : focused ? MintTheme.Mint500
+                    : hover ? MintTheme.Mint300 : MintTheme.Border;
+                using (Pen pen = new Pen(border, focused && enabled ? 1.5f : 1f))
                     g.DrawPath(pen, path);
             }
         }

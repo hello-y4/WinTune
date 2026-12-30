@@ -2836,45 +2836,81 @@ namespace WinTune
             content.Controls.Add(MakeLabel("网速测试", 24, 20, 16, true));
             Label desc = MakeLabel(
                 "内网测速：另一台电脑在本页点「开启内网测速服务端」，本机填它的 IP 测局域网吞吐；不填只查网卡协商速率/网关/设备连通。\r\n"
-                + "外网测速：选地区节点与单线/多线测下载/上传（公开节点无国内/香港，自动就近最接近宽带标称）。结果同时写入日志。",
+                + "外网测速：选地区节点与单线/多线测下载/上传（国内为高校测速站，自动就近最接近宽带标称）。结果同时写入日志。",
                 24, 52, 10, false);
             desc.AutoSize = false; desc.Height = 40;
             content.Controls.Add(desc);
 
+            // 顶部选择行：标签与字段同宽左对齐（弱化色），字段统一圆角
+            // 薄荷描边外框（MintSearchPanel），高 32 与按钮等高、间距 12；
+            // 服务端按钮 150×32 靠右，与下方按钮组同风格。字段宽度随窗口
+            // 按比例分配（见 layout），窄窗口不重叠。
             Label nodeLabel = MakeLabel("外网节点（地区）", 24, 100, 9.5f, false);
             Label threadLabel = MakeLabel("单线 / 多线", 336, 100, 9.5f, false);
             Label targetLabel = MakeLabel("内网目标（对端 IP，可带端口）", 498, 100, 9.5f, false);
-            content.Controls.Add(nodeLabel);
-            content.Controls.Add(threadLabel);
-            content.Controls.Add(targetLabel);
+            foreach (Label lb in new Label[] { nodeLabel, threadLabel, targetLabel })
+            {
+                lb.AutoSize = false;
+                lb.Height = 18;
+                lb.TextAlign = ContentAlignment.MiddleLeft;
+                lb.Tag = "muted";
+                content.Controls.Add(lb);
+            }
 
             ComboBox nodeBox = new ComboBox();
             nodeBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            nodeBox.FlatStyle = FlatStyle.Flat;
+            nodeBox.IntegralHeight = false;
             nodeBox.Font = new Font("Microsoft YaHei UI", 10f);
-            nodeBox.Location = new Point(24, 122);
-            nodeBox.Width = 300; nodeBox.Height = 32;
+            nodeBox.BackColor = MintTheme.Salt;
+            nodeBox.ForeColor = MintTheme.Ink;
             foreach (NetDiag.SpeedNode node in NetDiag.SpeedNodes)
                 nodeBox.Items.Add(node.Name);
             nodeBox.SelectedIndex = 0;
-            content.Controls.Add(nodeBox);
 
             ComboBox threadBox = new ComboBox();
             threadBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            threadBox.FlatStyle = FlatStyle.Flat;
+            threadBox.IntegralHeight = false;
             threadBox.Font = new Font("Microsoft YaHei UI", 10f);
-            threadBox.Location = new Point(336, 122);
-            threadBox.Width = 150; threadBox.Height = 32;
+            threadBox.BackColor = MintTheme.Salt;
+            threadBox.ForeColor = MintTheme.Ink;
             threadBox.Items.Add("单线（1 线程）");
             threadBox.Items.Add("多线（4 线程）");
             threadBox.Items.Add("多线（8 线程）");
             threadBox.SelectedIndex = 1;
-            content.Controls.Add(threadBox);
 
             TextBox targetBox = new TextBox();
+            targetBox.BorderStyle = BorderStyle.None;
             targetBox.Font = new Font("Microsoft YaHei UI", 10f);
-            targetBox.Location = new Point(498, 122);
-            targetBox.Width = 220; targetBox.Height = 32;
+            targetBox.BackColor = MintTheme.Salt;
+            targetBox.ForeColor = MintTheme.Ink;
             SetPlaceholder(targetBox, "如 192.168.1.10");
-            content.Controls.Add(targetBox);
+
+            // 内嵌控件在圆角外框内留左右内边距、上下居中；外框宽高由 layout 定。
+            Func<Control, MintSearchPanel> wrapField = delegate(Control field)
+            {
+                MintSearchPanel wrap = new MintSearchPanel();
+                wrap.Height = BtnH;
+                wrap.Cursor = field is TextBox ? Cursors.IBeam : Cursors.Hand;
+                wrap.Controls.Add(field);
+                Action fit = delegate
+                {
+                    int fh = field is TextBox
+                        ? ((TextBox)field).PreferredHeight : Math.Max(20, wrap.ClientSize.Height - 8);
+                    field.Location = new Point(10,
+                        Math.Max(0, (wrap.ClientSize.Height - fh) / 2));
+                    field.Width = Math.Max(40, wrap.ClientSize.Width - 20);
+                    field.Height = fh;
+                };
+                wrap.Resize += delegate { fit(); };
+                fit();
+                content.Controls.Add(wrap);
+                return wrap;
+            };
+            MintSearchPanel nodeWrap = wrapField(nodeBox);
+            MintSearchPanel threadWrap = wrapField(threadBox);
+            MintSearchPanel targetWrap = wrapField(targetBox);
 
             Button serverBtn = MakeButton(
                 LanSpeedServer.IsRunning ? "关闭内网测速服务端" : "开启内网测速服务端", 0, 122);
@@ -2972,10 +3008,33 @@ namespace WinTune
                 if (ch <= 0) ch = 714;
                 int inner = Math.Max(320, cw - 48);
                 desc.Width = inner;
-                // 选择行靠右放服务端按钮，其余控件左排；窗口窄时目标框缩宽
+                // 选择行：服务端按钮靠右，三个字段按比例分剩余宽，间距 12；
+                // 标签与对应字段同 x 同宽。窄窗口先缩节点框、再缩线程框，
+                // 目标框保底 140，不与按钮重叠。
                 serverBtn.Location = new Point(24 + inner - serverBtn.Width, 122);
-                int targetW = serverBtn.Left - 12 - targetBox.Left;
-                targetBox.Width = Math.Max(120, Math.Min(220, targetW));
+                int avail = inner - serverBtn.Width - 36;
+                int nodeW = Math.Max(170, Math.Min(300, avail * 38 / 100));
+                int threadW = Math.Max(130, Math.Min(170, avail * 24 / 100));
+                int targetW = avail - nodeW - threadW;
+                if (targetW < 140)
+                {
+                    nodeW = Math.Max(150, nodeW - (140 - targetW));
+                    targetW = avail - nodeW - threadW;
+                }
+                if (targetW < 120)
+                {
+                    threadW = Math.Max(110, threadW - (120 - targetW));
+                    targetW = Math.Max(90, avail - nodeW - threadW);
+                }
+                int fx = 24;
+                nodeWrap.Location = new Point(fx, 122); nodeWrap.Width = nodeW;
+                nodeLabel.Location = new Point(fx, 100); nodeLabel.Width = nodeW;
+                fx += nodeW + 12;
+                threadWrap.Location = new Point(fx, 122); threadWrap.Width = threadW;
+                threadLabel.Location = new Point(fx, 100); threadLabel.Width = threadW;
+                fx += threadW + 12;
+                targetWrap.Location = new Point(fx, 122); targetWrap.Width = targetW;
+                targetLabel.Location = new Point(fx, 100); targetLabel.Width = targetW;
                 RightAlignButtons(24 + inner, 166,
                     lanDiagBtn, wanDiagBtn, lanSpeedBtn, wanSpeedBtn);
                 result.Location = new Point(24, 210);

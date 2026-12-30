@@ -1342,12 +1342,14 @@ namespace WinTune
 
         // ===== 外网测速节点（地区可选，下载/上传都支持）=====
         // 节点来源（2026-12-30 核对）：Cloudflare 公开测速接口（anycast
-        // 就近）；其余为 LibreSpeed.org 公开后端列表
-        // （librespeed.org/backend-servers/servers.json）中的志愿节点，
-        // 下载 garbage.php、上传 empty.php。该列表当前无国内/香港节点，
-        // 故不提供假冒的国内/香港节点；志愿节点带宽与可用性会变化，
-        // 测不通时换节点或用自动就近。Ookla/Fast 节点条款不允许
-        // 第三方客户端，未接入。
+        // 就近）；国内为高校公开 LibreSpeed 测速站（同济/上海大学/南航，
+        // 下载 garbage.php、上传 empty.php，逐个实测下载与上传端点
+        // 均返回 200 才收录）；国外为 LibreSpeed.org 公开后端列表
+        // （librespeed.org/backend-servers/servers.json）中的志愿节点。
+        // 高校/志愿节点带宽与可用性会变化（教育网出口、晚高峰拥塞），
+        // 测不通时换节点或用自动就近。Ookla/Fast/speedtest.cn 节点
+        // 条款不允许第三方客户端，未接入；中科大/南大测速站有 PoW
+        // 反爬、广工/东大/CERNET 从外网实测不通，均未收录。
         public class SpeedNode
         {
             public string Name, DownloadUrl, UploadUrl;
@@ -1369,6 +1371,15 @@ namespace WinTune
             new SpeedNode("自动就近（Cloudflare）",
                 "https://speed.cloudflare.com/__down?bytes=250000000",
                 "https://speed.cloudflare.com/__up"),
+            new SpeedNode("中国 · 上海（同济大学）",
+                "https://dev.tongji.edu.cn/speedtest/backend/garbage.php?ckSize=250",
+                "https://dev.tongji.edu.cn/speedtest/backend/empty.php"),
+            new SpeedNode("中国 · 上海（上海大学）",
+                "https://speedtest4.cc.shu.edu.cn/backend/garbage.php?ckSize=250",
+                "https://speedtest4.cc.shu.edu.cn/backend/empty.php"),
+            new SpeedNode("中国 · 南京（南京航空航天大学）",
+                "https://speed.nuaa.edu.cn/backend/garbage.php?ckSize=250",
+                "https://speed.nuaa.edu.cn/backend/empty.php"),
             new SpeedNode("日本 · 东京（LibreSpeed）",
                 "https://librespeed.a573.net/backend/garbage.php?ckSize=250",
                 "https://librespeed.a573.net/backend/empty.php"),
