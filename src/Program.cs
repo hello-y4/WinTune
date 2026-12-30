@@ -109,6 +109,9 @@ namespace WinTune
             AutoScaleMode = AutoScaleMode.Dpi;
             BackColor = MintTheme.Salt;
             ForeColor = MintTheme.Ink;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer
+                | ControlStyles.AllPaintingInWmPaint, true);
 
             allItems = Catalog.All();
             foreach (TuneItem it in allItems)
@@ -284,27 +287,90 @@ namespace WinTune
             currentModule = module;
             list = null; searchBox = null;
             detailLabel = null; countLabel = null; progress = null;
-            while (content.Controls.Count > 0)
+            // 切页防闪：冻结 content 重绘 + 挂起布局，旧页移除、新页
+            // 逐个建控件、主题重染都在冻结期间完成，最后一次性重绘，
+            // 不再闪空白底色/半成品页面。
+            bool freeze = content != null && content.IsHandleCreated;
+            if (freeze) SendMessage(content.Handle, 0x000B /*WM_SETREDRAW*/,
+                IntPtr.Zero, IntPtr.Zero);
+            SuspendLayout();
+            if (content != null) content.SuspendLayout();
+            try
             {
-                Control old = content.Controls[0];
-                content.Controls.Remove(old);
-                old.Dispose();
+                while (content.Controls.Count > 0)
+                {
+                    Control old = content.Controls[0];
+                    content.Controls.Remove(old);
+                    old.Dispose();
+                }
+                if (module == "系统修复") BuildRepairPage();
+                else if (module == "Windows工具") BuildWinToolsPage();
+                else if (module == "用户目录迁移") BuildMigratePage();
+                else if (module == "启动管理") BuildStartupPage();
+                else if (module == "软件卸载") BuildUninstallPage();
+                else if (module == "垃圾清理") BuildCleanPage();
+                else if (module == "系统优化" || module == "共享修复" || module == "安全更新"
+                    || module == "隐私控制" || module == "网络优化" || module == "磁盘优化"
+                    || module == "清理组织管理") BuildItemPage(module);
+                else if (module == "首页") BuildHomePage();
+                else if (module == "备份还原") BuildBackupPage();
+                else if (module == "网速测试") BuildSpeedPage();
+                else BuildPlaceholderPage(module);
+                EnableDoubleBuffer(this);
+                MintTheme.Apply(this);
             }
-            if (module == "系统修复") BuildRepairPage();
-            else if (module == "Windows工具") BuildWinToolsPage();
-            else if (module == "用户目录迁移") BuildMigratePage();
-            else if (module == "启动管理") BuildStartupPage();
-            else if (module == "软件卸载") BuildUninstallPage();
-            else if (module == "垃圾清理") BuildCleanPage();
-            else if (module == "系统优化" || module == "共享修复" || module == "安全更新"
-                || module == "隐私控制" || module == "网络优化" || module == "磁盘优化"
-                || module == "清理组织管理") BuildItemPage(module);
-            else if (module == "首页") BuildHomePage();
-            else if (module == "备份还原") BuildBackupPage();
-            else if (module == "网速测试") BuildSpeedPage();
-            else BuildPlaceholderPage(module);
-            MintTheme.Apply(this);
+            finally
+            {
+                if (content != null)
+                {
+                    content.ResumeLayout(false);
+                    content.PerformLayout();
+                }
+                ResumeLayout(false);
+                if (freeze)
+                {
+                    SendMessage(content.Handle, 0x000B /*WM_SETREDRAW*/,
+                        (IntPtr)1, IntPtr.Zero);
+                    content.Invalidate(true);
+                }
+            }
             nav.Invalidate();
+        }
+
+        // 递归给容器/列表开双缓冲（DoubleBuffered/SetStyle 为 protected，
+        // 经反射设置）：切页、滚动、逐项刷新状态时不闪烁。
+        static void EnableDoubleBuffer(Control root)
+        {
+            if (root == null || root.IsDisposed) return;
+            try
+            {
+                System.Reflection.PropertyInfo db = typeof(Control).GetProperty(
+                    "DoubleBuffered",
+                    System.Reflection.BindingFlags.Instance
+                    | System.Reflection.BindingFlags.NonPublic);
+                if (db != null) db.SetValue(root, true, null);
+                System.Reflection.MethodInfo setStyle = typeof(Control).GetMethod(
+                    "SetStyle",
+                    System.Reflection.BindingFlags.Instance
+                    | System.Reflection.BindingFlags.NonPublic);
+                if (setStyle != null)
+                    setStyle.Invoke(root, new object[] {
+                        ControlStyles.OptimizedDoubleBuffer
+                        | ControlStyles.AllPaintingInWmPaint, true });
+            }
+            catch { }
+            // 原生 ListView 另开 LVS_EX_DOUBLEBUFFER（托管双缓冲不够）
+            ListView lv = root as ListView;
+            if (lv != null && lv.IsHandleCreated)
+            {
+                try
+                {
+                    SendMessage(lv.Handle, 0x1036 /*LVM_SETEXTENDEDLISTVIEWSTYLE*/,
+                        (IntPtr)0x00010000, (IntPtr)0x00010000);
+                }
+                catch { }
+            }
+            foreach (Control c in root.Controls) EnableDoubleBuffer(c);
         }
 
         Label MakeLabel(string text, int x, int y, float size, bool bold)
@@ -396,6 +462,8 @@ namespace WinTune
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
         // 输入框内占位提示（.NET Framework 无 PlaceholderText，用 EM_SETCUEBANNER）。
         static void SetPlaceholder(TextBox box, string text)
@@ -1182,10 +1250,12 @@ namespace WinTune
                 if (check) return false;
                 return !(t.CommandRestore != null && appliedCommandIds.Contains(t.Id));
             }
-            bool optimized;
-            if (!TryKnownOptimized(t, out optimized)) return false;
-            if (check) return optimized;
-            if (!optimized) return true;
+            string state;
+            if (!TryKnownState(t, out state)) return false;
+            if (check) return state == "已优化";
+            // 未优化（默认）取消勾选无事可做；已优化/自定义（部分
+            // 生效、值被改过）取消勾选都要还原，不能当无变更吞掉。
+            if (state == "默认") return true;
             // 状态型命令项无 distinct 恢复命令时取消勾选不执行。
             if (t.Entries.Count == 0)
                 return t.CommandRestore == null
@@ -1194,18 +1264,15 @@ namespace WinTune
             return false;
         }
 
-        bool TryKnownOptimized(TuneItem t, out bool optimized)
+        bool TryKnownState(TuneItem t, out string state)
         {
-            string st;
             lock (knownStates)
             {
-                if (knownStates.TryGetValue(t.Id, out st))
-                { optimized = st == "已优化"; return true; }
+                if (knownStates.TryGetValue(t.Id, out state)) return true;
             }
-            if (CmdState.IsSlow(t)) { optimized = false; return false; }
-            string cur = Reg.State(t);
-            optimized = cur == "已优化";
-            lock (knownStates) knownStates[t.Id] = cur;
+            if (CmdState.IsSlow(t)) { state = null; return false; }
+            state = Reg.State(t);
+            lock (knownStates) knownStates[t.Id] = state;
             return true;
         }
 
@@ -1444,9 +1511,12 @@ namespace WinTune
             return bad;
         }
 
-        // 「还原」：只对当前窗口勾选的项恢复默认（已优化的注册表项、
-        // 有恢复命令的状态型命令项、本次已执行的开关型一次性项）。
-        // 未优化/不可还原的勾选项跳过并说明；执行前弹确认清单，
+        // 「还原」：对当前窗口勾选的项强制恢复默认，不看当前检测
+        // 状态——状态显示未优化但实际被别处改过（如网卡属性里取消
+        // IPv6 绑定、DisabledComponents 已是默认值）时，旧逻辑按
+        // 「未优化」跳过、点了没反应。注册表项写默认值（默认不存在
+        // 则删值），命令项跑恢复命令；只有无恢复命令的一次性动作
+        // （清理/SFC/组织清理等）跳过并说明。执行前弹确认清单，
         // 结果由 ApplyItems 汇总提示，成功项清掉 pending。
         void RestoreChecked()
         {
@@ -1461,16 +1531,10 @@ namespace WinTune
                 string reason;
                 if (!Reg.Applicable(t, out reason)) continue;
                 checkedCount++;
-                bool restorable;
-                if (t.Entries.Count > 0)
-                    restorable = Reg.State(t) == "已优化";
-                else if (t.StateProbe != null)
-                    restorable = Reg.State(t) == "已优化" && t.CommandRestore != null
+                bool restorable = t.Entries.Count > 0
+                    || (t.CommandRestore != null
                         && !string.Equals(t.Command, t.CommandRestore,
-                            StringComparison.OrdinalIgnoreCase);
-                else
-                    restorable = t.CommandRestore != null
-                        && appliedCommandIds.Contains(t.Id);
+                            StringComparison.OrdinalIgnoreCase));
                 if (restorable) items.Add(t); else skipped++;
             }
             if (checkedCount == 0)
@@ -1483,7 +1547,7 @@ namespace WinTune
             {
                 if (detailLabel != null && !detailLabel.IsDisposed)
                     detailLabel.Text = "勾选的 " + checkedCount
-                        + " 项都未优化或不可还原，无需还原。";
+                        + " 项都不可还原（一次性动作无恢复方式）。";
                 return;
             }
             List<string> succeeded = new List<string>();
@@ -1494,7 +1558,7 @@ namespace WinTune
                 if (detailLabel != null && !detailLabel.IsDisposed
                     && succeeded.Count == items.Count)
                     detailLabel.Text = "还原完成：成功 " + succeeded.Count + " 项"
-                        + (skipped > 0 ? "，跳过未优化/不可还原 " + skipped + " 项" : "")
+                        + (skipped > 0 ? "，跳过不可还原 " + skipped + " 项" : "")
                         + "。";
                 RebuildList();
             }
@@ -1528,17 +1592,17 @@ namespace WinTune
                     // 取消勾选且已优化才恢复（恢复命令与优化命令相同
                     // 或无恢复命令时取消勾选不执行，如 autotuning=normal、
                     // 组织清理不可逆）。
-                    bool probedOptimized = Reg.State(t) == "已优化";
-                    if (kv.Value && !probedOptimized) toOptimize.Add(t);
-                    if (!kv.Value && probedOptimized && t.CommandRestore != null
+                    string probedState = Reg.State(t);
+                    if (kv.Value && probedState != "已优化") toOptimize.Add(t);
+                    if (!kv.Value && probedState != "默认" && t.CommandRestore != null
                         && !string.Equals(t.Command, t.CommandRestore,
                             StringComparison.OrdinalIgnoreCase))
                         toRestore.Add(t);
                     continue;
                 }
-                bool optimized = Reg.State(t) == "已优化";
-                if (kv.Value && !optimized) toOptimize.Add(t);
-                if (!kv.Value && optimized) toRestore.Add(t);
+                string curState = Reg.State(t);
+                if (kv.Value && curState != "已优化") toOptimize.Add(t);
+                if (!kv.Value && curState != "默认") toRestore.Add(t);
             }
             if (toOptimize.Count == 0 && toRestore.Count == 0)
             {

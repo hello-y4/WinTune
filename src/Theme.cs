@@ -596,6 +596,28 @@ namespace WinTune
     {
         public event Action<Point> GroupAreaClicked;
 
+        public MintGroupListView()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer
+                | ControlStyles.AllPaintingInWmPaint, true);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // LVS_EX_DOUBLEBUFFER：原生列表双缓冲，滚动/重建不闪烁
+            try
+            {
+                SendMessage(Handle, 0x1036 /*LVM_SETEXTENDEDLISTVIEWSTYLE*/,
+                    (IntPtr)0x00010000, (IntPtr)0x00010000);
+            }
+            catch { }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
         protected override void WndProc(ref Message m)
         {
             const int WM_LBUTTONDOWN = 0x0201, WM_LBUTTONDBLCLK = 0x0203;

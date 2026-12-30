@@ -132,8 +132,13 @@ namespace WinTune
             L.Add(Cmd(I(NET, "net_netbios_off", "安全相关", "禁用 NetBIOS over TCP/IP", "关闭老旧 NetBIOS，局域网共享走 SMB 直连不受影响。", OP, A, RB, "privacy"),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object {$_.IPEnabled} | ForEach-Object { $_.SetTcpipNetbios(2) | Out-Null }\"",
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-CimInstance Win32_NetworkAdapterConfiguration | Where-Object {$_.IPEnabled} | ForEach-Object { $_.SetTcpipNetbios(0) | Out-Null }\""));
-            L.Add(I(NET, "net_ipv6_off", "协议相关", "禁用 IPv6", "网络无 IPv6 或 IPv6 导致卡顿时禁用。部分应用/游戏可能需要 IPv6。", CA, A, RB, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters", "DisabledComponents", 255, 0)));
+            // 注册表 DisabledComponents 与网卡 IPv6 绑定同步：只写注册表
+            // 时网卡属性里 IPv6 仍勾着、状态也测不准；还原删值（系统
+            // 默认不存在）并重新勾选全部网卡 IPv6 绑定，重启后完全生效。
+            L.Add(Cmd(I(NET, "net_ipv6_off", "协议相关", "禁用 IPv6", "网络无 IPv6 或 IPv6 导致卡顿时禁用：写 DisabledComponents=255 并取消全部网卡 IPv6 绑定。还原删该值并重新勾选网卡 IPv6。部分应用/游戏可能需要 IPv6，重启后完全生效。", CA, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters", "DisabledComponents", 255, null)),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Disable-NetAdapterBinding -ErrorAction SilentlyContinue; exit 0\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Enable-NetAdapterBinding -ErrorAction SilentlyContinue; exit 0\""));
             L.Add(I(NET, "net_delivery_opt_off", "带宽优化", "关闭传递优化（更新 P2P 分发）", "Windows 更新不再向其它电脑上传分发，省上行带宽。", OP, A, IM, "conservative,gaming,privacy,broadband,download",
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", 0, null)));
             L.Add(Cmd(I(NET, "net_rdc_off", "带宽优化", "关闭远程差分压缩", "关闭 RDC 功能，减少文件复制时的 CPU 占用。", OP, A, RB, "gaming"),
