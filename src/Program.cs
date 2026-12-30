@@ -94,6 +94,8 @@ namespace WinTune
         // 逐项刷新。knownStates 是上次探到的状态（切页回来先显示旧值
         // 再后台更新，不再整页等探测）；stateSeq 使过期后台结果不写 UI。
         Dictionary<string, string> knownStates = new Dictionary<string, string>();
+        static readonly System.Threading.Semaphore ProbeSemaphore =
+            new System.Threading.Semaphore(8, 8);
         int stateSeq = 0;
         int statePending = 0;
         Dictionary<Control, bool> savedEnabled = new Dictionary<Control, bool>();
@@ -261,8 +263,13 @@ namespace WinTune
                 if (File.Exists(AppPaths.JournalFile))
                 {
                     DialogResult r = MessageBox.Show(
-                        "检测到上次操作未正常完成（可能崩溃或断电）。\n是否按事务日志回滚到操作前状态？",
-                        "异常检测", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                        "检测到上次操作未正常完成（可能崩溃或断电）。\n是=按事务日志回滚；否=保留日志下次再问；取消=放弃回滚并删除日志。",
+                        "异常检测", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning);
+                    if (r == DialogResult.Cancel)
+                    {
+                        try { File.Delete(AppPaths.JournalFile); } catch { }
+                        Logger.Log("用户放弃事务回滚，日志已删除");
+                    }
                     if (r == DialogResult.Yes)
                     {
                         int fail = Backup.Restore(Backup.Load(AppPaths.JournalFile));
@@ -283,7 +290,8 @@ namespace WinTune
         {
             if (string.IsNullOrEmpty(module)) return;
             if (applying) return;
-            bulkClearedIds.Clear();
+            // bulkClearedIds 不随切页清空：点「取消」切走再回来，
+            // 已优化项不应自动重新勾选。
             currentModule = module;
             list = null; searchBox = null;
             detailLabel = null; countLabel = null; progress = null;
@@ -717,7 +725,10 @@ namespace WinTune
                 searchBox.BorderStyle = BorderStyle.None;
                 searchBox.BackColor = MintTheme.Salt;
                 SetPlaceholder(searchBox, "搜索");
-                searchBox.TextChanged += delegate { RebuildList(); };
+                System.Windows.Forms.Timer searchTimer = new System.Windows.Forms.Timer();
+                searchTimer.Interval = 250;
+                searchTimer.Tick += delegate { searchTimer.Stop(); RebuildList(); };
+                searchBox.TextChanged += delegate { searchTimer.Stop(); searchTimer.Start(); };
                 searchWrap.Controls.Add(searchBox);
                 searchWrap.Click += delegate { searchBox.Focus(); };
                 Action layoutSearch = delegate
@@ -1143,13 +1154,16 @@ namespace WinTune
                 {
                     string state;
                     try { state = Reg.State(t); }
-                    catch { state = "可执行"; }
-                    lock (knownStates) knownStates[t.Id] = state;
+                    catch { state = "未知"; }
+                    // 代次已过期（切页/应用后清缓存）不写回旧状态，
+                    // 否则下次重建显示错误勾选/已优化数。
+                    if (seq == stateSeq)
+                        lock (knownStates) knownStates[t.Id] = state;
                     try
                     {
                         BeginInvoke((MethodInvoker)delegate
                         {
-                            if (seq != stateSeq) return; // 已切页/重建，旧结果只进缓存
+                            if (seq != stateSeq) return;
                             if (statePending > 0) statePending--;
                             if (list != null && !list.IsDisposed)
                             {
@@ -1198,8 +1212,10 @@ namespace WinTune
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
                     string state;
+                    ProbeSemaphore.WaitOne();
                     try { state = Reg.State(t); }
-                    catch { state = "可执行"; }
+                    catch { state = "未知"; }
+                    finally { ProbeSemaphore.Release(); }
                     lock (states) states[t.Id] = state;
                     lock (knownStates) knownStates[t.Id] = state;
                     if (System.Threading.Interlocked.Decrement(ref remaining[0]) == 0)
@@ -1312,9 +1328,10 @@ namespace WinTune
         {
             if (detailLabel == null || detailLabel.IsDisposed) return;
             int n = CheckedCountForCurrentWindow();
-            detailLabel.Text = n == 0
+            int pending = PendingCountForCurrentWindow();
+            detailLabel.Text = n == 0 && pending == 0
                 ? "当前窗口未勾选任何项。"
-                : "已勾选 " + n + " 项，点「应用」生效。";
+                : "已勾选 " + n + " 项，待应用 " + pending + " 项，点「应用」生效。";
         }
 
         void ApplyPreset(string key)
@@ -1396,6 +1413,7 @@ namespace WinTune
             if (applicable == 0) return;
             bool check = !allChecked;
             rebuilding = true;
+            list.BeginUpdate();
             try
             {
                 foreach (ListViewItem li in target.Items)
@@ -1411,7 +1429,7 @@ namespace WinTune
                     { pendingChecks.Remove(t.Id); bulkClearedIds.Add(t.Id); }
                 }
             }
-            finally { rebuilding = false; }
+            finally { list.EndUpdate(); rebuilding = false; }
             if (detailLabel != null)
                 detailLabel.Text = check
                     ? "已勾选「" + target.Header + "」组，当前窗口已勾选 " + CheckedCountForCurrentWindow()
@@ -1425,6 +1443,7 @@ namespace WinTune
             if (list == null || list.IsDisposed) return;
             rebuilding = true;
             int n = 0;
+            list.BeginUpdate();
             try
             {
                 foreach (ListViewItem li in list.Items)
@@ -1433,20 +1452,21 @@ namespace WinTune
                     if (t == null) continue;
                     string reason;
                     if (!Reg.Applicable(t, out reason)) continue;
+                    bool was = li.Checked;
                     li.Checked = check;
                     if (check)
-                    { bulkClearedIds.Remove(t.Id); pendingChecks[t.Id] = true; }
+                    { bulkClearedIds.Remove(t.Id); pendingChecks[t.Id] = true; if (!was) n++; }
                     else
-                    { pendingChecks.Remove(t.Id); bulkClearedIds.Add(t.Id); }
-                    n++;
+                    { pendingChecks.Remove(t.Id); bulkClearedIds.Add(t.Id); if (was) n++; }
                 }
             }
-            finally { rebuilding = false; }
-            RebuildList();
+            finally { list.EndUpdate(); rebuilding = false; }
+            UpdateCount();
             if (detailLabel != null)
                 detailLabel.Text = check
                     ? "已全选勾选当前窗口，已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。"
-                    : "已取消当前窗口勾选 " + n + " 项（只清勾选，不还原已优化项）。";
+                    : "已取消当前窗口勾选 " + n + " 项（只清勾选，不还原已优化项）。当前已勾选 "
+                        + CheckedCountForCurrentWindow() + " 项。";
         }
 
         void CheckRecommended()
@@ -1478,9 +1498,23 @@ namespace WinTune
                     if (!wasChecked) n++;
                 }
             }
-            RebuildList();
+            // 原地勾选，不全量重建重探
+            rebuilding = true;
+            list.BeginUpdate();
+            try
+            {
+                foreach (ListViewItem li in list.Items)
+                {
+                    TuneItem t = li.Tag as TuneItem;
+                    bool pv;
+                    if (t != null && pendingChecks.TryGetValue(t.Id, out pv) && pv)
+                        li.Checked = true;
+                }
+            }
+            finally { list.EndUpdate(); rebuilding = false; }
+            UpdateCount();
             if (detailLabel != null && !detailLabel.IsDisposed)
-                detailLabel.Text = "已勾选当前窗口推荐优化，已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。";
+                detailLabel.Text = "已勾选当前窗口推荐优化（新增 " + n + " 项），已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。";
         }
 
         static bool NeedsConfirm(List<TuneItem> items)
@@ -1490,11 +1524,14 @@ namespace WinTune
             return false;
         }
 
-        static void AppendConfirmItems(StringBuilder pv, List<TuneItem> items)
+        void AppendConfirmItems(StringBuilder pv, List<TuneItem> items)
         {
             foreach (TuneItem t in items)
             {
-                pv.AppendLine("· " + t.Name + "（" + DisplayState(TuneService.Detect(t)) + "，" + t.RiskText
+                string knownSt;
+                string stateText = TryKnownState(t, out knownSt)
+                    ? DisplayState(knownSt) : "检测中…";
+                pv.AppendLine("· " + t.Name + "（" + stateText + "，" + t.RiskText
                     + "，" + t.EffectText + (t.Irreversible ? "，不可逆" : "") + "）");
                 foreach (string issue in TuneService.Precheck(t))
                     pv.AppendLine("    预检：" + issue);
@@ -1592,17 +1629,21 @@ namespace WinTune
                     // 取消勾选且已优化才恢复（恢复命令与优化命令相同
                     // 或无恢复命令时取消勾选不执行，如 autotuning=normal、
                     // 组织清理不可逆）。
-                    string probedState = Reg.State(t);
-                    if (kv.Value && probedState != "已优化") toOptimize.Add(t);
-                    if (!kv.Value && probedState != "默认" && t.CommandRestore != null
+                    // 慢探测状态未知时不阻塞 UI 同步探：pending 本就是
+                    // 用户变更，按勾选方向执行，Verify 回读兜底。
+                    string probedState;
+                    bool known = TryKnownState(t, out probedState);
+                    if (kv.Value && (!known || probedState != "已优化")) toOptimize.Add(t);
+                    if (!kv.Value && (!known || probedState != "默认") && t.CommandRestore != null
                         && !string.Equals(t.Command, t.CommandRestore,
                             StringComparison.OrdinalIgnoreCase))
                         toRestore.Add(t);
                     continue;
                 }
-                string curState = Reg.State(t);
-                if (kv.Value && curState != "已优化") toOptimize.Add(t);
-                if (!kv.Value && curState != "默认") toRestore.Add(t);
+                string curState;
+                bool knownState = TryKnownState(t, out curState);
+                if (kv.Value && (!knownState || curState != "已优化")) toOptimize.Add(t);
+                if (!kv.Value && (!knownState || curState != "默认")) toRestore.Add(t);
             }
             if (toOptimize.Count == 0 && toRestore.Count == 0)
             {
@@ -1680,34 +1721,6 @@ namespace WinTune
             RebuildList();
         }
 
-        void EnableSafe()
-        {
-            List<TuneItem> items = new List<TuneItem>();
-            foreach (TuneItem t in allItems)
-            {
-                if (t.Module != currentModule) continue;
-                string reason;
-                if (!Reg.Applicable(t, out reason)) continue;
-                if (t.Risk == RiskLevel.Safe && (t.Entries.Count > 0 || t.StateProbe != null) && Reg.State(t) != "已优化")
-                    items.Add(t);
-            }
-            if (items.Count == 0) { MessageBox.Show("安全项都已开启。", "WinTune"); return; }
-            ApplyItems(items, false, true);
-        }
-
-        void DisableModuleAll()
-        {
-            List<TuneItem> items = new List<TuneItem>();
-            foreach (TuneItem t in allItems)
-            {
-                if (t.Module != currentModule) continue;
-                if ((t.Entries.Count > 0 || (t.StateProbe != null && t.CommandRestore != null
-                        && !string.Equals(t.Command, t.CommandRestore, StringComparison.OrdinalIgnoreCase)))
-                    && Reg.State(t) == "已优化") items.Add(t);
-            }
-            if (items.Count == 0) { MessageBox.Show("本模块没有已开启的项目。", "WinTune"); return; }
-            ApplyItems(items, true, true);
-        }
 
         void SaveProfile()
         {
@@ -1907,6 +1920,34 @@ namespace WinTune
                 return false;
             }
 
+            // 同批互斥/同目标冲突拦截：同一注册表值被多项以不同
+            // 目标值写入时后项覆盖前项、报告与终态不符，整批拦截。
+            {
+                Dictionary<string, string> targetByKey = new Dictionary<string, string>();
+                List<string> conflicts = new List<string>();
+                foreach (TuneItem t in items)
+                    foreach (RegEntry e in t.Entries)
+                    {
+                        string key = (e.Hive + "\\" + e.Path + "\\" + e.Name).ToLowerInvariant();
+                        string want = restoreToDefault ? e.Default : e.Optimized;
+                        string prev;
+                        if (targetByKey.TryGetValue(key, out prev))
+                        {
+                            if (!string.Equals(prev, want, StringComparison.OrdinalIgnoreCase)
+                                && !conflicts.Contains(t.Name))
+                                conflicts.Add(t.Name);
+                        }
+                        else targetByKey[key] = want;
+                    }
+                if (conflicts.Count > 0)
+                {
+                    MessageBox.Show("以下项目与同批其它项目互斥（同一设置不同目标值），已整批拦截、未执行，请二选一：\n· "
+                        + string.Join("\n· ", conflicts.ToArray()),
+                        "WinTune", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
+                }
+            }
+
             StringBuilder pv = new StringBuilder();
             pv.AppendLine((restoreToDefault ? "将还原（恢复默认）" : "将优化") + "，共 " + items.Count + " 项：");
             pv.AppendLine();
@@ -1977,6 +2018,7 @@ namespace WinTune
                 }
                 List<string> compare = new List<string>();
                 int ok = 0, fail = 0, rollbackFail = 0, rolledBack = 0, irreversibleFail = 0;
+                List<BackupRecord> journalRetry = new List<BackupRecord>();
                 foreach (TuneItem t in items)
                 {
                     string result;
@@ -2005,14 +2047,50 @@ namespace WinTune
                             irreversibleFail++;
                             result = "失败（不可逆操作，无法可靠回滚）：" + ex.Message;
                         }
+                        else if (t.Id == "net_ipv6_off")
+                        {
+                            // IPv6 两半（注册表+网卡绑定）只成一半时不
+                            // 回滚注册表：还原时绑定可能要等重启、栈恢复
+                            // 后才能勾选，把 DisabledComponents 回滚成
+                            // 255 会让重启后也补不了、永远还原不掉。
+                            // 保留已改的一半，状态显示自定义，重启后
+                            // 再点应用/还原补齐另一半。
+                            result = "失败（已改的一半保留、未回滚；请重启电脑后再点"
+                                + (restoreToDefault ? "「还原」补齐网卡绑定" : "「应用」补齐")
+                                + "）：" + ex.Message;
+                        }
                         else
                         {
+                            // 命令副作用补偿：失败时先跑逆命令（停的服务
+                            // 启回、改的 DNS 恢复自动等），再回滚注册表。
+                            // 逆命令失败只记日志，不掩盖原失败。
+                            string inverse = restoreToDefault ? t.Command : t.CommandRestore;
+                            if (!string.IsNullOrEmpty(inverse)
+                                && !string.Equals(inverse, restoreToDefault ? t.CommandRestore : t.Command,
+                                    StringComparison.OrdinalIgnoreCase))
+                            {
+                                try
+                                {
+                                    string invOut;
+                                    int invCode = Runner.Run(inverse, out invOut,
+                                        t.CommandTimeout > 0 ? t.CommandTimeout : 120);
+                                    CmdState.Invalidate();
+                                    Logger.Log("失败补偿逆命令 " + t.Name + " 退出码 " + invCode
+                                        + (string.IsNullOrEmpty(invOut) ? "" : " " + invOut.Replace("\r", " ").Replace("\n", " | ")));
+                                }
+                                catch (Exception invEx)
+                                { Logger.Log("失败补偿逆命令异常 " + t.Name + " : " + invEx.Message); }
+                            }
                             List<BackupRecord> mine = new List<BackupRecord>();
                             foreach (BackupRecord r in recs) if (r.ItemId == t.Id) mine.Add(r);
                             int rbFail = Backup.Restore(mine);
                             rollbackFail += rbFail;
                             if (rbFail == 0) { rolledBack++; result = "失败已回滚：" + ex.Message; }
-                            else result = "失败，回滚失败 " + rbFail + " 条记录：" + ex.Message;
+                            else
+                            {
+                                journalRetry.AddRange(mine);
+                                result = "失败，回滚失败 " + rbFail + " 条记录：" + ex.Message;
+                            }
                         }
                         Logger.Log("失败 " + t.Name + " : " + ex.Message);
                     }
@@ -2022,14 +2100,21 @@ namespace WinTune
                         progress.Value++;
                     Application.DoEvents();
                 }
-                // journal 仅全部成功才删；有失败保留供下次启动回滚重试。
-                bool journalKept = fail > 0 || rollbackFail > 0;
+                // journal 只保留「回滚也失败」的记录供下次启动重试。
+                // 旧逻辑任一失败就整份保留：下次启动点回滚会把本批
+                // 已成功项也一并回滚到操作前，且提示误报崩溃。
+                bool journalKept = journalRetry.Count > 0;
                 if (!journalKept)
                 {
                     try { File.Delete(AppPaths.JournalFile); } catch { }
                 }
-                else Logger.Log("应用有失败（失败 " + fail + " 项，回滚失败 " + rollbackFail
-                    + " 条记录），保留事务日志");
+                else
+                {
+                    try { Backup.Save(journalRetry, AppPaths.JournalFile, "回滚失败重试"); }
+                    catch (Exception ex) { Logger.Log("事务日志重写失败: " + ex.Message); }
+                    Logger.Log("应用有失败（失败 " + fail + " 项，回滚失败 " + rollbackFail
+                        + " 条记录），事务日志只保留回滚失败记录");
+                }
 
                 string compareFile = Path.Combine(AppPaths.LogDir,
                     "对比-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt");

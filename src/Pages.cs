@@ -479,6 +479,7 @@ namespace WinTune
                     List<string> errorList = new List<string>();
                     long totalBytes = 0; int totalFiles = 0;
                     Dictionary<string, List<string>> plan = new Dictionary<string, List<string>>();
+                    Dictionary<string, string> planError = new Dictionary<string, string>();
                     foreach (UserFolder f in sel)
                     {
                         List<string> files = new List<string>();
@@ -493,16 +494,26 @@ namespace WinTune
                                     try { totalBytes += new FileInfo(fp).Length; } catch { }
                                 }
                             }
-                            catch { }
+                            catch (Exception ex)
+                            {
+                                // 枚举失败（子目录无权限等）不能当空目录
+                                // 成功并切换指向：记失败，源文件保留。
+                                planError[f.Name] = ex.Message;
+                                errorList.Add(f.Name + "：枚举源目录失败 " + ex.Message);
+                            }
                         }
                         plan[f.Name] = files;
                     }
                     long doneBytes = 0; int doneFiles = 0;
+                    DateTime lastProgress = DateTime.MinValue;
                     Action<string> showProgress = delegate(string current)
                     {
                         int pct = totalBytes > 0 ? (int)(doneBytes * 100 / totalBytes)
                             : (totalFiles > 0 ? doneFiles * 100 / totalFiles : 100);
                         if (pct > 100) pct = 100;
+                        if (pct < 100 && (DateTime.Now - lastProgress).TotalMilliseconds < 100)
+                            return;
+                        lastProgress = DateTime.Now;
                         int p2 = pct, df = doneFiles; long db = doneBytes;
                         try
                         {
@@ -523,6 +534,8 @@ namespace WinTune
                         try
                         {
                             MoveResult mr = new MoveResult();
+                            if (planError.ContainsKey(f.Name))
+                                throw new Exception("枚举源目录失败，未移动、未切换指向：" + planError[f.Name]);
                             if (doMove && Directory.Exists(src)
                                 && !string.Equals(src.TrimEnd('\\'), dst.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
                             {

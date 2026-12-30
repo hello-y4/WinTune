@@ -439,7 +439,9 @@ namespace WinTune
             {
                 string probed = CmdState.State(t);
                 if (probed != null) return probed;
-                if (t.Entries.Count == 0) return "可执行";
+                // 探针读不到 != 一次性/默认：显示未知，Verify 也会失败，
+                // 不再回退逐条注册表判定（语义不同，会假已优化）。
+                return "未知";
             }
             else if (t.Entries.Count == 0) return "可执行";
             int opt = 0, def = 0, other = 0, unknown = 0;
@@ -485,22 +487,46 @@ namespace WinTune
         {
             if (a == null && b == null) return true;
             if (a == null || b == null) return false;
-            if (kind == "DWORD")
+            string k = (kind ?? "").ToUpperInvariant();
+            if (k == "DWORD")
             {
                 long x, y;
                 if (long.TryParse(a, out x) && long.TryParse(b, out y)) return (uint)x == (uint)y;
+                return false;
             }
-            if (kind == "QWORD")
+            if (k == "QWORD")
             {
                 ulong x, y;
                 if (ulong.TryParse(a, out x) && ulong.TryParse(b, out y)) return x == y;
+                return false;
             }
-            // Numeric STRING values (e.g. MinAnimate "0") may be stored as
-            // DWORD or with padding by Settings/other tools: compare numbers.
+            if (k == "BINARY")
+            {
+                // 按字节比：00 != 00000000，旧数值比较会误判已优化。
+                string na = a.Replace(" ", "").Replace("-", "").ToUpperInvariant();
+                string nb = b.Replace(" ", "").Replace("-", "").ToUpperInvariant();
+                return na.Length == nb.Length
+                    && string.Equals(na, nb, StringComparison.Ordinal);
+            }
+            // 纯数字 STRING（MinAnimate "0" 等可能被写成 DWORD/带填充）
+            // 按数值比；其余 STRING 大小写敏感（hh:mm:ss != HH:mm:ss）。
             long nx, ny;
-            if (long.TryParse(a.Trim(), out nx) && long.TryParse(b.Trim(), out ny)) return nx == ny;
+            if (long.TryParse(a.Trim(), out nx) && long.TryParse(b.Trim(), out ny)
+                && IsNumericText(a) && IsNumericText(b)) return nx == ny;
+            if (k == "STRING" || k == "EXPAND_SZ")
+                return string.Equals(a, b, StringComparison.Ordinal);
             return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         }
+        static bool IsNumericText(string s)
+        {
+            s = (s ?? "").Trim();
+            if (s.Length == 0) return false;
+            int i = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+            if (i >= s.Length) return false;
+            for (; i < s.Length; i++) if (!char.IsDigit(s[i])) return false;
+            return true;
+        }
+        public static bool EqPublic(string a, string b, string kind) { return Eq(a, b, kind); }
     }
 
     public class BackupRecord
@@ -583,7 +609,13 @@ namespace WinTune
             string tmp = Path.Combine(dir, Path.GetFileName(file) + ".tmp-" + Guid.NewGuid().ToString("N"));
             try
             {
-                File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+                byte[] bytes = Encoding.UTF8.GetBytes(sb.ToString());
+                using (FileStream fs = new FileStream(tmp, FileMode.CreateNew,
+                    FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true); // 真落盘，断电不半写
+                }
                 if (File.Exists(file)) File.Replace(tmp, file, null);
                 else File.Move(tmp, file);
             }
@@ -601,7 +633,8 @@ namespace WinTune
             {
                 if (line.StartsWith("#") || line.Trim().Length == 0) continue;
                 string[] p = line.Split('\t');
-                if (p.Length < 7) continue;
+                if (p.Length < 7)
+                    throw new InvalidDataException("备份/事务日志损坏（字段不足）: " + line);
                 BackupRecord r = new BackupRecord();
                 r.ItemId = Unesc(p[0]); r.ItemName = Unesc(p[1]); r.Hive = Unesc(p[2]);
                 r.Path = Unesc(p[3]); r.Name = Unesc(p[4]); r.Kind = Unesc(p[5]); r.Original = Unesc(p[6]);
@@ -622,6 +655,19 @@ namespace WinTune
                     // Original null = was absent, delete; otherwise restore
                     // with the recorded original registry type.
                     Reg.WriteTyped(e, r.Original, r.Kind);
+                    // 回读确认：策略即时改写/权限问题不能报成功。
+                    string nowValue, nowKind;
+                    bool exists = Reg.TryReadTyped(e, out nowValue, out nowKind);
+                    if (r.Original == null)
+                    {
+                        if (exists) throw new Exception("回读仍存在（应已删除）");
+                    }
+                    else if (!exists
+                        || !string.Equals(nowValue, r.Original, StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(nowKind, r.Kind, StringComparison.OrdinalIgnoreCase))
+                        throw new Exception("回读不一致（当前 "
+                            + (exists ? nowValue + "/" + nowKind : "<不存在>")
+                            + "，应为 " + r.Original + "/" + r.Kind + "）");
                 }
                 catch (Exception ex)
                 {
@@ -874,6 +920,14 @@ namespace WinTune
                         && (code == 1056 || System.Text.RegularExpressions.Regex.IsMatch(output,
                             @"\[SC\]\s*StartService\s+(FAILED|失败)\s+1056\b")))
                         code = 0;
+                    // sc stop on an already-stopped service: exit 1062 is
+                    // likewise success (the goal state already holds);
+                    // other stop failures (dependency/access) must surface
+                    // instead of the old blanket "& exit /b 0".
+                    if (code != 0 && IsScStop(command)
+                        && (code == 1062 || System.Text.RegularExpressions.Regex.IsMatch(output,
+                            @"\[SC\]\s*ControlService\s+(FAILED|失败)\s+1062\b")))
+                        code = 0;
                     Logger.Log("命令 [" + command + "] 退出码 " + code);
                     return code;
                 }
@@ -888,6 +942,12 @@ namespace WinTune
         {
             return System.Text.RegularExpressions.Regex.IsMatch(command ?? "",
                 @"(^|[&|]\s*)sc(\.exe)?\s+start\b",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+        static bool IsScStop(string command)
+        {
+            return System.Text.RegularExpressions.Regex.IsMatch(command ?? "",
+                @"(^|[&|]\s*)sc(\.exe)?\s+stop\b",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
 
@@ -2073,11 +2133,11 @@ namespace WinTune
             switch (kind)
             {
                 case "net_autotuning": case "net_ecn": case "net_rss":
-                case "net_rsc_off": case "net_congestion":
+                case "net_rsc_off": case "net_congestion": case "net_ipv6_off":
                 case "feature": case "firewall": case "fwgroup":
                 case "guest_off": case "lockout": case "bitlocker_decrypt":
                 case "defrag_schedule_off": case "trim_on":
-                case "lan_profile_private": case "svc_auto": case "svc_stop":
+                case "lan_profile_private": case "svc_auto": case "svc_stop": case "svc_opt":
                 case "org_policy": case "org_edge": case "org_mdm": case "org_gpo":
                     return true;
                 default:
@@ -2132,6 +2192,7 @@ namespace WinTune
                     return MapValue(CongestionProvider(), p[1], "default,newreno,ctcp");
                 case "net_nagle": return NagleState();
                 case "net_netbios_off": return NetbiosState();
+                case "net_ipv6_off": return Ipv6OffState();
                 case "dns": return DnsState(p[1]);
                 case "proxy_off":
                     {
@@ -2176,6 +2237,7 @@ namespace WinTune
                 case "lan_profile_private": return LanProfileState();
                 case "svc_auto": return SvcAutoState(p[1]);
                 case "svc_stop": return SvcStopState(p[1]);
+                case "svc_opt": return SvcOptState(p[1], int.Parse(p[2]), int.Parse(p[3]));
                 case "smb2_on":
                     {
                         string v = Reg.Read(new RegEntry("HKLM",
@@ -2210,6 +2272,7 @@ namespace WinTune
                 case "net_rsc_off": return "rsc = " + Show(NetshGlobalValue(new string[] {
                     "Receive Segment Coalescing State", "接收段合并状态" }));
                 case "net_congestion": return "congestionprovider (internet) = " + Show(CongestionProvider());
+                case "net_ipv6_off": return Ipv6OffDetail();
                 case "feature": return p[1] + " 功能状态 = " + Show(FeatureInstallState(p[1]));
                 case "fwgroup": return "规则组已启用 " + Show(FwGroupCounts(p[1])) + " 条";
                 case "lan_guest_auth": return "AllowInsecureGuestAuth 策略键=" + Show(RegVal(@"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth")) + "，Parameters=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth")) + "，RequireSecuritySignature=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature")) + "（不存在按版本默认：24H2+ 专业版默认阻止来宾、全部版本默认要求 SMB 签名，来宾不支持签名）";
@@ -2397,6 +2460,67 @@ namespace WinTune
             return "自定义";
         }
 
+        // 禁用 IPv6 双回读：DisabledComponents 与全部网卡 ms_tcpip6
+        // 绑定必须同时到位才算已优化/默认，只改一半（注册表 255 但
+        // 网卡仍勾着、或网卡取消但注册表已删）= 自定义，勾选应用/
+        // 还原会把另一半补齐。绑定读不到（PowerShell 失败/无绑定）
+        // 同样报自定义并在详情说明，不回退只看注册表假报已优化。
+        // 返回 "enabled,total" 或 "ERR:原因"。
+        static string Ipv6BindingCounts()
+        {
+            return Cached("ipv6-binding", 30, delegate
+            {
+                string output;
+                int code = Runner.Run(
+                    "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                    + "try{ $b=@(Get-NetAdapterBinding -Name '*' -ComponentID ms_tcpip6 -ErrorAction Stop); "
+                    + "$on=@($b | Where-Object { $_.Enabled }).Count; "
+                    + "Write-Output ($on.ToString()+','+$b.Count.ToString()) }"
+                    + "catch{ Write-Output ('ERR:'+$_.Exception.Message); exit 1 }\"",
+                    out output, 30);
+                output = (output ?? "").Trim();
+                if (code != 0 && !output.StartsWith("ERR:"))
+                    return "ERR:PowerShell 退出码 " + code + " " + output;
+                return output.Length == 0 ? "ERR:无输出" : output;
+            });
+        }
+        static string Ipv6OffState()
+        {
+            string v = RegVal(@"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters",
+                "DisabledComponents");
+            int n;
+            bool regOpt = v != null && int.TryParse(v.Trim(), out n) && n == 255;
+            bool regDef = v == null
+                || (int.TryParse(v.Trim(), out n) && n == 0);
+            string counts = Ipv6BindingCounts();
+            int on, total;
+            if (!ParseIpv6Counts(counts, out on, out total)) return "自定义";
+            if (regOpt && total > 0 && on == 0) return "已优化";
+            if (regDef && total > 0 && on == total) return "默认";
+            return "自定义";
+        }
+        static bool ParseIpv6Counts(string counts, out int on, out int total)
+        {
+            on = 0; total = 0;
+            if (string.IsNullOrEmpty(counts) || counts.StartsWith("ERR:")) return false;
+            string[] p = counts.Split(',');
+            return p.Length == 2 && int.TryParse(p[0].Trim(), out on)
+                && int.TryParse(p[1].Trim(), out total);
+        }
+        static string Ipv6OffDetail()
+        {
+            string v = RegVal(@"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters",
+                "DisabledComponents");
+            string counts = Ipv6BindingCounts();
+            int on, total;
+            string bind = ParseIpv6Counts(counts, out on, out total)
+                ? "网卡 IPv6 绑定已勾选 " + on + "/" + total + " 块"
+                : "网卡 IPv6 绑定读不到（" + counts + "）";
+            return "DisabledComponents=" + (v ?? "不存在")
+                + "（255=禁用、不存在/0=默认），" + bind
+                + "；两边同时到位才算已优化/默认，只改一半为自定义";
+        }
+
         static string DnsState(string preset)
         {
             string[] target = preset == "ali"
@@ -2421,8 +2545,10 @@ namespace WinTune
                     else if (SameSet(parts, otherPreset)) matchOther++;
                 }
                 if (statik == 0) return "默认"; // 自动获取
-                if (matchTarget == statik) return "已优化";
-                if (matchOther == statik) return "默认"; // 另一预设
+                // 必须全部活动网卡都命中才算已优化：旧逻辑只看设了
+                // 静态 DNS 的网卡，一块命中、其余自动获取也报已优化。
+                if (matchTarget == ifs.Count) return "已优化";
+                if (matchOther == ifs.Count) return "默认"; // 另一预设
                 return "自定义";
             }
             finally { foreach (RegistryKey k in ifs) k.Close(); }
@@ -2943,9 +3069,29 @@ namespace WinTune
             if (!Services().TryGetValue(svc, out v)) return null;
             return v.EndsWith("|Stopped") ? "已优化" : "默认";
         }
+        // 服务优化项双回读：启动类型 + 运行状态。旧版无探针、Verify
+        // 只看注册表 Start，sc stop 失败（依赖/挂起）被 exit /b 0
+        // 吞掉也报已优化。已优化 = 启动类型到位且已停止（优化命令
+        // 含 stop）；默认 = 启动类型为默认值（自动默认还须正在
+        // 运行，还原命令含 start；手动默认运行/停止都算默认）。
+        static string SvcOptState(string svc, int optStart, int defStart)
+        {
+            string v;
+            if (!Services().TryGetValue(svc, out v)) return null;
+            string[] p = v.Split('|');
+            if (p.Length < 2) return null;
+            string optMode = optStart == 2 ? "Auto" : (optStart == 4 ? "Disabled" : "Manual");
+            string defMode = defStart == 2 ? "Auto" : (defStart == 4 ? "Disabled" : "Manual");
+            bool running = p[1] == "Running";
+            bool stopped = p[1] == "Stopped";
+            if (p[0] == optMode && (optStart == 2 ? running : stopped)) return "已优化";
+            if (p[0] == defMode && (defStart != 2 || running)) return "默认";
+            return "自定义";
+        }
         static string ServicesStartState(string[] svcs, int wantStart)
         {
             int match = 0, exist = 0;
+            Dictionary<string, string> services = Services();
             foreach (string svc in svcs)
             {
                 string v = Reg.Read(new RegEntry("HKLM",
@@ -2953,7 +3099,13 @@ namespace WinTune
                     wantStart.ToString(), null));
                 if (v == null) { match++; continue; } // 服务不存在 = 已关闭
                 exist++;
-                if (v == wantStart.ToString()) match++;
+                if (v != wantStart.ToString()) continue;
+                // 启动类型到位但服务还在运行不算已关闭（旧探针只看
+                // Start，stop 失败也报已优化）。
+                string state;
+                if (wantStart == 4 && services.TryGetValue(svc, out state)
+                    && !state.EndsWith("|Stopped")) continue;
+                match++;
             }
             if (match == svcs.Length) return "已优化";
             if (exist > 0 && match == 0) return "默认";
@@ -3007,6 +3159,8 @@ namespace WinTune
                 string output;
                 int code = Runner.Run(cmd, out output, t.CommandTimeout > 0 ? t.CommandTimeout : 120);
                 CmdState.Invalidate(); // 回读验证/列表刷新读最新状态，不吃缓存
+                if (!string.IsNullOrEmpty(output))
+                    Logger.Log("命令输出 [" + t.Name + "] " + output.Replace("\r", " ").Replace("\n", " | "));
                 if (code != 0) throw new Exception("命令退出码 " + code + " " + output);
             }
         }
@@ -3017,8 +3171,17 @@ namespace WinTune
             if (t.Entries.Count == 0)
             {
                 // 状态型命令项回读当前值验证；一次性动作无状态可验。
+                // 探针非空却读不到（WMI/COM/netsh 解析失败、服务不
+                // 存在）不能当一次性放行：命令失败+探针失败曾双双
+                // 被吞报成功。
                 string probed = CmdState.State(t);
-                if (probed == null) { detail = "一次性动作，无回读校验"; return true; }
+                if (probed == null)
+                {
+                    if (string.IsNullOrEmpty(t.StateProbe))
+                    { detail = "一次性动作，无回读校验"; return true; }
+                    detail = "回读失败（探针 " + t.StateProbe + " 读不到当前状态），无法确认是否生效";
+                    return false;
+                }
                 string raw = CmdState.Detail(t);
                 string suffix = raw == null ? "" : "（" + raw + "）";
                 if (!restoreToDefault)
@@ -3042,10 +3205,20 @@ namespace WinTune
                 // 因此必报回读失败并回滚。svc_stop 类「改为手动」取消
                 // 后服务可能空闲自停（BITS/wuauserv 等），仍显示已优化
                 // 同样属预期。两者以启动类型已恢复为准，不判失败。
-                if (probed == "默认" || sameCmd
-                    || t.StateProbe.StartsWith("svc_auto:")
-                    || t.StateProbe.StartsWith("svc_stop:")
-                    || t.StateProbe.StartsWith("net_congestion") || t.StateProbe.StartsWith("dns:"))
+                // OneDrive 还原只解除禁止安装策略、不自动装回：
+                // 回读「自定义」（策略已删、程序未装）是预期部分
+                // 还原，旧逻辑判失败回滚。
+                if (t.Id == "sys_remove_onedrive" && probed != "已优化")
+                { detail = "已解除禁止安装策略（OneDrive 未自动装回，需手动重装）" + suffix; return true; }
+                // 豁免只接受回读为「默认」或「已优化」（上述预期内
+                // 状态）；回读「自定义」说明只改了一半/没改到位，
+                // 旧逻辑无条件豁免，DNS/拥塞/服务还原失败也报通过。
+                if (probed == "默认"
+                    || (probed == "已优化" && (sameCmd
+                        || t.StateProbe.StartsWith("svc_auto:")
+                        || t.StateProbe.StartsWith("svc_stop:")
+                        || t.StateProbe.StartsWith("net_congestion")
+                        || t.StateProbe.StartsWith("dns:"))))
                 { detail = "回读校验通过" + suffix; return true; }
                 detail = "回读状态为「" + probed + "」，与预期不符" + suffix;
                 return false;
@@ -3066,7 +3239,48 @@ namespace WinTune
                 if (!string.Equals(e.Optimized, e.Default, StringComparison.OrdinalIgnoreCase))
                     sameValue = false;
             if (after != expect && !sameValue)
-            { detail = "回读状态为「" + after + "」，与预期不符"; return false; }
+            {
+                // 有探针的项 Reg.State 已走探针（如 IPv6 注册表+网卡
+                // 绑定双回读、来宾/SMB 签名有效值），详情带原始值，
+                // 失败能看出是哪一半没到位，不只报状态名。
+                string raw = CmdState.Detail(t);
+                detail = "回读状态为「" + after + "」，与预期不符"
+                    + (raw == null ? "" : "（" + raw + "）");
+                return false;
+            }
+            // 显示层宽松（半数/任一）不能当 Verify：逐条严格断言，
+            // 12 条只成 6 条不许报成功。有探针项以探针为准（探针
+            // 已含缺失默认/异位键语义），不重复逐条。
+            if (string.IsNullOrEmpty(t.StateProbe) && !sameValue)
+            {
+                foreach (RegEntry e in t.Entries)
+                {
+                    // 优化=默认的中性条目（如 EnableLUA=1）不参与严格断言
+                    if (e.Optimized != null && e.Default != null
+                        && Reg.EqPublic(e.Optimized, e.Default, e.Kind)) continue;
+                    string cur;
+                    try { cur = Reg.Read(e); }
+                    catch (Exception ex)
+                    { detail = "回读失败：" + e.Name + " " + ex.Message; return false; }
+                    string want = restoreToDefault ? e.Default : e.Optimized;
+                    bool okEntry;
+                    if (want == null) okEntry = cur == null
+                        || (!restoreToDefault && e.AbsentOptimized)
+                        || (restoreToDefault && e.AbsentOptimized && cur == null);
+                    else if (cur == null)
+                        okEntry = !restoreToDefault && e.AbsentOptimized;
+                    else okEntry = Reg.EqPublic(cur, want, e.Kind)
+                        || (restoreToDefault && e.Default == null);
+                    // 还原且 Default=null：上面 want==null 已处理；
+                    // Default 非空必须精确等于 Default。
+                    if (!okEntry)
+                    {
+                        detail = "回读未到位：" + e.Hive + "\\" + e.Path + "\\" + e.Name
+                            + " 当前=" + (cur ?? "<不存在>") + " 应为=" + (want ?? "<不存在>");
+                        return false;
+                    }
+                }
+            }
             detail = "回读校验通过";
             return true;
         }

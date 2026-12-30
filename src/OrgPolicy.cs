@@ -177,11 +177,11 @@ namespace WinTune
         {
             string pre =
                 "$ErrorActionPreference='Continue'; $fails=@(); "
-                + "$b=Join-Path $env:SystemDrive ('WinTune-Policy-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss)); "
+                + "$b=Join-Path $env:SystemDrive ('WinTune-Policy-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss-fff)+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8)); "
                 + @"function Bak($k){ if(-not (Test-Path -LiteralPath $k)){return $true}; "
                 + @"if(-not (Test-Path $script:b)){New-Item -ItemType Directory -Force $script:b | Out-Null}; "
                 + @"$rp=$k -replace '^Registry::HKEY_USERS\\','HKU\' -replace '^HKLM:\\','HKLM\' -replace '^HKCU:\\','HKCU\'; "
-                + @"$f=Join-Path $script:b (($rp -replace '[^A-Za-z0-9]+','_')+'.reg'); "
+                + @"$h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($rp))).Replace('-','').Substring(0,12); $f=Join-Path $script:b (($rp -replace '[^A-Za-z0-9]+','_')+'-'+$h+'.reg'); "
                 + @"& reg.exe export $rp $f /y | Out-Null; "
                 + @"if($LASTEXITCODE -ne 0){$script:fails+=('备份失败,未删除 '+$k); return $false}; return $true }; "
                 // 取所有权+授予管理员完全控制（PolicyManager/Enrollments 等键归
@@ -301,7 +301,7 @@ namespace WinTune
             return PsCommand("$r=@(" + PsQuoteList(roots) + "); "
                 + "$svc=Get-Service dmwappushservice -ErrorAction SilentlyContinue; "
                 + "$wasRunning=($null -ne $svc -and $svc.Status -eq 'Running'); "
-                + "if($wasRunning){Stop-Service dmwappushservice -Force -ErrorAction SilentlyContinue}; "
+                + "if($wasRunning){try{Stop-Service dmwappushservice -Force -ErrorAction Stop}catch{$fails+=('停 dmwappushservice: '+$_.Exception.Message)}}; "
                 + "$left=@(); "
                 + "foreach($k in $r){ if(Test-Path -LiteralPath $k){ if(Bak $k){ "
                 + "try{Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop} "
@@ -327,10 +327,10 @@ namespace WinTune
                 + "foreach($k in $left){ if(Test-Path -LiteralPath $k){ "
                 + "$fails+=($k+' : 取所有权与 SYSTEM 任务删除后仍存在(可能被系统服务重建或仍被占用),注销/重启后重试') } "
                 + "else{ Write-Output ('已由 SYSTEM 任务删除 '+$k) } } }; "
-                + "if($wasRunning){Start-Service dmwappushservice -ErrorAction SilentlyContinue}; "
+                + "if($wasRunning){try{Start-Service dmwappushservice -ErrorAction Stop}catch{$fails+=('启 dmwappushservice: '+$_.Exception.Message)}}; "
                 + "$t=@(Get-ScheduledTask -TaskPath '\\Microsoft\\Windows\\EnterpriseMgmt\\*' "
                 + "-ErrorAction SilentlyContinue); "
-                + "foreach($x in $t){ try{Unregister-ScheduledTask -InputObject $x -Confirm:$false -ErrorAction Stop} "
+                + "foreach($x in $t){ try{ if(-not (Test-Path $b)){New-Item -ItemType Directory -Force $b | Out-Null}; Export-ScheduledTask -InputObject $x -ErrorAction Stop | Set-Content -LiteralPath (Join-Path $b (('task-'+$x.TaskName) -replace '[^A-Za-z0-9]+','_' + '.xml')) -Encoding Unicode; Unregister-ScheduledTask -InputObject $x -Confirm:$false -ErrorAction Stop} "
                 + "catch{$fails+=('计划任务 '+$x.TaskPath+$x.TaskName+' : '+$_.Exception.Message)} }; ");
         }
 
@@ -346,7 +346,7 @@ namespace WinTune
             };
             AddPsPaths(hist, histRel, true);
             string script =
-                "$g=Join-Path $env:SystemDrive ('WinTune-GPO-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss)); "
+                "$g=Join-Path $env:SystemDrive ('WinTune-GPO-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss-fff)+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8)); "
                 + "$src=@(($env:SystemRoot+'\\System32\\GroupPolicy'),($env:SystemRoot+'\\System32\\GroupPolicyUsers')); "
                 + "foreach($s in $src){ if(Test-Path $s){ $ok=$true; "
                 + "try{ if(-not (Test-Path $g)){New-Item -ItemType Directory -Force $g | Out-Null}; "

@@ -114,8 +114,8 @@ namespace WinTune
                     RiskLevel.Safe, OsScope.All, EffectKind.Immediate, presets);
                 // sc start 已运行时返回 1056：吞掉退出码，是否真在运行
                 // 由 svc_auto 探针回读（Auto|Running）判定，不假失败。
-                t.Command = "sc.exe config " + svc + " start= auto & sc.exe start " + svc + " & exit /b 0";
-                t.CommandRestore = "sc.exe config " + svc + " start= auto & exit /b 0";
+                t.Command = "sc.exe config " + svc + " start= auto && sc.exe start " + svc;
+                t.CommandRestore = "sc.exe config " + svc + " start= auto";
             }
             else
             {
@@ -124,8 +124,8 @@ namespace WinTune
                     D("HKLM", @"SYSTEM\CurrentControlSet\Services\" + svc, "Start", 2, defStart));
                 // 同上：手动启动但已在运行时 sc start 返回 1056，
                 // 不能因此整项失败回滚；探针回读 Auto|Running。
-                t.Command = "sc.exe start " + svc + " & exit /b 0";
-                t.CommandRestore = "sc.exe stop " + svc + " & exit /b 0";
+                t.Command = "sc.exe start " + svc;
+                t.CommandRestore = "sc.exe stop " + svc;
             }
             // 共享服务统一挂 svc_auto 探针（含带 Start 条目的手动默认
             // 服务）：已优化 = 自动启动且正在运行，只看 Start 值会把
@@ -216,7 +216,7 @@ namespace WinTune
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "SearchboxTaskbarMode", 1, 2)));
             L.Add(I("tb_hide_taskview", "任务栏/开始/搜索", "隐藏任务视图按钮", "隐藏任务栏任务视图图标，Win+Tab 仍可用。", OP, A, EX, "", D("HKCU", ADV, "ShowTaskViewButton", 0, 1)));
             L.Add(I("tb_hide_people", "任务栏/开始/搜索", "隐藏 People 图标", "隐藏 Win10 任务栏联系人图标。", SF, W10, EX, "conservative", D("HKCU", ADV, "PeopleBand", 0, 1)));
-            L.Add(I("tb_no_combine", "任务栏/开始/搜索", "任务栏按钮从不合并", "每个窗口单独占一个任务栏按钮并显示标题。与「任务栏始终合并」互斥，二选一。", OP, A, EX, "", D("HKCU", ADV, "TaskbarGlomLevel", 2, null)));
+            L.Add(I("tb_no_combine", "任务栏/开始/搜索", "任务栏按钮从不合并", "每个窗口单独占一个任务栏按钮并显示标题。与「任务栏始终合并」互斥，二选一。", OP, A, EX, "", D("HKCU", ADV, "TaskbarGlomLevel", 2, 0)));
             L.Add(I("tb_seconds", "任务栏/开始/搜索", "任务栏时钟显示秒数", "系统托盘时钟显示到秒。", OP, A, EX, "", D("HKCU", ADV, "ShowSecondsInSystemClock", 1, 0)));
             L.Add(I("tb_tray_all", "任务栏/开始/搜索", "托盘图标全部显示", "系统托盘图标不再折叠到溢出区。", OP, A, EX, "", D("HKCU", EXP, "EnableAutoTray", 0, 1)));
             L.Add(I("tb_end_task", "任务栏/开始/搜索", "任务栏右键「结束任务」", "右键任务栏图标可直接结束任务（Win11 23H2+）。", OP, W11, EX, "",
@@ -372,7 +372,7 @@ namespace WinTune
             L.Add(I("fs_long_paths", "文件系统/应用默认", "启用长路径支持", "解除 260 字符路径限制（应用需自行声明支持）。", SF, A, RB, "conservative",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "LongPathsEnabled", 1, 0)));
             L.Add(I("fs_no_last_access", "文件系统/应用默认", "关闭 NTFS 最后访问时间更新", "减少磁盘元数据写入，SSD 友好。", CA, A, RB, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableLastAccessUpdate", 1, null)));
+                new RegEntry("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableLastAccessUpdate", "DWORD", "2147483651", "2147483650")));
             L.Add(I("fs_no_8dot3", "文件系统/应用默认", "关闭 8.3 短文件名生成", "减少目录项开销，老软件可能依赖短文件名。与磁盘优化同名项为同一设置，二选一。取消勾选恢复默认 2（按卷决定）。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisable8dot3NameCreation", 1, 2)));
             L.Add(I("app_photo_viewer", "文件系统/应用默认", "恢复 Windows 照片查看器关联", "jpg/png/bmp/gif 等图片可用经典照片查看器打开。", OP, A, IM, "",
@@ -455,10 +455,9 @@ namespace WinTune
             L.Add(Lan(I("lan_printer_11b", "打印机共享", "修复打印机 0x0000011b 错误", "关闭打印 RPC 隐私认证（降安全），解决共享打印机连接报错 0x0000011b。不在一键修复预设内，需手动勾选。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0, 1))));
             L.Add(Cmd(Lan(I("lan_restart_services", "常见错误修复", "重启共享相关服务", "重启 Server/Workstation/发现类服务，刷新共享状态。", OP, A, IM, "")),
-                "net.exe stop LanmanServer /y & net.exe start LanmanServer & net.exe start FDResPub & net.exe start fdPHost",
-                "net.exe start LanmanServer & net.exe start FDResPub & net.exe start fdPHost & exit /b 0"));
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); foreach($n in @('LanmanServer','LanmanWorkstation','FDResPub','fdPHost')){ try{ $s=Get-Service -Name $n -ErrorAction Stop; if($s.Status -eq 'Running'){ Restart-Service -Name $n -Force -ErrorAction Stop } else { Start-Service -Name $n -ErrorAction Stop }; $s.Refresh(); Write-Output ($n+' 状态='+$s.Status); if($s.Status -ne 'Running'){ $fail+=($n+' 回读未运行') } }catch{ $fail+=($n+': '+$_.Exception.Message) } }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
             L.Add(Cmd(Lan(I("lan_clear_credentials", "常见错误修复", "清除已保存的网络凭据", "删除全部已保存的网络凭据（共享、远程桌面、映射盘等所有目标，不可逆），解决密码改了还用旧密码连不上。执行后所有已保存登录都要重新输入密码。", CA, A, IM, "")),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$lines = cmdkey.exe /list; foreach ($line in $lines) { if ($line -match '^\\s*(Target|目标)\\s*[:：]\\s*(.+)$') { $name = $Matches[2].Trim(); if ($name) { & cmdkey.exe ('/delete:' + $name) } } }\"", null));
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); $done=0; $lines = cmdkey.exe /list; foreach ($line in $lines) { if ($line -match '^\\s*(Target|目标)\\s*[:：]\\s*(.+)$') { $name = $Matches[2].Trim(); if ($name) { & cmdkey.exe ('/delete:' + $name) | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=($name+' 退出码 '+$LASTEXITCODE) } else { $done++ } } } }; Write-Output ('已删除凭据 '+$done+' 条'); if($fail.Count -gt 0){ Write-Output ('删除失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
 
             L.AddRange(Modules.All());
             // 状态型纯命令项：挂 CmdState 探测键，列表显示已优化/未优化/
@@ -522,7 +521,8 @@ namespace WinTune
             foreach (TuneItem t in L)
             {
                 string probe;
-                if (t.Entries.Count == 0 && probes.TryGetValue(t.Id, out probe))
+                if (string.IsNullOrEmpty(t.StateProbe)
+                    && probes.TryGetValue(t.Id, out probe))
                     t.StateProbe = probe;
             }
             return L;
