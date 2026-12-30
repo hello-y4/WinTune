@@ -889,8 +889,11 @@ namespace WinTune
                     return;
                 }
                 bulkClearedIds.Remove(t.Id);
-                pendingChecks[t.Id] = e.Item.Checked;
-                detailLabel.Text = "已勾选 " + pendingChecks.Count + " 项待应用，点「应用」生效。";
+                // 勾回原状态（已优化项重新勾选、未优化项取消勾选）不是
+                // 变更，不进待应用队列，避免计数比实际变更多。
+                if (IsNoOpCheck(t, e.Item.Checked)) pendingChecks.Remove(t.Id);
+                else pendingChecks[t.Id] = e.Item.Checked;
+                UpdatePendingLabel();
             };
             list.SelectedIndexChanged += delegate
             {
@@ -1162,6 +1165,74 @@ namespace WinTune
                     + (statePending > 0 ? "，状态检测中…" : "");
         }
 
+        // 该勾选状态与当前优化状态一致、点应用不会执行任何动作。
+        // 慢探测项状态未知时返回 false（保守保留 pending）。
+        bool IsNoOpCheck(TuneItem t, bool check)
+        {
+            if (t.Entries.Count == 0 && t.StateProbe == null)
+            {
+                // 一次性动作：勾选=执行；取消勾选仅当本次已执行且
+                // 有恢复命令时才是变更。
+                if (check) return false;
+                return !(t.CommandRestore != null && appliedCommandIds.Contains(t.Id));
+            }
+            bool optimized;
+            if (!TryKnownOptimized(t, out optimized)) return false;
+            if (check) return optimized;
+            if (!optimized) return true;
+            // 状态型命令项无 distinct 恢复命令时取消勾选不执行。
+            if (t.Entries.Count == 0)
+                return t.CommandRestore == null
+                    || string.Equals(t.Command, t.CommandRestore,
+                        StringComparison.OrdinalIgnoreCase);
+            return false;
+        }
+
+        bool TryKnownOptimized(TuneItem t, out bool optimized)
+        {
+            string st;
+            lock (knownStates)
+            {
+                if (knownStates.TryGetValue(t.Id, out st))
+                { optimized = st == "已优化"; return true; }
+            }
+            if (CmdState.IsSlow(t)) { optimized = false; return false; }
+            string cur = Reg.State(t);
+            optimized = cur == "已优化";
+            lock (knownStates) knownStates[t.Id] = cur;
+            return true;
+        }
+
+        // 待应用数只算当前窗口（本模块，或全局搜索命中）里真正会
+        // 执行的变更：其它页面残留的 pending、无变更勾选、不适用项
+        // 都不计数（残留 pending 切回该页仍保留，不丢失）。
+        int PendingCountForCurrentWindow()
+        {
+            int n = 0;
+            foreach (KeyValuePair<string, bool> kv in pendingChecks)
+            {
+                TuneItem t;
+                if (!byId.TryGetValue(kv.Key, out t)) continue;
+                if (t.Module != currentModule
+                    && !(GlobalSearchActive() && SearchMatches(t, searchBox.Text.Trim())))
+                    continue;
+                string reason;
+                if (!Reg.Applicable(t, out reason)) continue;
+                if (IsNoOpCheck(t, kv.Value)) continue;
+                n++;
+            }
+            return n;
+        }
+
+        void UpdatePendingLabel()
+        {
+            if (detailLabel == null || detailLabel.IsDisposed) return;
+            int n = PendingCountForCurrentWindow();
+            detailLabel.Text = n == 0
+                ? "当前窗口无待应用变更。"
+                : "已勾选 " + n + " 项待应用，点「应用」生效。";
+        }
+
         void ApplyPreset(string key)
         {
             if (key == "netdefault")
@@ -1172,7 +1243,7 @@ namespace WinTune
                     { bulkClearedIds.Remove(t.Id); pendingChecks[t.Id] = false; dn++; }
                 RebuildList();
                 if (detailLabel != null)
-                    detailLabel.Text = "默认预设：已取消勾选 " + dn + " 项（只勾选，未执行）。点「应用」恢复默认。";
+                    detailLabel.Text = "默认预设：待应用 " + PendingCountForCurrentWindow() + " 项（只勾选，未执行）。点「应用」恢复默认。";
                 return;
             }
             List<TuneItem> candidates = new List<TuneItem>();
@@ -1202,7 +1273,7 @@ namespace WinTune
                 { bulkClearedIds.Remove(t.Id); pendingChecks[t.Id] = true; }
                 RebuildList();
                 if (detailLabel != null)
-                    detailLabel.Text = "已勾选一键修复 " + items.Count + " 项（只勾选，未优化）。确认后点「应用」生效。";
+                    detailLabel.Text = "已勾选一键修复，待应用 " + PendingCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。";
             });
         }
 
@@ -1259,7 +1330,7 @@ namespace WinTune
             finally { rebuilding = false; }
             if (detailLabel != null)
                 detailLabel.Text = check
-                    ? "已勾选「" + target.Header + "」组 " + applicable
+                    ? "已勾选「" + target.Header + "」组，待应用 " + PendingCountForCurrentWindow()
                         + " 项（只勾选，未优化）。确认后点「应用」生效。"
                     : "已取消勾选「" + target.Header + "」组 " + applicable
                         + " 项（只清勾选，不还原已优化项）。";
@@ -1290,7 +1361,7 @@ namespace WinTune
             RebuildList();
             if (detailLabel != null)
                 detailLabel.Text = check
-                    ? "已全选勾选当前窗口 " + n + " 项（只勾选，未优化）。确认后点「应用」生效。"
+                    ? "已全选勾选当前窗口，待应用 " + PendingCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。"
                     : "已取消当前窗口勾选 " + n + " 项（只清勾选，不还原已优化项）。";
         }
 
@@ -1325,7 +1396,7 @@ namespace WinTune
             }
             RebuildList();
             if (detailLabel != null && !detailLabel.IsDisposed)
-                detailLabel.Text = "已新勾选当前窗口推荐优化 " + n + " 项（只勾选，未优化）。确认后点「应用」生效。";
+                detailLabel.Text = "已勾选当前窗口推荐优化，待应用 " + PendingCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。";
         }
 
         static bool NeedsConfirm(List<TuneItem> items)
