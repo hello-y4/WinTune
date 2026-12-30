@@ -392,8 +392,8 @@ namespace WinTune
 
             // ---------- 局域网共享修复 ----------
             L.Add(Cmd(Lan(I("lan_profile_private", "网络发现", "当前网络设为专用网络", "公用网络会关闭发现与共享，局域网共享必须用专用网络。", SF, A, IM, "lanfix")),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Private\"",
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Public\""));
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Private\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Public\""));
             L.Add(Cmd(Lan(I("lan_fw_discovery", "网络发现", "防火墙放行网络发现", "启用防火墙「网络发现」规则组全部配置文件（含公用网络），资源管理器才能看到局域网电脑。在不可信网络上会暴露发现服务，谨慎。", CA, A, IM, "lanfix")),
                 "netsh.exe advfirewall firewall set rule group=\"@FirewallAPI.dll,-32752\" new enable=Yes",
                 "netsh.exe advfirewall firewall set rule group=\"@FirewallAPI.dll,-32752\" new enable=No"));
@@ -413,8 +413,8 @@ namespace WinTune
             // No registry entry: SMB2 default is already enabled, an
             // Optimized==Default entry would never let the command run.
             L.Add(Cmd(Lan(I("lan_smb2", "SMB 协议", "启用 SMB2 协议", "确保 SMB2/3 开启（现代共享协议）。系统默认开启，本项用于修复被关闭的值；取消勾选不关闭 SMB2。", SF, A, RB, "lanfix")),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force\"",
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force\""));
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force\""));
             L.Add(Cmd(Lan(I("lan_smb1", "SMB 协议", "启用 SMB1 协议（老 NAS/老打印机）", "SMB1 已过时且有安全风险，仅老设备连不上时开启，需重启。", CA, A, RB, "")),
                 "dism.exe /online /enable-feature /featurename:SMB1Protocol /all /norestart",
                 "dism.exe /online /disable-feature /featurename:SMB1Protocol /norestart"));

@@ -2289,7 +2289,7 @@ namespace WinTune
                         "Receive Segment Coalescing State", "接收段合并状态" }),
                         "disabled", "enabled");
                 case "net_congestion":
-                    return MapValue(CongestionProvider(), p[1], "default,newreno,ctcp");
+                    return MapValue(CongestionProvider(), p[1], "default,newreno,ctcp,cubic");
                 case "net_nagle": return NagleState();
                 case "net_netbios_off": return NetbiosState();
                 case "net_ipv6_off": return Ipv6OffState();
@@ -2457,8 +2457,8 @@ namespace WinTune
         static string NormalizeValue(string v)
         {
             v = (v ?? "").Trim().ToLowerInvariant();
-            if (v == "已启用" || v == "启用" || v == "yes" || v == "是" || v == "on" || v == "开") return "enabled";
-            if (v == "已禁用" || v == "禁用" || v == "no" || v == "否" || v == "off" || v == "关") return "disabled";
+            if (v == "已启用" || v == "启用" || v == "开启" || v == "yes" || v == "是" || v == "on" || v == "开") return "enabled";
+            if (v == "已禁用" || v == "禁用" || v == "关闭" || v == "no" || v == "否" || v == "off" || v == "关") return "disabled";
             return v.Replace(" ", "");
         }
 
@@ -2533,6 +2533,21 @@ namespace WinTune
 
         static string NetbiosState()
         {
+            // 只数活动网卡（与命令 IPEnabled 口径一致）：残留/已禁用
+            // 接口的 NetbiosOptions 缺失曾恒判自定义、Verify 恒失败。
+            HashSet<string> active = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
+            List<RegistryKey> ifs = TcpipInterfaces(true);
+            try
+            {
+                foreach (RegistryKey k in ifs)
+                {
+                    string n = k.Name;
+                    int i = n.LastIndexOf('\\');
+                    if (i >= 0) active.Add(n.Substring(i + 1));
+                }
+            }
+            finally { foreach (RegistryKey k in ifs) k.Close(); }
             int disabled = 0, dhcp = 0, enabled = 0, total = 0;
             using (RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,
                 Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Registry32))
@@ -2542,6 +2557,14 @@ namespace WinTune
                 if (root == null) return null;
                 foreach (string name in root.GetSubKeyNames())
                 {
+                    if (active.Count > 0)
+                    {
+                        bool isActive = false;
+                        foreach (string guid in active)
+                            if (name.IndexOf(guid, StringComparison.OrdinalIgnoreCase) >= 0)
+                            { isActive = true; break; }
+                        if (!isActive) continue;
+                    }
                     using (RegistryKey k = root.OpenSubKey(name, false))
                     {
                         if (k == null) continue;
@@ -3257,6 +3280,8 @@ namespace WinTune
             CmdState.Invalidate();
             if (!string.IsNullOrEmpty(output))
                 Logger.Log("命令输出 [" + t.Name + "] " + output.Replace("\r", " ").Replace("\n", " | "));
+            if (code == 3010 && cmd.IndexOf("dism", StringComparison.OrdinalIgnoreCase) >= 0)
+            { Logger.Log("DISM 成功，需重启生效 [" + t.Name + "]"); return; }
             if (code != 0) throw new Exception("命令退出码 " + code + " " + output);
         }
 
@@ -3318,8 +3343,20 @@ namespace WinTune
                 {
                     // 解密/组织清理类：命令成功但状态可能进行中/被系统重建，
                     // 不因回读未达终态判失败（命令自身已逐项验证/报错）。
-                    if (t.StateProbe == "bitlocker_decrypt" || t.StateProbe.StartsWith("org_"))
-                    { detail = "回读状态为「" + probed + "」" + suffix; return true; }
+                    if (t.StateProbe.StartsWith("org_"))
+                    {
+                        if (probed == "已优化") { detail = "回读校验通过" + suffix; return true; }
+                        detail = "回读仍有残留（状态「" + probed + "」）" + suffix
+                            + "；可能被系统重建/权限挡住，注销重启后检测复查";
+                        return false;
+                    }
+                    if (t.StateProbe == "bitlocker_decrypt")
+                    {
+                        if (probed == "已优化" || probed == "自定义")
+                        { detail = "回读状态为「" + probed + "」（解密进行中或已完成）" + suffix; return true; }
+                        detail = "回读状态为「" + probed + "」，解密未启动" + suffix;
+                        return false;
+                    }
                     if (probed == "已优化") { detail = "回读校验通过" + suffix; return true; }
                     detail = "回读状态为「" + probed + "」，与预期不符" + suffix;
                     return false;
