@@ -26,6 +26,7 @@ namespace WinTune
         static TuneItem Irr(TuneItem t) { t.ForceIrreversible = true; return t; }
         static TuneItem Any(TuneItem t) { t.DetectAny = true; return t; }
         static RegEntry Abs(RegEntry e) { e.AbsentOptimized = true; return e; }
+        static TuneItem Probe(TuneItem t, string probe) { t.StateProbe = probe; return t; }
 
         // service start type: 2 auto, 3 manual, 4 disabled
         static TuneItem SvcOpt(string id, string cat, string name, string desc, string svc,
@@ -138,8 +139,11 @@ namespace WinTune
             L.Add(Cmd(I(NET, "net_rdc_off", "带宽优化", "关闭远程差分压缩", "关闭 RDC 功能，减少文件复制时的 CPU 占用。", OP, A, RB, "gaming"),
                 "dism.exe /online /disable-feature /featurename:MSRDC-Infrastructure /norestart",
                 "dism.exe /online /enable-feature /featurename:MSRDC-Infrastructure /all /norestart"));
-            L.Add(I(NET, "net_smb_signing", "安全相关", "启用 SMB 客户端签名", "要求 SMB 签名防中间人，个别老 NAS 可能连不上。", CA, A, RB, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature", 1, 0)));
+            // 24H2+ 默认即要求签名（值不存在也算开启），探针按版本判定；
+            // 取消勾选删除显式值恢复系统默认，而不是写 0 把签名关到
+            // 默认以下。与共享修复「允许不安全来宾登录」互斥（二选一）。
+            L.Add(Probe(I(NET, "net_smb_signing", "安全相关", "启用 SMB 客户端签名", "要求 SMB 签名防中间人，个别老 NAS/无密码来宾共享可能连不上。Win11 24H2 起系统默认已要求签名，本项用于修复被关闭的值；取消勾选删除显式值、恢复系统默认。与共享修复「允许不安全来宾登录」互斥，二选一。", CA, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature", 1, null)), "smb_signing_on"));
             L.Add(I(NET, "net_large_system_cache", "带宽优化", "文件系统缓存调为服务器模式", "LargeSystemCache 提高文件共享/大文件传输缓存。内存小慎用。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargeSystemCache", 1, 0)));
             L.Add(I(NET, "net_irp_stack_client", "共享相关", "增大共享客户端栈大小", "解决访问共享时资源不足类错误。", OP, A, RB, "",

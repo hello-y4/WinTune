@@ -112,7 +112,9 @@ namespace WinTune
                 // Command-only item; restore re-asserts auto, never stops it.
                 t = I(id, "共享服务", name, desc + "（默认已是自动启动，本项确保自动并立即启动；取消勾选不停止服务。）",
                     RiskLevel.Safe, OsScope.All, EffectKind.Immediate, presets);
-                t.Command = "sc.exe config " + svc + " start= auto & sc.exe start " + svc;
+                // sc start 已运行时返回 1056：吞掉退出码，是否真在运行
+                // 由 svc_auto 探针回读（Auto|Running）判定，不假失败。
+                t.Command = "sc.exe config " + svc + " start= auto & sc.exe start " + svc + " & exit /b 0";
                 t.CommandRestore = "sc.exe config " + svc + " start= auto & exit /b 0";
             }
             else
@@ -120,9 +122,15 @@ namespace WinTune
                 t = I(id, "共享服务", name, desc + "（取消勾选恢复手动启动并停止服务。）",
                     RiskLevel.Safe, OsScope.All, EffectKind.Immediate, presets,
                     D("HKLM", @"SYSTEM\CurrentControlSet\Services\" + svc, "Start", 2, defStart));
-                t.Command = "sc.exe start " + svc;
+                // 同上：手动启动但已在运行时 sc start 返回 1056，
+                // 不能因此整项失败回滚；探针回读 Auto|Running。
+                t.Command = "sc.exe start " + svc + " & exit /b 0";
                 t.CommandRestore = "sc.exe stop " + svc + " & exit /b 0";
             }
+            // 共享服务统一挂 svc_auto 探针（含带 Start 条目的手动默认
+            // 服务）：已优化 = 自动启动且正在运行，只看 Start 值会把
+            // 「自动但已停止」误报已优化、启动失败也假通过。
+            t.StateProbe = "svc_auto:" + svc;
             t.Module = "局域网共享修复";
             return t;
         }
@@ -411,12 +419,17 @@ namespace WinTune
                 "dism.exe /online /enable-feature /featurename:SMB1Protocol /all /norestart",
                 "dism.exe /online /disable-feature /featurename:SMB1Protocol /norestart"));
             // Guest auth may be enabled via Group Policy (Policies key,
-            // overrides Parameters) or be the edition default (Home/Pro:
-            // value absent = allowed; Enterprise/Education: absent =
-            // blocked). Probe decides; apply writes both locations.
-            L.Add(Probe(Lan(I("lan_guest_auth", "访问权限", "允许不安全来宾登录（无密码 NAS）", "访问无密码的 NAS/共享时报「不允许来宾访问」用这个。降低安全性。", CA, A, IM, "",
+            // overrides Parameters) or be the edition default. Since
+            // Win11 24H2 (build 26100) Pro also blocks guest logons by
+            // default, and SMB client signing is required by default on
+            // every edition -- guest sessions cannot sign, so writing
+            // AllowInsecureGuestAuth alone still cannot connect. Apply
+            // therefore also clears RequireSecuritySignature (explicit
+            // 0); restore deletes it back to the system default.
+            L.Add(Probe(Lan(I("lan_guest_auth", "访问权限", "允许不安全来宾登录（无密码 NAS）", "访问无密码的 NAS/共享时报「不允许来宾访问」用这个。Win11 24H2 起专业版默认阻止来宾登录、且默认要求 SMB 客户端签名（来宾不支持签名），本项同时允许来宾登录并关闭 SMB 签名要求，取消勾选恢复默认。降低安全性。", CA, A, IM, "",
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth", 1, 0),
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1, 0))), "lan_guest_auth"));
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1, 0),
+                D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature", 0, null))), "lan_guest_auth"));
             // Absent defaults: RestrictAnonymous=0 (shares enumerable),
             // RestrictAnonymousSAM=1, EveryoneIncludesAnonymous=0.
             // Secpol/other tools often set only SAM=0 / Everyone=1 and

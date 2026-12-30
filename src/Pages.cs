@@ -987,13 +987,32 @@ namespace WinTune
             output.Font = new Font("Consolas", 9.5f);
             content.Controls.Add(output);
 
+            // 进度条量程统一管理：DLL 注册用「个数」量程，其余任务用
+            // 0-100。每个任务开始/结束都复位到 0-100，避免先跑 DLL
+            // 注册后 SFC/DISM/VC++ 的百分比被旧上限钳制/写错量程；
+            // Value 本身再钳制一次，异常时按钮一律恢复。
+            Action resetBar100 = delegate
+            {
+                bar.Style = ProgressBarStyle.Continuous;
+                bar.Minimum = 0; bar.Maximum = 100; bar.Value = 0;
+            };
+            Action<int> setBarPct = delegate(int pct)
+            {
+                bar.Style = ProgressBarStyle.Continuous;
+                bar.Minimum = 0; bar.Maximum = 100;
+                bar.Value = Math.Max(0, Math.Min(100, pct));
+            };
+            List<Button> buttons = new List<Button>();
+            Action enableButtons = delegate
+            {
+                foreach (Button bb in buttons) bb.Enabled = true;
+            };
             string[,] jobs = new string[,] {
                 { "SFC 扫描修复", "sfc.exe /scannow" },
                 { "DISM 检查健康", "dism.exe /online /cleanup-image /checkhealth" },
                 { "DISM 扫描健康", "dism.exe /online /cleanup-image /scanhealth" },
                 { "DISM 修复映像", "dism.exe /online /cleanup-image /restorehealth" },
             };
-            List<Button> buttons = new List<Button>();
             for (int i = 0; i < jobs.GetLength(0); i++)
             {
                 string name = jobs[i, 0], cmd = jobs[i, 1];
@@ -1002,6 +1021,7 @@ namespace WinTune
                 b.Click += delegate
                 {
                     foreach (Button bb in buttons) bb.Enabled = false;
+                    resetBar100();
                     bar.Style = ProgressBarStyle.Marquee;
                     status.Text = "运行中：" + name + "（" + cmd + "）";
                     output.Text = "";
@@ -1064,8 +1084,7 @@ namespace WinTune
                                             output.ScrollToCaret();
                                             if (pct >= 0 && pct <= 100)
                                             {
-                                                bar.Style = ProgressBarStyle.Continuous;
-                                                bar.Value = pct;
+                                                setBarPct(pct);
                                                 status.Text = "运行中：" + name + " " + pct + "%";
                                             }
                                         });
@@ -1085,14 +1104,16 @@ namespace WinTune
                         {
                             BeginInvoke((MethodInvoker)delegate
                             {
-                                bar.Style = ProgressBarStyle.Continuous;
-                                // 失败不置 100：停在实际进度（无进度输出则 0）
-                                bar.Value = code == 0 ? 100 : lastPct;
-                                status.Text = result;
-                                string finalText;
-                                lock (all) finalText = all.ToString();
-                                output.Text = finalText + "\r\n" + result;
-                                foreach (Button bb in buttons) bb.Enabled = true;
+                                try
+                                {
+                                    // 失败不置 100：停在实际进度（无进度输出则 0）
+                                    setBarPct(code == 0 ? 100 : lastPct);
+                                    status.Text = result;
+                                    string finalText;
+                                    lock (all) finalText = all.ToString();
+                                    output.Text = finalText + "\r\n" + result;
+                                }
+                                finally { enableButtons(); }
                             });
                         }
                         catch { }
@@ -1127,7 +1148,7 @@ namespace WinTune
             dllHelpBtn.Click += delegate
             {
                 status.Text = "DLL 缺失修复说明";
-                bar.Style = ProgressBarStyle.Continuous; bar.Value = 0;
+                resetBar100();
                 output.Text =
                     "=== DLL 缺失修复顺序 ===\r\n\r\n" +
                     "1. 先看报错的 DLL 名字：\r\n" +
@@ -1146,12 +1167,15 @@ namespace WinTune
             vcBtn.Click += delegate
             {
                 foreach (Button bb in buttons) bb.Enabled = false;
+                resetBar100();
                 bar.Style = ProgressBarStyle.Marquee;
                 status.Text = "运行中：VC++ 运行库检测";
                 output.Text = "";
                 Logger.Log("系统修复开始 VC++ 运行库检测");
                 Thread th = new Thread(delegate()
                 {
+                  try
+                  {
                     StringBuilder sb = new StringBuilder();
                     sb.AppendLine("=== VC++ 运行库检测 ===");
                     sb.AppendLine();
@@ -1162,7 +1186,14 @@ namespace WinTune
                         string ver = null; bool installed = false;
                         try
                         {
-                            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(
+                            // x86 运行库登记在 WOW6432Node（32 位视图），
+                            // 用默认 64 位视图读 HKLM\SOFTWARE 永远读不到，
+                            // 旧版因此把已装的 x86 报成未检测到。
+                            RegistryView view = arch == "x86"
+                                ? RegistryView.Registry32 : RegistryView.Registry64;
+                            using (RegistryKey baseKey = RegistryKey.OpenBaseKey(
+                                RegistryHive.LocalMachine, view))
+                            using (RegistryKey k = baseKey.OpenSubKey(
                                 @"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\" + arch, false))
                             {
                                 if (k != null)
@@ -1240,13 +1271,35 @@ namespace WinTune
                     {
                         BeginInvoke((MethodInvoker)delegate
                         {
-                            bar.Style = ProgressBarStyle.Continuous; bar.Value = 100;
-                            status.Text = "VC++ 运行库检测完成，检测到 " + found + " 类";
-                            output.Text = text;
-                            foreach (Button bb in buttons) bb.Enabled = true;
+                            try
+                            {
+                                setBarPct(100);
+                                status.Text = "VC++ 运行库检测完成，检测到 " + found + " 类";
+                                output.Text = text;
+                            }
+                            finally { enableButtons(); }
                         });
                     }
                     catch { }
+                  }
+                  catch (Exception ex)
+                  {
+                    Logger.Log("系统修复 VC++ 运行库检测异常: " + ex.Message);
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            try
+                            {
+                                resetBar100();
+                                status.Text = "VC++ 运行库检测失败：" + ex.Message;
+                                output.Text = "检测异常：" + ex.Message;
+                            }
+                            finally { enableButtons(); }
+                        });
+                    }
+                    catch { }
+                  }
                 });
                 th.IsBackground = true; th.Start();
             };
@@ -1276,6 +1329,8 @@ namespace WinTune
                 Logger.Log("系统修复开始 重新注册系统 DLL，共 " + targets.Count + " 个");
                 Thread th = new Thread(delegate()
                 {
+                  try
+                  {
                     StringBuilder sb = new StringBuilder();
                     sb.AppendLine("=== 重新注册系统 DLL（regsvr32 /s）===");
                     sb.AppendLine("失败多为该 DLL 无 DllRegisterServer 入口或被占用，跳过即可，不代表损坏。");
@@ -1327,7 +1382,8 @@ namespace WinTune
                         {
                             BeginInvoke((MethodInvoker)delegate
                             {
-                                bar.Value = done;
+                                bar.Value = Math.Max(bar.Minimum,
+                                    Math.Min(bar.Maximum, done));
                                 status.Text = "运行中：重新注册系统 DLL " + done + " / " + targets.Count
                                     + "（成功 " + ok + "，失败 " + fail + "，跳过 " + missing + "）";
                                 output.Text = snap;
@@ -1348,15 +1404,38 @@ namespace WinTune
                     {
                         BeginInvoke((MethodInvoker)delegate
                         {
-                            bar.Value = targets.Count;
-                            status.Text = summary;
-                            output.Text = finalText;
-                            output.SelectionStart = output.Text.Length;
-                            output.ScrollToCaret();
-                            foreach (Button bb in buttons) bb.Enabled = true;
+                            try
+                            {
+                                // 结束即把量程复位回 0-100（满格），
+                                // 下一个任务不会继承 DLL 个数量程
+                                setBarPct(100);
+                                status.Text = summary;
+                                output.Text = finalText;
+                                output.SelectionStart = output.Text.Length;
+                                output.ScrollToCaret();
+                            }
+                            finally { enableButtons(); }
                         });
                     }
                     catch { }
+                  }
+                  catch (Exception ex)
+                  {
+                    Logger.Log("系统修复 重新注册系统 DLL 异常: " + ex.Message);
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            try
+                            {
+                                resetBar100();
+                                status.Text = "重新注册系统 DLL 失败：" + ex.Message;
+                            }
+                            finally { enableButtons(); }
+                        });
+                    }
+                    catch { }
+                  }
                 });
                 th.IsBackground = true; th.Start();
             };

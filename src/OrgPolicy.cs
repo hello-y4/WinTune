@@ -120,6 +120,14 @@ namespace WinTune
             @"SOFTWARE\Microsoft\DMClient",
             @"SOFTWARE\Microsoft\WorkplaceJoin",
         };
+        // Windows Update UX Settings 里的暂停/目标版本残留（更新页组织管理来源）
+        static readonly string[] UxSettingsValues = new string[]
+        {
+            "PauseUpdatesExpiryTime", "PauseFeatureUpdatesStartTime", "PauseFeatureUpdatesEndTime",
+            "PauseQualityUpdatesStartTime", "PauseQualityUpdatesEndTime", "PauseFeatureUpdateStatus",
+            "PauseQualityUpdateStatus", "BranchReadinessLevel", "TargetReleaseVersion",
+            "TargetReleaseVersionInfo",
+        };
         static readonly string[] EdgeRelRoots = new string[]
         {
             @"SOFTWARE\Policies\Microsoft\Edge",
@@ -263,9 +271,7 @@ namespace WinTune
                 + "$n='" + string.Join(",", SystemPolicyValues) + "'.Split(','); "
                 + "foreach($a in $p){ if(Bak ($a+'System')){foreach($v in $n){DelVal ($a+'System') $v}} }; "
                 // Windows Update 暂停/策略残留在 UX Settings 里也会让更新页显示组织管理
-                + "$n='PauseUpdatesExpiryTime,PauseFeatureUpdatesStartTime,PauseFeatureUpdatesEndTime,"
-                + "PauseQualityUpdatesStartTime,PauseQualityUpdatesEndTime,PauseFeatureUpdateStatus,"
-                + "PauseQualityUpdateStatus,BranchReadinessLevel,TargetReleaseVersion,TargetReleaseVersionInfo'.Split(','); "
+                + "$n='" + string.Join(",", UxSettingsValues) + "'.Split(','); "
                 + "if(Bak 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings')"
                 + "{foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' $v}}; ";
             return PsCommand(script);
@@ -354,81 +360,137 @@ namespace WinTune
             return PsCommand(script);
         }
 
-        // 残留计数（状态检测用）：0 = 已清理干净。只数存在与否，
-        // 不深挖 PolicyManager 大树（knobs 电源默认值系统会自动重建）。
-        public static int ResidualCount(string kind)
+        // ===== 残留判定统一口径 =====
+        // 状态检测（ResidualCount）、「检测残留策略」扫描（Scan）与实际
+        // 清理命令共用同一份清单与同一计数规则：
+        //  - 只数「值」，空骨架键（系统常驻/清理后自动重建的空键）不计，
+        //    免得清理干净后状态又翻回未优化、扫描却报干净；
+        //  - 清理会删的每一处都计数（含桌面用户与当前管理员两个 HKCU、
+        //    DisallowRun/RestrictRun、Windows Update UX 暂停值），
+        //    免得有残留却因计数为 0 在界面里触发不了清理；
+        //  - MDM 只数有意义的登记/策略（有效登记 ProviderID/UPN、
+        //    PolicyManager\current 除 knobs 电源默认值外的值、
+        //    WorkplaceJoin 租户信息），Enrollments 的
+        //    EnrollmentState/Type、Provisioning\SyncML 的默认 URI 表、
+        //    OMADM 日志、knobs 电源默认值都是系统骨架/默认值，不计。
+        //    清理命令仍整键删除这些根（触发时一并清掉）。
+        class HiveRef
+        {
+            public string Kind, Label;
+            public HiveRef(string kind, string label) { Kind = kind; Label = label; }
+        }
+        class CountLine
+        {
+            public string Label;
+            public int Count;
+            public CountLine(string label, int count) { Label = label; Count = count; }
+        }
+
+        // HKLM + 桌面用户 HKCU（Reg.OpenKey 的 HKCU 已映射到桌面 SID）；
+        // 提权账户与桌面用户不同时再加当前管理员 HKCU 一份，
+        // 与清理命令删的 HKCU + HKEY_USERS\<桌面SID> 两份对齐。
+        static List<HiveRef> PolicyHives()
+        {
+            List<HiveRef> list = new List<HiveRef>();
+            list.Add(new HiveRef("HKLM", "HKLM"));
+            bool split = DesktopSid().Length > 0;
+            list.Add(new HiveRef("HKCU", split ? "HKCU（桌面用户）" : "HKCU"));
+            if (split) list.Add(new HiveRef("HKCU_CURRENT", "HKCU（当前管理员）"));
+            return list;
+        }
+        static List<HiveRef> UserHives()
+        {
+            List<HiveRef> list = new List<HiveRef>();
+            bool split = DesktopSid().Length > 0;
+            list.Add(new HiveRef("HKCU", split ? "HKCU（桌面用户）" : "HKCU"));
+            if (split) list.Add(new HiveRef("HKCU_CURRENT", "HKCU（当前管理员）"));
+            return list;
+        }
+
+        static RegistryKey OpenOrgKey(string kind, string path)
+        {
+            if (kind == "HKCU_CURRENT")
+            {
+                RegistryView view = Environment.Is64BitOperatingSystem
+                    ? RegistryView.Registry64 : RegistryView.Registry32;
+                RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, view);
+                return baseKey.OpenSubKey(path, false);
+            }
+            return Reg.OpenKey(kind, path, false);
+        }
+
+        // 递归数一个键下的值个数；键不存在/空骨架键 = 0。
+        // excludeSub：跳过该名字的直接子键（如 knobs、Logger）。
+        static int CountKeyValues(string kind, string path, string excludeSub)
+        {
+            try
+            {
+                using (RegistryKey k = OpenOrgKey(kind, path))
+                {
+                    if (k == null) return 0;
+                    return CountKeyValuesRec(k, excludeSub, true);
+                }
+            }
+            catch { return 0; }
+        }
+        static int CountKeyValuesRec(RegistryKey k, string excludeSub, bool top)
+        {
+            int n = k.GetValueNames().Length;
+            foreach (string sub in k.GetSubKeyNames())
+            {
+                if (top && excludeSub != null
+                    && string.Equals(sub, excludeSub, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try
+                {
+                    using (RegistryKey sk = k.OpenSubKey(sub, false))
+                    {
+                        if (sk != null) n += CountKeyValuesRec(sk, null, false);
+                    }
+                }
+                catch { }
+            }
+            return n;
+        }
+        static int CountListedValues(string kind, string path, string[] names)
         {
             int n = 0;
             try
             {
-                if (kind == "policy")
+                using (RegistryKey k = OpenOrgKey(kind, path))
                 {
-                    foreach (string rel in PolicyRelRoots)
-                    {
-                        if (KeyExists("HKLM", rel)) n++;
-                        if (KeyExists("HKCU", rel)) n++;
-                    }
-                    foreach (string rel in PolicyHklmRoots)
-                        if (KeyExists("HKLM", rel)) n++;
-                    n += CountValues("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", ExplorerPolicyValues);
-                    n += CountValues("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", ExplorerPolicyValues);
-                    n += CountValues("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", SystemPolicyValues);
-                    n += CountValues("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\System", SystemPolicyValues);
+                    if (k == null) return 0;
+                    HashSet<string> present = new HashSet<string>(
+                        k.GetValueNames(), StringComparer.OrdinalIgnoreCase);
+                    foreach (string name in names) if (present.Contains(name)) n++;
                 }
-                else if (kind == "edge")
+            }
+            catch { }
+            return n;
+        }
+        // 有效 MDM 登记：子键带 ProviderID 或 UPN。系统自带的
+        // EnrollmentState/EnrollmentType 条目不算登记残留。
+        static int CountValidEnrollments(string kind, string path, List<string> summary)
+        {
+            int n = 0;
+            try
+            {
+                using (RegistryKey k = OpenOrgKey(kind, path))
                 {
-                    foreach (string rel in EdgeRelRoots)
+                    if (k == null) return 0;
+                    foreach (string sub in k.GetSubKeyNames())
                     {
-                        if (KeyExists("HKLM", rel)) n++;
-                        if (KeyExists("HKCU", rel)) n++;
-                    }
-                    if (KeyExists("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge")) n++;
-                    if (KeyExists("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate")) n++;
-                }
-                else if (kind == "mdm")
-                {
-                    // 有效登记（有 ProviderID/UPN）才算残留，空 Enrollments 键系统常驻
-                    using (RegistryKey k = Reg.OpenKey("HKLM", @"SOFTWARE\Microsoft\Enrollments", false))
-                    {
-                        if (k != null)
-                            foreach (string sub in k.GetSubKeyNames())
-                                using (RegistryKey sk = k.OpenSubKey(sub, false))
-                                {
-                                    if (sk == null) continue;
-                                    if (Convert.ToString(sk.GetValue("ProviderID")).Length > 0
-                                        || Convert.ToString(sk.GetValue("UPN")).Length > 0) n++;
-                                }
-                    }
-                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\Provisioning\OMADM")) n++;
-                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\Provisioning\SyncML")) n++;
-                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\EnterpriseResourceManager")) n++;
-                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\DMClient")) n++;
-                    if (KeyExists("HKLM", @"SOFTWARE\Microsoft\WorkplaceJoin")) n++;
-                    // PolicyManager 只看 current 下除 knobs 外的策略区
-                    using (RegistryKey k = Reg.OpenKey("HKLM",
-                        @"SOFTWARE\Microsoft\PolicyManager\current\device", false))
-                    {
-                        if (k != null)
-                            foreach (string sub in k.GetSubKeyNames())
-                                if (!string.Equals(sub, "knobs", StringComparison.OrdinalIgnoreCase)) n++;
-                    }
-                    using (RegistryKey k = Reg.OpenKey("HKLM",
-                        @"SOFTWARE\Microsoft\PolicyManager\current\user", false))
-                    {
-                        if (k != null) n += k.GetSubKeyNames().Length;
-                    }
-                }
-                else if (kind == "gpo")
-                {
-                    string root = Environment.GetFolderPath(Environment.SpecialFolder.System);
-                    foreach (string dir in new string[] { "GroupPolicy", "GroupPolicyUsers" })
-                    {
-                        string full = Path.Combine(root, dir);
-                        if (!Directory.Exists(full)) continue;
-                        foreach (string f in Directory.GetFiles(full, "Registry.pol",
-                            SearchOption.AllDirectories))
+                        using (RegistryKey sk = k.OpenSubKey(sub, false))
                         {
-                            try { if (new FileInfo(f).Length > 8) n++; } catch { n++; }
+                            if (sk == null) continue;
+                            string provider = Convert.ToString(sk.GetValue("ProviderID"));
+                            string upn = Convert.ToString(sk.GetValue("UPN"));
+                            if (provider.Length == 0 && upn.Length == 0) continue;
+                            n++;
+                            if (summary != null && summary.Count < 10)
+                                summary.Add("    登记 " + sub
+                                    + (provider.Length > 0 ? " ProviderID=" + provider : "")
+                                    + (upn.Length > 0 ? " UPN=" + MaskUpn(upn) : ""));
                         }
                     }
                 }
@@ -436,26 +498,134 @@ namespace WinTune
             catch { }
             return n;
         }
-        static bool KeyExists(string hive, string path)
-        {
-            try
-            {
-                using (RegistryKey k = Reg.OpenKey(hive, path, false))
-                    return k != null;
-            }
-            catch { return false; }
-        }
-        static int CountValues(string hive, string path, string[] names)
+        static int CountWorkplaceJoin()
         {
             int n = 0;
             try
             {
-                using (RegistryKey k = Reg.OpenKey(hive, path, false))
+                using (RegistryKey k = Reg.OpenKey("HKLM",
+                    @"SOFTWARE\Microsoft\WorkplaceJoin\JoinInfo", false))
                 {
                     if (k == null) return 0;
-                    HashSet<string> present = new HashSet<string>(
-                        k.GetValueNames(), StringComparer.OrdinalIgnoreCase);
-                    foreach (string name in names) if (present.Contains(name)) n++;
+                    foreach (string sub in k.GetSubKeyNames())
+                        using (RegistryKey sk = k.OpenSubKey(sub, false))
+                        {
+                            if (sk == null) continue;
+                            if (Convert.ToString(sk.GetValue("TenantId")).Length > 0
+                                || Convert.ToString(sk.GetValue("UserEmail")).Length > 0) n++;
+                        }
+                }
+            }
+            catch { }
+            return n;
+        }
+        static List<CountLine> MdmBreakdown(List<string> enrollSummary)
+        {
+            List<CountLine> lines = new List<CountLine>();
+            int enroll = CountValidEnrollments("HKLM",
+                @"SOFTWARE\Microsoft\Enrollments", enrollSummary);
+            foreach (HiveRef h in UserHives())
+                enroll += CountValidEnrollments(h.Kind,
+                    @"Software\Microsoft\Enrollments", enrollSummary);
+            lines.Add(new CountLine("有效 MDM 登记（ProviderID/UPN）", enroll));
+            lines.Add(new CountLine(@"PolicyManager\current\device 策略值（除 knobs 电源默认值）",
+                CountKeyValues("HKLM", @"SOFTWARE\Microsoft\PolicyManager\current\device", "knobs")));
+            lines.Add(new CountLine(@"PolicyManager\current\user 策略值",
+                CountKeyValues("HKLM", @"SOFTWARE\Microsoft\PolicyManager\current\user", null)));
+            lines.Add(new CountLine("WorkplaceJoin 租户登记", CountWorkplaceJoin()));
+            return lines;
+        }
+        static List<string> GpoPolFiles()
+        {
+            List<string> files = new List<string>();
+            try
+            {
+                string sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                foreach (string dir in new string[] {
+                    Path.Combine(sysRoot, @"System32\GroupPolicy"),
+                    Path.Combine(sysRoot, @"System32\GroupPolicyUsers") })
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (string f in Directory.GetFiles(dir, "Registry.pol",
+                        SearchOption.AllDirectories))
+                    {
+                        try { if (new FileInfo(f).Length > 8) files.Add(f); }
+                        catch { files.Add(f); }
+                    }
+                }
+            }
+            catch { }
+            return files;
+        }
+
+        static readonly object ResidualGate = new object();
+        static readonly Dictionary<string, int> ResidualCache = new Dictionary<string, int>();
+        static readonly Dictionary<string, DateTime> ResidualCacheAt = new Dictionary<string, DateTime>();
+        public static void InvalidateCache()
+        {
+            lock (ResidualGate) { ResidualCache.Clear(); ResidualCacheAt.Clear(); }
+        }
+
+        // 残留计数（状态检测用）：0 = 已清理干净。口径见上方统一规则；
+        // 5 秒缓存防列表刷新反复递归数注册表，命令执行后由
+        // CmdState.Invalidate 清掉，回读验证读最新值。
+        public static int ResidualCount(string kind)
+        {
+            lock (ResidualGate)
+            {
+                int cached; DateTime at;
+                if (ResidualCache.TryGetValue(kind, out cached)
+                    && ResidualCacheAt.TryGetValue(kind, out at)
+                    && (DateTime.Now - at).TotalSeconds < 5)
+                    return cached;
+                int n = ResidualCountFresh(kind);
+                ResidualCache[kind] = n;
+                ResidualCacheAt[kind] = DateTime.Now;
+                return n;
+            }
+        }
+        static int ResidualCountFresh(string kind)
+        {
+            int n = 0;
+            try
+            {
+                if (kind == "policy")
+                {
+                    foreach (HiveRef h in PolicyHives())
+                    {
+                        foreach (string rel in PolicyRelRoots)
+                            n += CountKeyValues(h.Kind, rel, null);
+                        n += CountListedValues(h.Kind,
+                            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+                            ExplorerPolicyValues);
+                        n += CountListedValues(h.Kind,
+                            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                            SystemPolicyValues);
+                        foreach (string sub in new string[] { "DisallowRun", "RestrictRun" })
+                            n += CountKeyValues(h.Kind,
+                                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\" + sub,
+                                null);
+                    }
+                    foreach (string rel in PolicyHklmRoots)
+                        n += CountKeyValues("HKLM", rel, null);
+                    n += CountListedValues("HKLM",
+                        @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", UxSettingsValues);
+                }
+                else if (kind == "edge")
+                {
+                    foreach (HiveRef h in PolicyHives())
+                        foreach (string rel in EdgeRelRoots)
+                            n += CountKeyValues(h.Kind, rel, null);
+                    n += CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", null);
+                    n += CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", null);
+                }
+                else if (kind == "mdm")
+                {
+                    foreach (CountLine line in MdmBreakdown(null)) n += line.Count;
+                }
+                else if (kind == "gpo")
+                {
+                    n = GpoPolFiles().Count;
                 }
             }
             catch { }
@@ -498,7 +668,7 @@ namespace WinTune
             int count = 0;
             try
             {
-                using (RegistryKey k = Reg.OpenKey(hive, path, false))
+                using (RegistryKey k = OpenOrgKey(hive, path))
                 {
                     if (k == null) return 0;
                     int quota = maxLines;
@@ -547,12 +717,12 @@ namespace WinTune
             return count;
         }
 
-        static int ScanValues(StringBuilder sb, string hive, string path, string[] names)
+        static int ScanValues(StringBuilder sb, string hive, string path, string[] names, string display)
         {
             int count = 0;
             try
             {
-                using (RegistryKey k = Reg.OpenKey(hive, path, false))
+                using (RegistryKey k = OpenOrgKey(hive, path))
                 {
                     if (k == null) return 0;
                     foreach (string name in names)
@@ -565,7 +735,7 @@ namespace WinTune
                                 && !scanSeen.Add(hive + "\\" + path + "\\" + name))
                                 continue;
                             count++;
-                            sb.AppendLine("  " + hive + "\\" + path + "  " + name
+                            sb.AppendLine("  " + display + "\\" + path + "  " + name
                                 + " = " + FormatValue(v));
                         }
                     }
@@ -582,24 +752,18 @@ namespace WinTune
             subKeys = 0;
             try
             {
-                using (RegistryKey k = Reg.OpenKey(hive, path, false))
+                using (RegistryKey k = OpenOrgKey(hive, path))
                 {
                     if (k == null) return 0;
-                    return CountKeyRec(k, hive + "\\" + path, ref subKeys);
+                    return CountKeyRec(k, ref subKeys);
                 }
             }
             catch { return 0; }
         }
 
-        static int CountKeyRec(RegistryKey k, string keyPath, ref int subKeys)
+        static int CountKeyRec(RegistryKey k, ref int subKeys)
         {
-            int count = 0;
-            foreach (string name in k.GetValueNames())
-            {
-                if (scanSeen != null && !scanSeen.Add(keyPath + "\\" + name))
-                    continue;
-                count++;
-            }
+            int count = k.GetValueNames().Length;
             foreach (string sub in k.GetSubKeyNames())
             {
                 subKeys++;
@@ -607,8 +771,7 @@ namespace WinTune
                 {
                     using (RegistryKey sk = k.OpenSubKey(sub, false))
                     {
-                        if (sk != null)
-                            count += CountKeyRec(sk, keyPath + "\\" + sub, ref subKeys);
+                        if (sk != null) count += CountKeyRec(sk, ref subKeys);
                     }
                 }
                 catch { }
@@ -618,6 +781,7 @@ namespace WinTune
 
         public static string Scan()
         {
+            InvalidateCache();
             scanSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== 残留策略检测 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===");
@@ -704,10 +868,18 @@ namespace WinTune
             if (enrollCount == 0) sb.AppendLine("  MDM 登记: 未检测到有效登记");
             sb.AppendLine();
 
-            int total = 0;
+            // 以下各节计数与状态检测 ResidualCount 完全同口径：
+            // 只数有意义的值，空骨架键/系统默认值不计；列举仅供对照，
+            // 每根封顶列几条，计数不依赖列举条数。
+            int policyCount = ResidualCount("policy");
+            int edgeCount = ResidualCount("edge");
+            int mdmCount = ResidualCount("mdm");
+            int polCount = ResidualCount("gpo");
+            int total = policyCount + edgeCount + mdmCount;
 
-            // 开始菜单相关：个性化>开始 提示的直接来源
-            sb.AppendLine("[开始菜单相关策略（个性化>开始 页）]");
+            // 开始菜单相关：个性化>开始 提示的直接来源（下面两节的子集，
+            // 单列方便对照，不重复计入总数）
+            sb.AppendLine("[开始菜单相关策略（个性化>开始 页，下方残留的子集）]");
             int startCount = 0;
             string[] startPaths = new string[]
             {
@@ -715,10 +887,8 @@ namespace WinTune
                 @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
             };
             foreach (string p in startPaths)
-            {
-                startCount += ScanValues(sb, "HKLM", p, StartValues);
-                startCount += ScanValues(sb, "HKCU", p, StartValues);
-            }
+                foreach (HiveRef h in PolicyHives())
+                    startCount += ScanValues(sb, h.Kind, p, StartValues, h.Label);
             int omitted = 0;
             startCount += ScanKey(sb, "HKLM",
                 @"SOFTWARE\Microsoft\PolicyManager\current\device\Start",
@@ -727,43 +897,34 @@ namespace WinTune
                 @"SOFTWARE\Microsoft\PolicyManager\current\user\Start",
                 @"HKLM\SOFTWARE\Microsoft\PolicyManager\current\user\Start", 20, ref omitted);
             if (startCount == 0) sb.AppendLine("  无");
-            total += startCount;
             sb.AppendLine();
 
-            // 整键策略根
-            sb.AppendLine("[组策略键残留（HKLM/HKCU Policies 等）]");
-            int policyCount = 0;
+            // 组策略残留（与「清理组策略」项同清单：策略根 + 限制值 +
+            // DisallowRun/RestrictRun + 更新 UX 暂停值，含两个 HKCU）
+            sb.AppendLine("[组策略残留 " + policyCount + " 个值]");
             omitted = 0;
-            foreach (string rel in PolicyRelRoots)
+            foreach (HiveRef h in PolicyHives())
             {
-                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
-                policyCount += ScanKey(sb, "HKCU", rel, "HKCU\\" + rel, 5, ref omitted);
+                foreach (string rel in PolicyRelRoots)
+                    ScanKey(sb, h.Kind, rel, h.Label + "\\" + rel, 5, ref omitted);
+                ScanValues(sb, h.Kind,
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+                    ExplorerPolicyValues, h.Label);
+                ScanValues(sb, h.Kind,
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                    SystemPolicyValues, h.Label);
+                foreach (string sub in new string[] { "DisallowRun", "RestrictRun" })
+                {
+                    string rel = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\" + sub;
+                    ScanKey(sb, h.Kind, rel, h.Label + "\\" + rel, 5, ref omitted);
+                }
             }
             foreach (string rel in PolicyHklmRoots)
-                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
-            foreach (string rel in EdgeRelRoots)
-            {
-                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
-                policyCount += ScanKey(sb, "HKCU", rel, "HKCU\\" + rel, 5, ref omitted);
-            }
-            // CurrentVersion\Policies 只列清理清单内的限制值（不误报 UAC 默认值）
-            policyCount += ScanValues(sb, "HKLM",
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", ExplorerPolicyValues);
-            policyCount += ScanValues(sb, "HKCU",
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", ExplorerPolicyValues);
-            policyCount += ScanValues(sb, "HKLM",
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", SystemPolicyValues);
-            policyCount += ScanValues(sb, "HKCU",
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", SystemPolicyValues);
-            // DisallowRun/RestrictRun 是 Explorer 下的子键（编号值=程序名），整键清理
-            foreach (string sub in new string[] { "DisallowRun", "RestrictRun" })
-            {
-                string rel = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\" + sub;
-                policyCount += ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
-                policyCount += ScanKey(sb, "HKCU", rel, "HKCU\\" + rel, 5, ref omitted);
-            }
+                ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
+            ScanValues(sb, "HKLM", @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings",
+                UxSettingsValues, "HKLM");
             if (omitted > 0) sb.AppendLine("  …另有 " + omitted + " 个值未列出");
-            if (policyCount == 0) sb.AppendLine("  无");
+            if (policyCount == 0) sb.AppendLine("  无（空骨架键不计）");
             // WindowsSelfHost 明示：预览体验通道设置，不属组织策略，清理不删、不计数
             try
             {
@@ -774,102 +935,52 @@ namespace WinTune
                 }
             }
             catch { }
-            total += policyCount;
             sb.AppendLine();
 
-            // MDM 残留：只汇总计数不逐条列举（PolicyManager 可达 2 万值）。
-            // current\device\knobs 是电源策略默认值，系统会自动重建，
-            // 单列说明且不计入残留总数，免得清理后仍报上万「残留」。
-            sb.AppendLine("[MDM / 组织登记残留（汇总计数）]");
-            int mdmCount = 0;
+            // Edge 策略（与「清理 Edge 策略」项同清单）
+            sb.AppendLine("[Edge 策略残留 " + edgeCount + " 个值]");
+            omitted = 0;
+            foreach (HiveRef h in PolicyHives())
+                foreach (string rel in EdgeRelRoots)
+                    ScanKey(sb, h.Kind, rel, h.Label + "\\" + rel, 5, ref omitted);
+            ScanKey(sb, "HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge",
+                @"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", 5, ref omitted);
+            ScanKey(sb, "HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate",
+                @"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", 5, ref omitted);
+            if (omitted > 0) sb.AppendLine("  …另有 " + omitted + " 个值未列出");
+            if (edgeCount == 0) sb.AppendLine("  无（空骨架键不计）");
+            sb.AppendLine();
+
+            // MDM 残留：只数有效登记与 PolicyManager 策略值；
+            // Enrollments 系统条目、SyncML 默认 URI 表、knobs 电源
+            // 默认值等骨架/默认值不计（清理触发时仍整键删除）。
+            sb.AppendLine("[MDM / 组织登记残留 " + mdmCount + " 处]");
+            List<string> enrollSummary = new List<string>();
+            foreach (CountLine line in MdmBreakdown(enrollSummary))
+                sb.AppendLine("  " + line.Label + "：" + line.Count);
+            foreach (string line in enrollSummary) sb.AppendLine(line);
             int knobsSub = 0;
             int knobsCount = CountKey("HKLM",
                 @"SOFTWARE\Microsoft\PolicyManager\current\device\knobs", out knobsSub);
-            foreach (string rel in MdmHklmRoots)
-            {
-                int subKeys;
-                int c = CountKey("HKLM", rel, out subKeys);
-                if (c > 0 || subKeys > 0)
-                    sb.AppendLine("  HKLM\\" + rel + "：" + c + " 个值，" + subKeys + " 个子键");
-                mdmCount += c;
-                // Enrollments 列出登记条目摘要（最多 10 条），便于判断来源
-                if (rel == @"SOFTWARE\Microsoft\Enrollments")
-                {
-                    try
-                    {
-                        using (RegistryKey k = Reg.OpenKey("HKLM", rel, false))
-                        {
-                            if (k != null)
-                            {
-                                int shown = 0;
-                                foreach (string sub in k.GetSubKeyNames())
-                                {
-                                    if (shown >= 10) break;
-                                    using (RegistryKey sk = k.OpenSubKey(sub, false))
-                                    {
-                                        if (sk == null) continue;
-                                        string state = Convert.ToString(sk.GetValue("EnrollmentState"));
-                                        string type = Convert.ToString(sk.GetValue("EnrollmentType"));
-                                        string provider = Convert.ToString(sk.GetValue("ProviderID"));
-                                        string upn = Convert.ToString(sk.GetValue("UPN"));
-                                        if (state.Length == 0 && type.Length == 0
-                                            && provider.Length == 0 && upn.Length == 0) continue;
-                                        shown++;
-                                        sb.AppendLine("    登记 " + sub
-                                            + (state.Length > 0 ? " EnrollmentState=" + state : "")
-                                            + (type.Length > 0 ? " EnrollmentType=" + type : "")
-                                            + (provider.Length > 0 ? " ProviderID=" + provider : "")
-                                            + (upn.Length > 0 ? " UPN=" + MaskUpn(upn) : ""));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-                }
-            }
-            {
-                int subKeys;
-                int c = CountKey("HKCU", @"Software\Microsoft\Enrollments", out subKeys);
-                if (c > 0 || subKeys > 0)
-                    sb.AppendLine(@"  HKCU\Software\Microsoft\Enrollments：" + c
-                        + " 个值，" + subKeys + " 个子键");
-                mdmCount += c;
-            }
             if (knobsCount > 0)
                 sb.AppendLine(@"  （PolicyManager\current\device\knobs 另有 " + knobsCount
                     + " 个电源策略默认值，系统会自动重建，不计入残留）");
-            if (mdmCount == 0) sb.AppendLine("  无");
-            total += mdmCount;
+            if (mdmCount == 0)
+                sb.AppendLine("  无有效登记/策略残留（系统骨架键与默认值不计）");
             sb.AppendLine();
 
-            // 本地组策略文件
-            sb.AppendLine("[本地组策略文件 Registry.pol]");
-            int polCount = 0;
-            try
+            // 本地组策略文件（与状态检测同口径：>8 字节的 Registry.pol）
+            sb.AppendLine("[本地组策略文件 Registry.pol " + polCount + " 个]");
+            foreach (string f in GpoPolFiles())
             {
-                string sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-                string[] dirs = new string[]
+                try
                 {
-                    Path.Combine(sysRoot, @"System32\GroupPolicy"),
-                    Path.Combine(sysRoot, @"System32\GroupPolicyUsers"),
-                };
-                foreach (string dir in dirs)
-                {
-                    if (!Directory.Exists(dir)) continue;
-                    foreach (string f in Directory.GetFiles(dir, "Registry.pol",
-                        SearchOption.AllDirectories))
-                    {
-                        FileInfo fi = new FileInfo(f);
-                        // 空文件或仅 8 字节文件头（PReg+版本）没有策略条目，不误报
-                        if (fi.Length <= 8) continue;
-                        polCount++;
-                        sb.AppendLine("  " + f + "（" + fi.Length + " 字节，"
-                            + fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm") + "）");
-                    }
+                    FileInfo fi = new FileInfo(f);
+                    sb.AppendLine("  " + f + "（" + fi.Length + " 字节，"
+                        + fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm") + "）");
                 }
+                catch { sb.AppendLine("  " + f); }
             }
-            catch (Exception ex) { sb.AppendLine("  读取失败: " + ex.Message); }
             if (polCount == 0) sb.AppendLine("  无（或为空/仅文件头）");
             sb.AppendLine();
 
@@ -882,9 +993,9 @@ namespace WinTune
             }
             else
             {
-                sb.AppendLine("共检测到策略值 " + total + " 个（开始菜单相关 " + startCount
-                    + "、组策略键 " + policyCount + "、MDM 残留 " + mdmCount
-                    + "；各节重叠值只计一次），本地组策略文件 " + polCount + " 个。");
+                sb.AppendLine("共检测到残留 " + total + " 处（组策略 " + policyCount
+                    + "、Edge 策略 " + edgeCount + "、MDM 登记/策略 " + mdmCount
+                    + "），本地组策略文件 " + polCount + " 个。");
                 sb.AppendLine("处理：全部勾选本页清理项后点「应用」（含本地组策略文件与刷新组策略），");
                 sb.AppendLine("完成后注销或重启，再点本检测复查；仍有残留把本结果复制出来对照。");
                 if (domainJoined || cloudJoin > 0 || enrollCount > 0)

@@ -1089,6 +1089,7 @@ namespace WinTune
         public static void Invalidate()
         {
             lock (Gate) { Cache.Clear(); CacheAt.Clear(); }
+            OrgPolicy.InvalidateCache();
         }
 
         static string Cached(string key, int ttlSec, Func<string> fetch)
@@ -1208,6 +1209,7 @@ namespace WinTune
                         return "自定义";
                     }
                 case "lan_guest_auth": return GuestAuthState();
+                case "smb_signing_on": return SmbSigningState();
                 case "lan_anonymous": return AnonymousState();
                 case "lan_blank_password": return BlankPasswordState();
                 case "org_policy": return OrgPolicy.ResidualCount("policy") == 0 ? "已优化" : "默认";
@@ -1233,12 +1235,13 @@ namespace WinTune
                 case "net_congestion": return "congestionprovider (internet) = " + Show(CongestionProvider());
                 case "feature": return p[1] + " 功能状态 = " + Show(FeatureInstallState(p[1]));
                 case "fwgroup": return "规则组已启用 " + Show(FwGroupCounts(p[1])) + " 条";
-                case "lan_guest_auth": return "AllowInsecureGuestAuth 策略键=" + Show(RegVal(@"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth")) + "，Parameters=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth")) + "（不存在按版本默认）";
+                case "lan_guest_auth": return "AllowInsecureGuestAuth 策略键=" + Show(RegVal(@"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth")) + "，Parameters=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth")) + "，RequireSecuritySignature=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature")) + "（不存在按版本默认：24H2+ 专业版默认阻止来宾、全部版本默认要求 SMB 签名，来宾不支持签名）";
+                case "smb_signing_on": return "RequireSecuritySignature=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature")) + "（不存在时 24H2+ 默认要求签名，旧版本默认不要求）";
                 case "lan_anonymous": return "RestrictAnonymous=" + Show(RegVal(LSA, "restrictanonymous")) + "，RestrictAnonymousSAM=" + Show(RegVal(LSA, "restrictanonymoussam")) + "，EveryoneIncludesAnonymous=" + Show(RegVal(LSA, "everyoneincludesanonymous")) + "（不存在=0/1/0）";
                 case "lan_blank_password": return "LimitBlankPasswordUse=" + Show(RegVal(LSA, "LimitBlankPasswordUse")) + "，ForceGuest=" + Show(RegVal(LSA, "ForceGuest")) + "（不存在=1/0）";
-                case "org_policy": return "残留策略根/限制值 " + OrgPolicy.ResidualCount("policy") + " 处";
-                case "org_edge": return "残留 Edge 策略键 " + OrgPolicy.ResidualCount("edge") + " 处";
-                case "org_mdm": return "残留 MDM 登记/键 " + OrgPolicy.ResidualCount("mdm") + " 处";
+                case "org_policy": return "残留组策略值 " + OrgPolicy.ResidualCount("policy") + " 个（空骨架键不计）";
+                case "org_edge": return "残留 Edge 策略值 " + OrgPolicy.ResidualCount("edge") + " 个（空骨架键不计）";
+                case "org_mdm": return "残留 MDM 有效登记/策略 " + OrgPolicy.ResidualCount("mdm") + " 处（系统骨架/默认值不计）";
                 case "org_gpo": return "Registry.pol 文件 " + OrgPolicy.ResidualCount("gpo") + " 个";
                 default:
                     string s = ProbeState(probe);
@@ -1585,28 +1588,72 @@ namespace WinTune
             return int.TryParse(v.Trim(), out n) ? (int?)n : null;
         }
 
+        // Win11 24H2 = build 26100: Pro joins Enterprise/Education in
+        // blocking insecure guest logons by default, and SMB client
+        // signing is required by default on every edition. Guest
+        // sessions cannot sign, so signing alone blocks guest access
+        // even when AllowInsecureGuestAuth=1.
+        static bool Is24H2OrLater()
+        {
+            return Reg.Sys != null && Reg.Sys.Build >= 26100;
+        }
+        // true = signing required (explicit 1, or absent on 24H2+);
+        // false = not required (explicit 0, or absent before 24H2);
+        // null = unparsable value.
+        static bool? SmbSigningRequired()
+        {
+            string v = RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters",
+                "RequireSecuritySignature");
+            if (v == null) return Is24H2OrLater();
+            int n;
+            if (!int.TryParse(v.Trim(), out n)) return null;
+            if (n == 1) return true;
+            if (n == 0) return false;
+            return null;
+        }
+        static string SmbSigningState()
+        {
+            bool? required = SmbSigningRequired();
+            if (required == null) return "自定义";
+            return required.Value ? "已优化" : "默认";
+        }
+
         // Insecure guest logons: policy key overrides Parameters.
-        // Both absent: Home/Pro allow by default, Enterprise/
-        // Education/Pro-for-Workstations block by default.
+        // Both absent: Home allows by default; Enterprise/Education/
+        // Pro-for-Workstations block; Pro blocks since 24H2.
+        // Optimized only when guest is allowed AND signing is not
+        // required; guest allowed but signing required = 自定义
+        // (checking + applying clears the signing requirement).
         static string GuestAuthState()
         {
             string pol = RegVal(@"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth");
             string par = RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth");
             string v = pol ?? par;
+            bool guestAllowed;
             if (v != null)
             {
                 int n;
                 if (!int.TryParse(v.Trim(), out n)) return "自定义";
-                if (n == 1) return "已优化";
-                if (n == 0) return "默认";
-                return "自定义";
+                if (n == 1) guestAllowed = true;
+                else if (n == 0) guestAllowed = false;
+                else return "自定义";
             }
-            string ed = (Reg.Sys != null ? Reg.Sys.Edition : "") ?? "";
-            bool blockedByDefault = ed.IndexOf("Enterprise", StringComparison.OrdinalIgnoreCase) >= 0
-                || ed.IndexOf("Education", StringComparison.OrdinalIgnoreCase) >= 0
-                || ed.IndexOf("ProfessionalWorkstation", StringComparison.OrdinalIgnoreCase) >= 0
-                || ed.IndexOf("Server", StringComparison.OrdinalIgnoreCase) >= 0;
-            return blockedByDefault ? "默认" : "已优化";
+            else
+            {
+                string ed = (Reg.Sys != null ? Reg.Sys.Edition : "") ?? "";
+                bool blockedByDefault = ed.IndexOf("Enterprise", StringComparison.OrdinalIgnoreCase) >= 0
+                    || ed.IndexOf("Education", StringComparison.OrdinalIgnoreCase) >= 0
+                    || ed.IndexOf("ProfessionalWorkstation", StringComparison.OrdinalIgnoreCase) >= 0
+                    || ed.IndexOf("Server", StringComparison.OrdinalIgnoreCase) >= 0
+                    || (Is24H2OrLater()
+                        && ed.IndexOf("Professional", StringComparison.OrdinalIgnoreCase) >= 0);
+                guestAllowed = !blockedByDefault;
+            }
+            bool? signing = SmbSigningRequired();
+            if (signing == null) return "自定义";
+            if (guestAllowed && !signing.Value) return "已优化";
+            if (guestAllowed && signing.Value) return "自定义";
+            return "默认";
         }
 
         // Anonymous access, effective values (absent = 0/1/0):
@@ -1918,7 +1965,14 @@ namespace WinTune
                 // DNS 恢复自动后 DHCP 也可能下发同一 DNS。
                 bool sameCmd = string.Equals(t.Command, t.CommandRestore,
                     StringComparison.OrdinalIgnoreCase);
+                // 共享服务（svc_auto）取消勾选只重申自动启动、不停止
+                // 服务，恢复后仍是 Auto|Running=已优化 属预期，旧逻辑
+                // 因此必报回读失败并回滚。svc_stop 类「改为手动」取消
+                // 后服务可能空闲自停（BITS/wuauserv 等），仍显示已优化
+                // 同样属预期。两者以启动类型已恢复为准，不判失败。
                 if (probed == "默认" || sameCmd
+                    || t.StateProbe.StartsWith("svc_auto:")
+                    || t.StateProbe.StartsWith("svc_stop:")
                     || t.StateProbe.StartsWith("net_congestion") || t.StateProbe.StartsWith("dns:"))
                 { detail = "回读校验通过" + suffix; return true; }
                 detail = "回读状态为「" + probed + "」，与预期不符" + suffix;
