@@ -1080,7 +1080,8 @@ namespace WinTune
     // ===== 网络诊断 / 网速测试（网络优化页按钮，后台采集）=====
     // 内网：网关延迟、DNS 服务器、局域网已知设备连通（ARP 表内主机，
     // 不做网段扫描）；外网：公网延迟/丢包、DNS 解析、出口 IP；
-    // 测速：Cloudflare 公开测速接口下载/上传，限时采样算速率。
+    // 测速：外网可选地区节点（Cloudflare 就近 / LibreSpeed 公开节点）
+    // + 单线/多线；内网填对端 IP、对端开 WinTune 服务端测 TCP 吞吐。
     // 全部结果进日志；无网络时明确提示离线，不假装测出数值。
     public static class NetDiag
     {
@@ -1339,103 +1340,648 @@ namespace WinTune
             return ip != null && IPAddress.TryParse(ip, out parsed) ? ip : null;
         }
 
-        // 下载/上传测速：Cloudflare 公开接口，限时采样（下载最多 25MB/
-        // 15 秒，上传最多 10MB/10 秒，先到为准），按实际字节/耗时算速率。
+        // ===== 外网测速节点（地区可选，下载/上传都支持）=====
+        // 节点来源（2026-12-30 核对）：Cloudflare 公开测速接口（anycast
+        // 就近）；其余为 LibreSpeed.org 公开后端列表
+        // （librespeed.org/backend-servers/servers.json）中的志愿节点，
+        // 下载 garbage.php、上传 empty.php。该列表当前无国内/香港节点，
+        // 故不提供假冒的国内/香港节点；志愿节点带宽与可用性会变化，
+        // 测不通时换节点或用自动就近。Ookla/Fast 节点条款不允许
+        // 第三方客户端，未接入。
+        public class SpeedNode
+        {
+            public string Name, DownloadUrl, UploadUrl;
+            public SpeedNode(string name, string down, string up)
+            { Name = name; DownloadUrl = down; UploadUrl = up; }
+            public override string ToString() { return Name; }
+            public string Host
+            {
+                get
+                {
+                    try { return new Uri(DownloadUrl).Host; }
+                    catch { return ""; }
+                }
+            }
+        }
+
+        public static readonly SpeedNode[] SpeedNodes = new SpeedNode[]
+        {
+            new SpeedNode("自动就近（Cloudflare）",
+                "https://speed.cloudflare.com/__down?bytes=250000000",
+                "https://speed.cloudflare.com/__up"),
+            new SpeedNode("日本 · 东京（LibreSpeed）",
+                "https://librespeed.a573.net/backend/garbage.php?ckSize=250",
+                "https://librespeed.a573.net/backend/empty.php"),
+            new SpeedNode("美国 · 洛杉矶（LibreSpeed）",
+                "https://la.speedtest.clouvider.net/backend/garbage.php?ckSize=250",
+                "https://la.speedtest.clouvider.net/backend/empty.php"),
+            new SpeedNode("美国 · 纽约（LibreSpeed）",
+                "https://nyc.speedtest.clouvider.net/backend/garbage.php?ckSize=250",
+                "https://nyc.speedtest.clouvider.net/backend/empty.php"),
+            new SpeedNode("美国 · 芝加哥（LibreSpeed）",
+                "https://chispeed.sharktech.net/backend/garbage.php?ckSize=250",
+                "https://chispeed.sharktech.net/backend/empty.php"),
+            new SpeedNode("德国 · 法兰克福（LibreSpeed）",
+                "https://fra.speedtest.clouvider.net/backend/garbage.php?ckSize=250",
+                "https://fra.speedtest.clouvider.net/backend/empty.php"),
+            new SpeedNode("荷兰 · 阿姆斯特丹（LibreSpeed）",
+                "https://ams.speedtest.clouvider.net/backend/garbage.php?ckSize=250",
+                "https://ams.speedtest.clouvider.net/backend/empty.php"),
+            new SpeedNode("英国 · 伦敦（LibreSpeed）",
+                "https://lon.speedtest.clouvider.net/backend/garbage.php?ckSize=250",
+                "https://lon.speedtest.clouvider.net/backend/empty.php"),
+        };
+
+        // 兼容旧调用：自动就近 + 单线。
         public static string SpeedTest()
         {
+            return SpeedTest(0, 1);
+        }
+
+        // 外网测速：可选节点（地区）+ 单线/多线（1/4/8 线程）。
+        // 每方向限时 10 秒采样（跳过首秒爬升），另设总流量上限，
+        // 千兆宽带一次约耗几百 MB 流量。
+        public static string SpeedTest(int nodeIndex, int threads)
+        {
+            if (nodeIndex < 0 || nodeIndex >= SpeedNodes.Length) nodeIndex = 0;
+            threads = ClampThreads(threads);
+            SpeedNode node = SpeedNodes[nodeIndex];
             StringBuilder sb = new StringBuilder();
-            sb.AppendLine("=== 网速测试 " + Now() + " ===");
-            sb.AppendLine("测速节点：Cloudflare（speed.cloudflare.com），结果受节点距离/代理影响，");
-            sb.AppendLine("与宽带标称速率对比时请关代理、插网线再测。");
+            sb.AppendLine("=== 外网测速 " + Now() + " ===");
+            sb.AppendLine("节点：" + node.Name + "（" + node.Host + "）");
+            sb.AppendLine("方式：" + (threads == 1 ? "单线（1 线程）"
+                : "多线（" + threads + " 线程）")
+                + "；每方向限时 10 秒，跳过首秒爬升后采样。");
+            sb.AppendLine("结果受节点距离/节点带宽/代理影响；与宽带标称对比请选自动就近、关代理、插网线。");
             sb.AppendLine();
+            string latency = TcpLatency(node.Host, 443);
+            sb.AppendLine(latency == null
+                ? "△ 节点 TCP 连接延迟测不到（443 不通或被拦截）"
+                : "✓ 节点 TCP 连接延迟：" + latency);
             double downMbps, upMbps;
-            string downErr = DownloadTest(out downMbps);
+            string downDetail, upDetail;
+            string downErr = MultiDownload(node.DownloadUrl, threads,
+                out downMbps, out downDetail);
             sb.AppendLine(downErr != null
                 ? "✗ 下载测速失败：" + downErr
                 : "✓ 下载速度：" + downMbps.ToString("0.0") + " Mbps（约 "
-                    + (downMbps / 8).ToString("0.0") + " MB/s）");
-            string upErr = UploadTest(out upMbps);
+                    + (downMbps / 8).ToString("0.0") + " MB/s）" + downDetail);
+            string upErr = MultiUpload(node.UploadUrl, threads,
+                out upMbps, out upDetail);
             sb.AppendLine(upErr != null
                 ? "✗ 上传测速失败：" + upErr
                 : "✓ 上传速度：" + upMbps.ToString("0.0") + " Mbps（约 "
-                    + (upMbps / 8).ToString("0.0") + " MB/s）");
+                    + (upMbps / 8).ToString("0.0") + " MB/s）" + upDetail);
             if (downErr != null && upErr != null)
-                sb.AppendLine("\n下载上传都失败：当前可能离线，或测速接口被代理/防火墙拦截。先跑外网诊断。");
+                sb.AppendLine("\n下载上传都失败：当前可能离线，或该节点不可用/被代理拦截。换节点或先跑外网诊断。");
             string text = sb.ToString();
-            Logger.Log("网速测试完成\n" + text);
+            Logger.Log("外网测速完成\n" + text);
             return text;
         }
 
-        static string DownloadTest(out double mbps)
+        static int ClampThreads(int threads)
         {
-            mbps = 0;
-            try
-            {
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(
-                    "https://speed.cloudflare.com/__down?bytes=25000000");
-                req.Timeout = 10000;
-                req.ReadWriteTimeout = 15000;
-                req.UserAgent = "WinTune";
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (Stream stream = resp.GetResponseStream())
-                {
-                    byte[] buf = new byte[65536];
-                    long total = 0;
-                    System.Diagnostics.Stopwatch sw =
-                        System.Diagnostics.Stopwatch.StartNew();
-                    int n;
-                    while ((n = stream.Read(buf, 0, buf.Length)) > 0)
-                    {
-                        total += n;
-                        if (sw.ElapsedMilliseconds >= 15000) break;
-                    }
-                    sw.Stop();
-                    if (total < 100000 || sw.ElapsedMilliseconds < 200)
-                        return "数据量太小，无法测速（连接可能被中断）";
-                    mbps = total * 8.0 / (sw.ElapsedMilliseconds / 1000.0) / 1000000.0;
-                    return null;
-                }
-            }
-            catch (Exception ex) { return ex.Message; }
+            if (threads <= 1) return 1;
+            if (threads <= 4) return 4;
+            return 8;
         }
 
-        static string UploadTest(out double mbps)
+        // TCP 连接计时（3 次取平均），失败返回 null。
+        static string TcpLatency(string host, int port)
         {
-            mbps = 0;
-            try
+            if (string.IsNullOrEmpty(host)) return null;
+            long total = 0; int ok = 0;
+            for (int i = 0; i < 3; i++)
             {
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-                byte[] payload = new byte[1024 * 1024];
-                new Random(12345).NextBytes(payload); // 不可压缩，避免中间压缩虚高
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(
-                    "https://speed.cloudflare.com/__up");
-                req.Method = "POST";
-                req.Timeout = 10000;
-                req.ReadWriteTimeout = 15000;
-                req.UserAgent = "WinTune";
-                req.AllowWriteStreamBuffering = false;
-                req.SendChunked = true; // 限时采样：发满 10MB 或 10 秒先到为准
-                long total = 0;
-                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                using (Stream stream = req.GetRequestStream())
+                try
                 {
-                    for (int i = 0; i < 10; i++)
+                    System.Diagnostics.Stopwatch sw =
+                        System.Diagnostics.Stopwatch.StartNew();
+                    using (TcpClient client = new TcpClient())
                     {
-                        stream.Write(payload, 0, payload.Length);
-                        stream.Flush();
-                        total += payload.Length;
-                        if (sw.ElapsedMilliseconds >= 10000) break;
+                        IAsyncResult ar = client.BeginConnect(host, port, null, null);
+                        if (!ar.AsyncWaitHandle.WaitOne(3000)) continue;
+                        client.EndConnect(ar);
+                    }
+                    sw.Stop();
+                    ok++; total += sw.ElapsedMilliseconds;
+                }
+                catch { }
+            }
+            if (ok == 0) return null;
+            return "平均 " + (total / ok) + " ms（" + ok + "/3 次连通）";
+        }
+
+        class TransferCounter
+        {
+            public long Bytes;
+            public int Errors;
+            public string FirstError;
+            public void AddError(string message)
+            {
+                System.Threading.Interlocked.Increment(ref Errors);
+                lock (this) { if (FirstError == null) FirstError = message; }
+            }
+        }
+
+        // 并行传输采样：workers 在 deadline 前持续传输，主线程在第 1 秒
+        // 记基线，速率 = (总量-基线)/(总时长-1)，避开 TCP 爬升段；
+        // 传输提前结束（流量上限）且总时长不足 2 秒时用全程平均。
+        static string RunTransfer(int threads, int seconds, long capBytes,
+            Action<TransferCounter, DateTime> worker,
+            out double mbps, out string detail)
+        {
+            mbps = 0; detail = "";
+            TransferCounter counter = new TransferCounter();
+            DateTime deadline = DateTime.Now.AddSeconds(seconds);
+            System.Threading.Thread[] pool = new System.Threading.Thread[threads];
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < threads; i++)
+            {
+                pool[i] = new System.Threading.Thread((System.Threading.ThreadStart)delegate
+                {
+                    try { worker(counter, deadline); }
+                    catch (Exception ex) { counter.AddError(ex.Message); }
+                });
+                pool[i].IsBackground = true;
+                pool[i].Start();
+            }
+            long baseBytes = 0; double baseSec = 0;
+            System.Threading.Thread.Sleep(1000);
+            bool anyAlive = false;
+            foreach (System.Threading.Thread t in pool)
+                if (t.IsAlive) anyAlive = true;
+            if (anyAlive)
+            {
+                baseBytes = System.Threading.Interlocked.Read(ref counter.Bytes);
+                baseSec = sw.Elapsed.TotalSeconds;
+            }
+            foreach (System.Threading.Thread t in pool)
+                t.Join((seconds + 20) * 1000);
+            sw.Stop();
+            long total = System.Threading.Interlocked.Read(ref counter.Bytes);
+            double elapsed = sw.Elapsed.TotalSeconds;
+            if (total < 100000)
+                return counter.FirstError != null ? counter.FirstError
+                    : "数据量太小，无法测速（连接可能被中断）";
+            if (baseSec > 0 && elapsed > baseSec + 1 && total > baseBytes)
+                mbps = (total - baseBytes) * 8.0 / (elapsed - baseSec) / 1000000.0;
+            else
+                mbps = total * 8.0 / Math.Max(0.2, elapsed) / 1000000.0;
+            detail = "，传输 " + (total / 1048576.0).ToString("0") + " MB，用时 "
+                + elapsed.ToString("0.0") + " 秒"
+                + (counter.Errors > 0 ? "，失败流 " + counter.Errors + " 条" : "");
+            return null;
+        }
+
+        static string MultiDownload(string url, int threads,
+            out double mbps, out string detail)
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            if (ServicePointManager.DefaultConnectionLimit < threads + 2)
+                ServicePointManager.DefaultConnectionLimit = threads + 2;
+            long cap = 500L * 1024 * 1024;
+            return RunTransfer(threads, 10, cap, delegate(TransferCounter counter, DateTime deadline)
+            {
+                byte[] buf = new byte[65536];
+                while (DateTime.Now < deadline
+                    && System.Threading.Interlocked.Read(ref counter.Bytes) < cap)
+                {
+                    string u = url + (url.Contains("?") ? "&" : "?")
+                        + "r=" + Guid.NewGuid().ToString("N");
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(u);
+                    req.Timeout = 10000;
+                    req.ReadWriteTimeout = 15000;
+                    req.UserAgent = "WinTune";
+                    req.CachePolicy = new System.Net.Cache.RequestCachePolicy(
+                        System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+                    try
+                    {
+                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                        using (Stream stream = resp.GetResponseStream())
+                        {
+                            int n;
+                            while (DateTime.Now < deadline
+                                && (n = stream.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                System.Threading.Interlocked.Add(ref counter.Bytes, n);
+                                if (System.Threading.Interlocked.Read(ref counter.Bytes) >= cap)
+                                    break;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (DateTime.Now < deadline) counter.AddError(ex.Message);
+                        break;
                     }
                 }
-                sw.Stop();
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
-                if (total < 100000 || sw.ElapsedMilliseconds < 200)
-                    return "数据量太小，无法测速（连接可能被中断）";
-                mbps = total * 8.0 / (sw.ElapsedMilliseconds / 1000.0) / 1000000.0;
-                return null;
+            }, out mbps, out detail);
+        }
+
+        static string MultiUpload(string url, int threads,
+            out double mbps, out string detail)
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            if (ServicePointManager.DefaultConnectionLimit < threads + 2)
+                ServicePointManager.DefaultConnectionLimit = threads + 2;
+            long cap = 250L * 1024 * 1024;
+            byte[] payload = new byte[256 * 1024];
+            new Random(12345).NextBytes(payload); // 不可压缩，避免中间压缩虚高
+            return RunTransfer(threads, 10, cap, delegate(TransferCounter counter, DateTime deadline)
+            {
+                while (DateTime.Now < deadline
+                    && System.Threading.Interlocked.Read(ref counter.Bytes) < cap)
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                    req.Method = "POST";
+                    req.Timeout = 10000;
+                    req.ReadWriteTimeout = 15000;
+                    req.UserAgent = "WinTune";
+                    req.AllowWriteStreamBuffering = false;
+                    // 每请求固定 8MB（LibreSpeed empty.php 对定长 POST
+                    // 兼容最好），发完再发下一请求，直到限时/上限。
+                    long perRequest = 8L * 1024 * 1024;
+                    req.ContentLength = perRequest;
+                    try
+                    {
+                        using (Stream stream = req.GetRequestStream())
+                        {
+                            long sent = 0;
+                            while (sent < perRequest && DateTime.Now < deadline
+                                && System.Threading.Interlocked.Read(ref counter.Bytes) < cap)
+                            {
+                                int chunk = (int)Math.Min(payload.Length, perRequest - sent);
+                                stream.Write(payload, 0, chunk);
+                                sent += chunk;
+                                System.Threading.Interlocked.Add(ref counter.Bytes, chunk);
+                            }
+                            if (sent < perRequest)
+                            {
+                                // 限时/上限到了：中止未发完的请求，不等它发完
+                                req.Abort();
+                                break;
+                            }
+                        }
+                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (DateTime.Now < deadline
+                            && System.Threading.Interlocked.Read(ref counter.Bytes) < cap)
+                            counter.AddError(ex.Message);
+                        break;
+                    }
+                }
+            }, out mbps, out detail);
+        }
+
+        // ===== 内网测速 =====
+        // 真吞吐需要对端配合：另一台电脑打开 WinTune 网速测试页点
+        // 「开启内网测速服务端」（TCP 5202），本机填它的 IP 测下载/上传
+        // （iperf 式 TCP 流）。没填目标或对端没开服务端时不编造吞吐，
+        // 只给网卡协商速率、网关延迟与局域网设备连通。
+        public const int LanServerPort = 5202;
+
+        public static string LanSpeedTest(string target, int threads)
+        {
+            threads = ClampThreads(threads);
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== 内网测速 " + Now() + " ===");
+            sb.AppendLine();
+            sb.AppendLine("[本机网卡]");
+            bool anyNic = false;
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    string ip = null;
+                    foreach (UnicastIPAddressInformation ua in
+                        ni.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                        { ip = ua.Address.ToString(); break; }
+                    }
+                    if (ip == null) continue;
+                    anyNic = true;
+                    string speed = ni.Speed <= 0 ? "协商速率未知"
+                        : ni.Speed >= 1000000000
+                            ? "协商 " + (ni.Speed / 1000000000.0).ToString("0.#") + " Gbps"
+                            : "协商 " + (ni.Speed / 1000000) + " Mbps";
+                    sb.AppendLine("✓ " + ni.Name + "（" + ni.NetworkInterfaceType
+                        + "）IP " + ip + "，" + speed
+                        + "（协商速率是链路上限，实际吞吐略低）");
+                }
             }
-            catch (Exception ex) { return ex.Message; }
+            catch { }
+            if (!anyNic) sb.AppendLine("✗ 未检测到已连接的网卡（网线/Wi-Fi 未连接或网卡被禁用）。");
+            List<string> gateways = Gateways();
+            sb.AppendLine();
+            if (gateways.Count == 0)
+                sb.AppendLine("✗ 未检测到默认网关。");
+            foreach (string gw in gateways)
+            {
+                double avg; int loss;
+                string stat = PingStat(gw, 4, out avg, out loss);
+                sb.AppendLine(stat == null
+                    ? "✗ 网关 " + gw + " 不通（4 次全丢包）"
+                    : (loss > 0 ? "△" : "✓") + " 网关 " + gw + "：" + stat);
+            }
+
+            string host; int port;
+            ParseLanTarget(target, out host, out port);
+            sb.AppendLine();
+            if (host == null)
+            {
+                sb.AppendLine("[局域网设备连通]（ARP 表已知主机，最多测 8 台）");
+                List<string> neighbors = ArpNeighbors(gateways);
+                if (neighbors.Count == 0)
+                    sb.AppendLine("△ ARP 表为空：先访问一次局域网设备再测。");
+                foreach (string h in neighbors)
+                {
+                    double avg; int loss;
+                    string stat = PingStat(h, 2, out avg, out loss);
+                    sb.AppendLine(stat == null
+                        ? "△ " + h + " 不通（可能关机/休眠或禁 ping）"
+                        : "✓ " + h + "：" + stat);
+                }
+                sb.AppendLine();
+                sb.AppendLine("未填内网目标，未测吞吐：内网吞吐需要对端配合，路由器/网关本身不提供测速服务。");
+                sb.AppendLine("测法：另一台电脑打开 WinTune「网速测试」页点「开启内网测速服务端」，");
+                sb.AppendLine("本机在「内网目标」填它的 IP（如 192.168.1.10）再点「内网测速」。");
+                string text0 = sb.ToString();
+                Logger.Log("内网测速（未填目标）\n" + text0);
+                return text0;
+            }
+
+            sb.AppendLine("[目标 " + host + ":" + port + "]");
+            double tAvg; int tLoss;
+            string tStat = PingStat(host, 4, out tAvg, out tLoss);
+            sb.AppendLine(tStat == null
+                ? "△ 目标 ping 不通（可能禁 ping，继续试 TCP）"
+                : "✓ 目标 ping：" + tStat);
+            if (!TcpConnectOk(host, port, 3000))
+            {
+                sb.AppendLine("✗ 目标 " + port + " 端口连不上：对端未开启 WinTune 内网测速服务端，");
+                sb.AppendLine("或 IP 填错、防火墙拦截（服务端首次开启时要在 Windows 防火墙提示里允许）。");
+                if (port != 5201 && TcpConnectOk(host, 5201, 2000))
+                    sb.AppendLine("△ 检测到对端 5201 端口开放（疑似 iperf3 服务端），本工具协议与 iperf3 不兼容，请改用 WinTune 服务端。");
+                sb.AppendLine("对端操作：打开 WinTune「网速测试」页 →「开启内网测速服务端」→ 本机再测。");
+                string text1 = sb.ToString();
+                Logger.Log("内网测速（目标未开服务端）\n" + text1);
+                return text1;
+            }
+            sb.AppendLine("✓ 已连上对端测速服务端，方式："
+                + (threads == 1 ? "单线（1 线程）" : "多线（" + threads + " 线程）")
+                + "，每方向限时 8 秒。");
+            double downMbps, upMbps;
+            string downDetail, upDetail;
+            string downErr = LanTransfer(host, port, (byte)'D', threads,
+                out downMbps, out downDetail);
+            sb.AppendLine(downErr != null
+                ? "✗ 内网下载测速失败：" + downErr
+                : "✓ 内网下载（对端 → 本机）：" + downMbps.ToString("0.0")
+                    + " Mbps（约 " + (downMbps / 8).ToString("0.0") + " MB/s）" + downDetail);
+            string upErr = LanTransfer(host, port, (byte)'U', threads,
+                out upMbps, out upDetail);
+            sb.AppendLine(upErr != null
+                ? "✗ 内网上传测速失败：" + upErr
+                : "✓ 内网上传（本机 → 对端）：" + upMbps.ToString("0.0")
+                    + " Mbps（约 " + (upMbps / 8).ToString("0.0") + " MB/s）" + upDetail);
+            sb.AppendLine();
+            sb.AppendLine("对比网卡协商速率：千兆有线实际约 900+ Mbps，Wi-Fi 受信号/频宽影响大；");
+            sb.AppendLine("明显低于协商速率先查网线规格、交换机端口、Wi-Fi 信号与对端网卡。");
+            string text = sb.ToString();
+            Logger.Log("内网测速完成\n" + text);
+            return text;
+        }
+
+        static void ParseLanTarget(string target, out string host, out int port)
+        {
+            host = null; port = LanServerPort;
+            if (string.IsNullOrEmpty(target)) return;
+            string t = target.Trim();
+            if (t.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                t = t.Substring(7);
+            if (t.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                t = t.Substring(8);
+            int slash = t.IndexOf('/');
+            if (slash >= 0) t = t.Substring(0, slash);
+            int colon = t.LastIndexOf(':');
+            if (colon > 0)
+            {
+                int p;
+                if (int.TryParse(t.Substring(colon + 1), out p) && p > 0 && p < 65536)
+                {
+                    port = p;
+                    t = t.Substring(0, colon);
+                }
+            }
+            t = t.Trim();
+            if (t.Length == 0) return;
+            foreach (char c in t)
+            {
+                if (!(char.IsLetterOrDigit(c) || c == '.' || c == '-' || c == '_'))
+                    return; // 含非法字符按未填处理，不拼进任何命令
+            }
+            host = t;
+        }
+
+        static bool TcpConnectOk(string host, int port, int timeoutMs)
+        {
+            try
+            {
+                using (TcpClient client = new TcpClient())
+                {
+                    IAsyncResult ar = client.BeginConnect(host, port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return false;
+                    client.EndConnect(ar);
+                    return client.Connected;
+                }
+            }
+            catch { return false; }
+        }
+
+        // 与 WinTune 内网测速服务端之间的 TCP 流：首字节 'D' 对端发、
+        // 本机收（下载）；'U' 本机发、对端收（上传）。
+        static string LanTransfer(string host, int port, byte mode, int threads,
+            out double mbps, out string detail)
+        {
+            long cap = 4L * 1024 * 1024 * 1024;
+            byte[] payload = new byte[256 * 1024];
+            new Random(54321).NextBytes(payload);
+            return RunTransfer(threads, 8, cap,
+                delegate(TransferCounter counter, DateTime deadline)
+            {
+                using (TcpClient client = new TcpClient())
+                {
+                    client.NoDelay = true;
+                    client.ReceiveBufferSize = 1024 * 1024;
+                    client.SendBufferSize = 1024 * 1024;
+                    IAsyncResult ar = client.BeginConnect(host, port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(5000))
+                        throw new Exception("连接目标超时");
+                    client.EndConnect(ar);
+                    using (NetworkStream stream = client.GetStream())
+                    {
+                        stream.ReadTimeout = 15000;
+                        stream.WriteTimeout = 15000;
+                        stream.WriteByte(mode);
+                        if (mode == (byte)'D')
+                        {
+                            byte[] buf = new byte[256 * 1024];
+                            int n;
+                            while (DateTime.Now < deadline
+                                && (n = stream.Read(buf, 0, buf.Length)) > 0)
+                                System.Threading.Interlocked.Add(ref counter.Bytes, n);
+                        }
+                        else
+                        {
+                            while (DateTime.Now < deadline)
+                            {
+                                stream.Write(payload, 0, payload.Length);
+                                System.Threading.Interlocked.Add(
+                                    ref counter.Bytes, payload.Length);
+                            }
+                            try { client.Client.Shutdown(SocketShutdown.Send); }
+                            catch { }
+                        }
+                    }
+                }
+            }, out mbps, out detail);
+        }
+    }
+
+    // 内网测速服务端：供局域网另一台 WinTune 测吞吐。
+    // 无鉴权（与 iperf3 服务端同类），只应在测速时开启，30 分钟自动关；
+    // 单连接最长 20 秒、最多 16 条并发，防被占满。
+    public static class LanSpeedServer
+    {
+        static TcpListener listener;
+        static System.Threading.Thread acceptThread;
+        static System.Threading.Timer autoStop;
+        static int clients;
+        public static string LastClient = "";
+        public static long TotalBytes;
+
+        public static bool IsRunning { get { return listener != null; } }
+
+        public static string StatusText()
+        {
+            if (!IsRunning) return "内网测速服务端未开启";
+            return "内网测速服务端运行中（端口 " + NetDiag.LanServerPort
+                + "，30 分钟自动关）"
+                + (LastClient.Length > 0 ? "，最近连接：" + LastClient : "");
+        }
+
+        public static string Start()
+        {
+            if (IsRunning) return StatusText();
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, NetDiag.LanServerPort);
+                listener.Start();
+            }
+            catch (Exception ex)
+            {
+                listener = null;
+                return "开启失败：" + ex.Message
+                    + "（端口可能被占用，或防火墙拦截）";
+            }
+            acceptThread = new System.Threading.Thread(AcceptLoop);
+            acceptThread.IsBackground = true;
+            acceptThread.Start();
+            autoStop = new System.Threading.Timer(delegate { Stop(); },
+                null, 30 * 60 * 1000, System.Threading.Timeout.Infinite);
+            Logger.Log("内网测速服务端已开启，端口 " + NetDiag.LanServerPort);
+            return StatusText() + "。另一台电脑填本机 IP 测速；首次开启请在防火墙提示里允许。";
+        }
+
+        public static string Stop()
+        {
+            TcpListener l = listener;
+            listener = null;
+            if (autoStop != null) { autoStop.Dispose(); autoStop = null; }
+            if (l != null)
+            {
+                try { l.Stop(); } catch { }
+                Logger.Log("内网测速服务端已关闭");
+            }
+            return StatusText();
+        }
+
+        static void AcceptLoop()
+        {
+            TcpListener l = listener;
+            while (l != null && listener == l)
+            {
+                TcpClient client;
+                try { client = l.AcceptTcpClient(); }
+                catch { break; }
+                if (System.Threading.Interlocked.Increment(ref clients) > 16)
+                {
+                    System.Threading.Interlocked.Decrement(ref clients);
+                    try { client.Close(); } catch { }
+                    continue;
+                }
+                TcpClient accepted = client; // 闭包捕获副本，防下一轮 Accept 覆盖
+                System.Threading.Thread t = new System.Threading.Thread(
+                    (System.Threading.ThreadStart)delegate { Handle(accepted); });
+                t.IsBackground = true;
+                t.Start();
+            }
+        }
+
+        static void Handle(TcpClient client)
+        {
+            try
+            {
+                client.NoDelay = true;
+                client.ReceiveBufferSize = 1024 * 1024;
+                client.SendBufferSize = 1024 * 1024;
+                string remote = "";
+                try { remote = client.Client.RemoteEndPoint.ToString(); }
+                catch { }
+                using (NetworkStream stream = client.GetStream())
+                {
+                    stream.ReadTimeout = 5000;
+                    stream.WriteTimeout = 15000;
+                    int mode = stream.ReadByte();
+                    DateTime deadline = DateTime.Now.AddSeconds(20);
+                    long bytes = 0;
+                    if (mode == 'D')
+                    {
+                        byte[] payload = new byte[256 * 1024];
+                        new Random(999).NextBytes(payload);
+                        while (DateTime.Now < deadline)
+                        {
+                            stream.Write(payload, 0, payload.Length);
+                            bytes += payload.Length;
+                        }
+                    }
+                    else if (mode == 'U')
+                    {
+                        stream.ReadTimeout = 15000;
+                        byte[] buf = new byte[256 * 1024];
+                        int n;
+                        while (DateTime.Now < deadline
+                            && (n = stream.Read(buf, 0, buf.Length)) > 0)
+                            bytes += n;
+                    }
+                    else return;
+                    LastClient = remote + "（" + (mode == 'D' ? "下载" : "上传")
+                        + " " + (bytes / 1048576) + " MB）";
+                    System.Threading.Interlocked.Add(ref TotalBytes, bytes);
+                }
+            }
+            catch { }
+            finally
+            {
+                System.Threading.Interlocked.Decrement(ref clients);
+                try { client.Close(); } catch { }
+            }
         }
     }
 

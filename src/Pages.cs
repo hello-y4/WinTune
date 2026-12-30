@@ -2827,40 +2827,89 @@ namespace WinTune
         }
 
         // ---------- 网速测试（独立菜单页，倒数第 4）----------
-        // 内网诊断 / 外网诊断 / 下载上传测速，结果直接显示在本页
-        // 并写入日志；后台采集，页面不冻结。按钮等大 150×32 靠右。
+        // 内网诊断 / 外网诊断 / 内网测速（填对端 IP，对端开 WinTune
+        // 服务端）/ 外网测速（选地区节点 + 单线/多线）。结果显示在本页
+        // 并写入日志；后台采集，页面不冻结。按钮等大 150×32 靠右，
+        // 选择/输入控件同高 32，薄荷主题由 MintTheme.Apply 统一上色。
         void BuildSpeedPage()
         {
             content.Controls.Add(MakeLabel("网速测试", 24, 20, 16, true));
             Label desc = MakeLabel(
-                "内网诊断查网关延迟、DNS 与局域网设备连通；外网诊断查公网延迟/丢包、DNS 解析与出口 IP；\r\n"
-                + "网速测试用 Cloudflare 公开接口测下载/上传（限时采样），关代理、插网线测更接近宽带标称。结果同时写入日志。",
+                "内网测速：另一台电脑在本页点「开启内网测速服务端」，本机填它的 IP 测局域网吞吐；不填只查网卡协商速率/网关/设备连通。\r\n"
+                + "外网测速：选地区节点与单线/多线测下载/上传（公开节点无国内/香港，自动就近最接近宽带标称）。结果同时写入日志。",
                 24, 52, 10, false);
             desc.AutoSize = false; desc.Height = 40;
             content.Controls.Add(desc);
+
+            Label nodeLabel = MakeLabel("外网节点（地区）", 24, 100, 9.5f, false);
+            Label threadLabel = MakeLabel("单线 / 多线", 336, 100, 9.5f, false);
+            Label targetLabel = MakeLabel("内网目标（对端 IP，可带端口）", 498, 100, 9.5f, false);
+            content.Controls.Add(nodeLabel);
+            content.Controls.Add(threadLabel);
+            content.Controls.Add(targetLabel);
+
+            ComboBox nodeBox = new ComboBox();
+            nodeBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            nodeBox.Font = new Font("Microsoft YaHei UI", 10f);
+            nodeBox.Location = new Point(24, 122);
+            nodeBox.Width = 300; nodeBox.Height = 32;
+            foreach (NetDiag.SpeedNode node in NetDiag.SpeedNodes)
+                nodeBox.Items.Add(node.Name);
+            nodeBox.SelectedIndex = 0;
+            content.Controls.Add(nodeBox);
+
+            ComboBox threadBox = new ComboBox();
+            threadBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            threadBox.Font = new Font("Microsoft YaHei UI", 10f);
+            threadBox.Location = new Point(336, 122);
+            threadBox.Width = 150; threadBox.Height = 32;
+            threadBox.Items.Add("单线（1 线程）");
+            threadBox.Items.Add("多线（4 线程）");
+            threadBox.Items.Add("多线（8 线程）");
+            threadBox.SelectedIndex = 1;
+            content.Controls.Add(threadBox);
+
+            TextBox targetBox = new TextBox();
+            targetBox.Font = new Font("Microsoft YaHei UI", 10f);
+            targetBox.Location = new Point(498, 122);
+            targetBox.Width = 220; targetBox.Height = 32;
+            SetPlaceholder(targetBox, "如 192.168.1.10");
+            content.Controls.Add(targetBox);
+
+            Button serverBtn = MakeButton(
+                LanSpeedServer.IsRunning ? "关闭内网测速服务端" : "开启内网测速服务端", 0, 122);
+            content.Controls.Add(serverBtn);
 
             TextBox result = new TextBox();
             result.Multiline = true; result.ReadOnly = true;
             result.ScrollBars = ScrollBars.Both;
             result.Font = new Font("Consolas", 10f);
-            result.Text = "点上方按钮开始：内网诊断 / 外网诊断 / 网速测试。";
+            result.Text = "点上方按钮开始：内网诊断 / 外网诊断 / 内网测速 / 外网测速。\r\n"
+                + LanSpeedServer.StatusText() + "。";
             content.Controls.Add(result);
 
             Label status = MakeLabel("", 24, 0, 9.5f, false);
             content.Controls.Add(status);
 
-            Button lanBtn = MakeButton("内网诊断", 0, 100);
-            Button wanBtn = MakeButton("外网诊断", 0, 100);
-            Button speedBtn = MakeButton("网速测试", 0, 100);
-            speedBtn.BackColor = Color.FromArgb(0, 120, 110);
-            speedBtn.ForeColor = Color.White;
-            content.Controls.Add(lanBtn);
-            content.Controls.Add(wanBtn);
-            content.Controls.Add(speedBtn);
+            Button lanDiagBtn = MakeButton("内网诊断", 0, 166);
+            Button wanDiagBtn = MakeButton("外网诊断", 0, 166);
+            Button lanSpeedBtn = MakeButton("内网测速", 0, 166);
+            Button wanSpeedBtn = MakeButton("外网测速", 0, 166);
+            wanSpeedBtn.BackColor = Color.FromArgb(0, 120, 110);
+            wanSpeedBtn.ForeColor = Color.White;
+            content.Controls.Add(lanDiagBtn);
+            content.Controls.Add(wanDiagBtn);
+            content.Controls.Add(lanSpeedBtn);
+            content.Controls.Add(wanSpeedBtn);
 
+            Control[] inputs = new Control[]
+            {
+                nodeBox, threadBox, targetBox, serverBtn,
+                lanDiagBtn, wanDiagBtn, lanSpeedBtn, wanSpeedBtn
+            };
             Action<string, Func<string>> run = delegate(string title, Func<string> collect)
             {
-                lanBtn.Enabled = false; wanBtn.Enabled = false; speedBtn.Enabled = false;
+                foreach (Control c in inputs) c.Enabled = false;
                 status.Text = title + "进行中…";
                 result.Text = title + "进行中，请稍候…";
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
@@ -2876,16 +2925,44 @@ namespace WinTune
                             result.Text = text;
                             status.Text = title + "完成 " + DateTime.Now.ToString("HH:mm:ss")
                                 + "，结果已写入日志。";
-                            lanBtn.Enabled = true; wanBtn.Enabled = true;
-                            speedBtn.Enabled = true;
+                            foreach (Control c in inputs)
+                                if (!c.IsDisposed) c.Enabled = true;
                         });
                     }
                     catch { }
                 });
             };
-            lanBtn.Click += delegate { run("内网诊断", delegate { return NetDiag.LanDiagnose(); }); };
-            wanBtn.Click += delegate { run("外网诊断", delegate { return NetDiag.WanDiagnose(); }); };
-            speedBtn.Click += delegate { run("网速测试", delegate { return NetDiag.SpeedTest(); }); };
+            Func<int> threads = delegate
+            {
+                return threadBox.SelectedIndex == 0 ? 1
+                    : threadBox.SelectedIndex == 2 ? 8 : 4;
+            };
+            lanDiagBtn.Click += delegate
+            { run("内网诊断", delegate { return NetDiag.LanDiagnose(); }); };
+            wanDiagBtn.Click += delegate
+            { run("外网诊断", delegate { return NetDiag.WanDiagnose(); }); };
+            lanSpeedBtn.Click += delegate
+            {
+                string target = targetBox.Text;
+                int t = threads();
+                run("内网测速", delegate { return NetDiag.LanSpeedTest(target, t); });
+            };
+            wanSpeedBtn.Click += delegate
+            {
+                int node = nodeBox.SelectedIndex;
+                int t = threads();
+                run("外网测速", delegate { return NetDiag.SpeedTest(node, t); });
+            };
+            serverBtn.Click += delegate
+            {
+                string msg = LanSpeedServer.IsRunning
+                    ? LanSpeedServer.Stop() : LanSpeedServer.Start();
+                serverBtn.Text = LanSpeedServer.IsRunning
+                    ? "关闭内网测速服务端" : "开启内网测速服务端";
+                status.Text = msg;
+                result.Text = msg + "\r\n本机 IP 见「内网测速」结果的网卡列表，"
+                    + "或在首页/网络状态查看；对端填本机 IP 后点「内网测速」。";
+            };
 
             Action layout = delegate
             {
@@ -2895,11 +2972,17 @@ namespace WinTune
                 if (ch <= 0) ch = 714;
                 int inner = Math.Max(320, cw - 48);
                 desc.Width = inner;
-                RightAlignButtons(24 + inner, 100, lanBtn, wanBtn, speedBtn);
-                result.Location = new Point(24, 144);
+                // 选择行靠右放服务端按钮，其余控件左排；窗口窄时目标框缩宽
+                serverBtn.Location = new Point(24 + inner - serverBtn.Width, 122);
+                int targetW = serverBtn.Left - 12 - targetBox.Left;
+                targetBox.Width = Math.Max(120, Math.Min(220, targetW));
+                RightAlignButtons(24 + inner, 166,
+                    lanDiagBtn, wanDiagBtn, lanSpeedBtn, wanSpeedBtn);
+                result.Location = new Point(24, 210);
                 result.Width = inner;
-                result.Height = Math.Max(140, ch - 144 - 44);
-                status.Location = new Point(24, 144 + result.Height + 10);
+                result.Height = Math.Max(120, ch - 210 - 44);
+                status.Location = new Point(24, 210 + result.Height + 10);
+                status.Width = inner;
             };
             content.Resize += delegate { layout(); };
             layout();
