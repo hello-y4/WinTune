@@ -862,7 +862,7 @@ namespace WinTune
                 };
                 bar.Controls.Add(flushDns);
                 string[,] presets = new string[,] {
-                    { "默认预设", "netdefault" }, { "普通宽带", "broadband" },
+                    { "普通宽带", "broadband" },
                     { "游戏低延迟", "gaming" }, { "下载优化", "download" } };
                 List<Button> presetBtns = new List<Button>();
                 presetBtns.Add(status);
@@ -1387,20 +1387,6 @@ namespace WinTune
 
         void ApplyPreset(string key)
         {
-            if (key == "netdefault")
-            {
-                int dn = 0;
-                foreach (TuneItem t in allItems)
-                {
-                    string reason;
-                    if (t.Module == currentModule && Reg.Applicable(t, out reason))
-                    { bulkClearedIds.Remove(t.Id); pendingChecks[t.Id] = true; dn++; }
-                }
-                RebuildList();
-                if (detailLabel != null)
-                    detailLabel.Text = "默认预设：已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未执行）。点「还原」恢复默认，点「应用」只优化勾选项。";
-                return;
-            }
             List<TuneItem> candidates = new List<TuneItem>();
             foreach (TuneItem t in allItems)
             {
