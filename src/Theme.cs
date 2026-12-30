@@ -149,7 +149,8 @@ namespace WinTune
                 c.ForeColor = Ink;
                 return;
             }
-            if (c is MintProgressBar || c is MintSearchPanel) { c.Invalidate(); return; }
+            if (c is MintProgressBar || c is MintSearchPanel || c is MintDropDown)
+            { c.Invalidate(); return; }
             ProgressBar pb = c as ProgressBar;
             if (pb != null) { pb.ForeColor = Mint500; pb.BackColor = Mint100; return; }
             if (c is Panel || c is TableLayoutPanel || c is TabPage || c is SplitContainer)
@@ -308,6 +309,8 @@ namespace WinTune
             {
                 if (!c.Enabled) continue;
                 c.Focus();
+                MintDropDown dd = c as MintDropDown;
+                if (dd != null) { dd.OpenDropDown(); break; }
                 TextBox tb = c as TextBox;
                 if (tb != null)
                 {
@@ -372,6 +375,113 @@ namespace WinTune
                 using (Pen pen = new Pen(border, focused && enabled ? 1.5f : 1f))
                     g.DrawPath(pen, path);
             }
+        }
+    }
+
+    // 无箭头下拉选择框：自绘当前项文字（不画下三角），点击弹出菜单选择。
+    // 接口与 ComboBox 常用成员一致（Items.Add / SelectedIndex），
+    // 内嵌在 MintSearchPanel 圆角外框里使用，底色跟随外框。
+    class MintDropDown : Control
+    {
+        public readonly List<string> Items = new List<string>();
+        int selectedIndex = -1;
+        ContextMenuStrip menu;
+
+        public MintDropDown()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw
+                | ControlStyles.Selectable, true);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+        }
+
+        public int SelectedIndex
+        {
+            get { return selectedIndex; }
+            set
+            {
+                selectedIndex = value >= 0 && value < Items.Count ? value : -1;
+                Text = selectedIndex >= 0 ? Items[selectedIndex] : "";
+                Invalidate();
+            }
+        }
+
+        public void OpenDropDown()
+        {
+            if (!Enabled || Items.Count == 0) return;
+            if (menu != null) { menu.Dispose(); menu = null; }
+            menu = new ContextMenuStrip();
+            menu.Font = Font;
+            menu.BackColor = MintTheme.Card;
+            menu.ForeColor = MintTheme.Ink;
+            menu.ShowImageMargin = false;
+            menu.ShowCheckMargin = true;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                int idx = i;
+                ToolStripMenuItem item = new ToolStripMenuItem(Items[i]);
+                item.Checked = i == selectedIndex;
+                item.BackColor = MintTheme.Card;
+                item.ForeColor = MintTheme.Ink;
+                item.Click += delegate { SelectedIndex = idx; };
+                menu.Items.Add(item);
+            }
+            // 菜单与外框同宽，贴外框左下弹出（无外框时贴自身）。
+            Control host = Parent != null ? Parent : this;
+            menu.MinimumSize = new Size(host.Width, 0);
+            Point p = host.PointToScreen(new Point(0, host.Height + 2));
+            menu.Show(p);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left) { Focus(); OpenDropDown(); }
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            return keyData == Keys.Space || keyData == Keys.Enter
+                || keyData == Keys.Down || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter
+                || e.KeyCode == Keys.Down)
+            {
+                OpenDropDown();
+                e.Handled = true;
+            }
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            using (Brush b = new SolidBrush(
+                Enabled ? MintTheme.Salt : MintTheme.DisabledBg))
+                g.FillRectangle(b, ClientRectangle);
+            // 只画文字，不画下三角箭头。
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle,
+                Enabled ? MintTheme.Ink : MintTheme.DisabledFg,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter
+                | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && menu != null) menu.Dispose();
+            base.Dispose(disposing);
         }
     }
 

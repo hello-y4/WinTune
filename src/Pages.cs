@@ -2857,10 +2857,7 @@ namespace WinTune
                 content.Controls.Add(lb);
             }
 
-            ComboBox nodeBox = new ComboBox();
-            nodeBox.DropDownStyle = ComboBoxStyle.DropDownList;
-            nodeBox.FlatStyle = FlatStyle.Flat;
-            nodeBox.IntegralHeight = false;
+            MintDropDown nodeBox = new MintDropDown();
             nodeBox.Font = new Font("Microsoft YaHei UI", 10f);
             nodeBox.BackColor = MintTheme.Salt;
             nodeBox.ForeColor = MintTheme.Ink;
@@ -2868,10 +2865,7 @@ namespace WinTune
                 nodeBox.Items.Add(node.Name);
             nodeBox.SelectedIndex = 0;
 
-            ComboBox threadBox = new ComboBox();
-            threadBox.DropDownStyle = ComboBoxStyle.DropDownList;
-            threadBox.FlatStyle = FlatStyle.Flat;
-            threadBox.IntegralHeight = false;
+            MintDropDown threadBox = new MintDropDown();
             threadBox.Font = new Font("Microsoft YaHei UI", 10f);
             threadBox.BackColor = MintTheme.Salt;
             threadBox.ForeColor = MintTheme.Ink;
@@ -3008,33 +3002,24 @@ namespace WinTune
                 if (ch <= 0) ch = 714;
                 int inner = Math.Max(320, cw - 48);
                 desc.Width = inner;
-                // 选择行：服务端按钮靠右，三个字段按比例分剩余宽，间距 12；
-                // 标签与对应字段同 x 同宽。窄窗口先缩节点框、再缩线程框，
-                // 目标框保底 140，不与按钮重叠。
+                // 选择行：服务端按钮靠右，三个框等大（同宽、高 BtnH=32），
+                // 间距 12；标签与对应字段同 x 同宽。除不尽的余数留在
+                // 目标框与按钮的间距里，三框严格同宽。
                 serverBtn.Location = new Point(24 + inner - serverBtn.Width, 122);
                 int avail = inner - serverBtn.Width - 36;
-                int nodeW = Math.Max(170, Math.Min(300, avail * 38 / 100));
-                int threadW = Math.Max(130, Math.Min(170, avail * 24 / 100));
-                int targetW = avail - nodeW - threadW;
-                if (targetW < 140)
-                {
-                    nodeW = Math.Max(150, nodeW - (140 - targetW));
-                    targetW = avail - nodeW - threadW;
-                }
-                if (targetW < 120)
-                {
-                    threadW = Math.Max(110, threadW - (120 - targetW));
-                    targetW = Math.Max(90, avail - nodeW - threadW);
-                }
+                int fieldW = Math.Max(90, avail / 3);
                 int fx = 24;
-                nodeWrap.Location = new Point(fx, 122); nodeWrap.Width = nodeW;
-                nodeLabel.Location = new Point(fx, 100); nodeLabel.Width = nodeW;
-                fx += nodeW + 12;
-                threadWrap.Location = new Point(fx, 122); threadWrap.Width = threadW;
-                threadLabel.Location = new Point(fx, 100); threadLabel.Width = threadW;
-                fx += threadW + 12;
-                targetWrap.Location = new Point(fx, 122); targetWrap.Width = targetW;
-                targetLabel.Location = new Point(fx, 100); targetLabel.Width = targetW;
+                nodeWrap.Location = new Point(fx, 122);
+                nodeWrap.Size = new Size(fieldW, BtnH);
+                nodeLabel.Location = new Point(fx, 100); nodeLabel.Width = fieldW;
+                fx += fieldW + 12;
+                threadWrap.Location = new Point(fx, 122);
+                threadWrap.Size = new Size(fieldW, BtnH);
+                threadLabel.Location = new Point(fx, 100); threadLabel.Width = fieldW;
+                fx += fieldW + 12;
+                targetWrap.Location = new Point(fx, 122);
+                targetWrap.Size = new Size(fieldW, BtnH);
+                targetLabel.Location = new Point(fx, 100); targetLabel.Width = fieldW;
                 RightAlignButtons(24 + inner, 166,
                     lanDiagBtn, wanDiagBtn, lanSpeedBtn, wanSpeedBtn);
                 result.Location = new Point(24, 210);
