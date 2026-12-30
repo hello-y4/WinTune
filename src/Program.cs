@@ -103,7 +103,7 @@ namespace WinTune
         {
             Text = "WinTune - Windows 10/11 个性化优化工具";
             Width = 1180; Height = 760;
-            MinimumSize = new Size(960, 620);
+            MinimumSize = new Size(1020, 620);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9f);
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -831,27 +831,30 @@ namespace WinTune
             progress = new MintProgressBar();
             progress.Location = new Point(12, 76); progress.Width = 300; progress.Height = 18;
             bottom.Controls.Add(progress);
-            Button checkAll = MakeButton("全部勾选", 0, 68);
+            Button checkAll = MakeButton("全选", 0, 68);
             checkAll.Click += delegate { CheckAllVisible(true); };
-            Button uncheckAll = MakeButton("取消勾选", 0, 68);
+            Button uncheckAll = MakeButton("取消", 0, 68);
             uncheckAll.Click += delegate { CheckAllVisible(false); };
-            Button recommend = MakeButton("推荐优化", 0, 68);
+            Button recommend = MakeButton("推荐", 0, 68);
             recommend.Click += delegate { CheckRecommended(); };
+            Button restoreChecked = MakeButton("还原", 0, 68);
+            restoreChecked.Click += delegate { RestoreChecked(); };
             Button applyPending = MakeButton("应用", 0, 68);
             applyPending.BackColor = Color.FromArgb(0, 120, 110); applyPending.ForeColor = Color.White;
             applyPending.Click += delegate { ApplyPending(); };
             bottom.Controls.Add(checkAll); bottom.Controls.Add(uncheckAll);
-            bottom.Controls.Add(recommend); bottom.Controls.Add(applyPending);
-            // 四按钮等大、整组靠右对齐（右边距 12）；进度条缩短封顶 300，
+            bottom.Controls.Add(recommend); bottom.Controls.Add(restoreChecked);
+            bottom.Controls.Add(applyPending);
+            // 五按钮等大、整组靠右对齐（右边距 12）；进度条缩短封顶 300，
             // 不再填满左侧剩余宽度挤压按钮组。布局宽度取底栏宽与窗口可见
             // 内容宽（窗体客户区 - 左侧导航）的较小值：底栏实际宽于可见区时
             // （DPI 缩放/布局时序），靠右按钮也不会被推出右边缘截断。
-            // 默认窗口 1180：可见内容约 986，按钮组 636，应用右缘距右 12；
-            // 最小窗口 960：可见内容约 766，进度条自动缩到约 94，四按钮仍完整。
+            // 默认窗口 1180：可见内容约 986，按钮组 798，应用右缘距右 12；
+            // 最小窗口 1020：可见内容约 826，五按钮仍完整，进度条缩到最小。
             Action layoutBottom = delegate
             {
                 int avail = VisibleAvail(bottom);
-                LayoutRightRow(bottom, 68, 12, avail, checkAll, uncheckAll, recommend, applyPending);
+                LayoutRightRow(bottom, 68, 12, avail, checkAll, uncheckAll, recommend, restoreChecked, applyPending);
                 progress.Width = Math.Max(80, Math.Min(300, checkAll.Left - 24));
                 detailLabel.Width = Math.Max(200, avail - 24);
             };
@@ -1427,6 +1430,62 @@ namespace WinTune
             return bad;
         }
 
+        // 「还原」：只对当前窗口勾选的项恢复默认（已优化的注册表项、
+        // 有恢复命令的状态型命令项、本次已执行的开关型一次性项）。
+        // 未优化/不可还原的勾选项跳过并说明；执行前弹确认清单，
+        // 结果由 ApplyItems 汇总提示，成功项清掉 pending。
+        void RestoreChecked()
+        {
+            if (applying) return;
+            if (list == null || list.IsDisposed) return;
+            List<TuneItem> items = new List<TuneItem>();
+            int checkedCount = 0, skipped = 0;
+            foreach (ListViewItem li in list.Items)
+            {
+                TuneItem t = li.Tag as TuneItem;
+                if (t == null || !li.Checked) continue;
+                string reason;
+                if (!Reg.Applicable(t, out reason)) continue;
+                checkedCount++;
+                bool restorable;
+                if (t.Entries.Count > 0)
+                    restorable = Reg.State(t) == "已优化";
+                else if (t.StateProbe != null)
+                    restorable = Reg.State(t) == "已优化" && t.CommandRestore != null
+                        && !string.Equals(t.Command, t.CommandRestore,
+                            StringComparison.OrdinalIgnoreCase);
+                else
+                    restorable = t.CommandRestore != null
+                        && appliedCommandIds.Contains(t.Id);
+                if (restorable) items.Add(t); else skipped++;
+            }
+            if (checkedCount == 0)
+            {
+                if (detailLabel != null && !detailLabel.IsDisposed)
+                    detailLabel.Text = "先勾选要还原的项，再点「还原」。";
+                return;
+            }
+            if (items.Count == 0)
+            {
+                if (detailLabel != null && !detailLabel.IsDisposed)
+                    detailLabel.Text = "勾选的 " + checkedCount
+                        + " 项都未优化或不可还原，无需还原。";
+                return;
+            }
+            List<string> succeeded = new List<string>();
+            bool ran = ApplyItems(items, true, true, false, succeeded);
+            if (ran)
+            {
+                foreach (string id in succeeded) pendingChecks.Remove(id);
+                if (detailLabel != null && !detailLabel.IsDisposed
+                    && succeeded.Count == items.Count)
+                    detailLabel.Text = "还原完成：成功 " + succeeded.Count + " 项"
+                        + (skipped > 0 ? "，跳过未优化/不可还原 " + skipped + " 项" : "")
+                        + "。";
+                RebuildList();
+            }
+        }
+
         void ApplyPending()
         {
             if (applying) return;
@@ -1771,7 +1830,7 @@ namespace WinTune
             }
 
             StringBuilder pv = new StringBuilder();
-            pv.AppendLine((restoreToDefault ? "将取消优化" : "将优化") + "，共 " + items.Count + " 项：");
+            pv.AppendLine((restoreToDefault ? "将还原（恢复默认）" : "将优化") + "，共 " + items.Count + " 项：");
             pv.AppendLine();
             bool hasCaution = false, hasIrreversible = false;
             bool needExplorer = false, needReboot = false;
@@ -1788,7 +1847,7 @@ namespace WinTune
             pv.AppendLine("\n应用前自动备份，失败项自动回滚。确定继续？");
             if (!alreadyConfirmed && (preview || hasCaution || hasIrreversible))
             {
-                if (!ConfirmList(restoreToDefault ? "确认取消优化" : "确认应用", pv.ToString()))
+                if (!ConfirmList(restoreToDefault ? "确认还原" : "确认应用", pv.ToString()))
                 {
                     Logger.Log("用户取消应用");
                     return false;
