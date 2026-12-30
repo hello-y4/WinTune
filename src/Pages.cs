@@ -3019,13 +3019,15 @@ namespace WinTune
                 if (ch <= 0) ch = 714;
                 int inner = Math.Max(320, cw - 48);
                 desc.Width = inner;
-                // 选择行：服务端按钮靠右，三个框等大（同宽、高 BtnH=32），
-                // 间距 12；标签与对应字段同 x 同宽。除不尽的余数留在
-                // 目标框与按钮的间距里，三框严格同宽。
-                serverBtn.Location = new Point(24 + inner - serverBtn.Width, 122);
-                int avail = inner - serverBtn.Width - 36;
-                int fieldW = Math.Max(90, avail / 3);
-                int fx = 24;
+                // 内/外各排一行，每行 4 个控件等大（同宽、高 BtnH=32）、
+                // 间距 12、整行靠右对齐（右边缘齐平）：
+                // 外网行：节点 + 单线/多线 + 外网诊断 + 外网测速
+                // 内网行：内网目标 + 开启服务端 + 内网诊断 + 内网测速
+                // 标签与对应字段同 x 同宽。除不尽的余数留在行首，
+                // 四控件严格同宽。
+                int fieldW = Math.Max(90, (inner - 36) / 4);
+                int rowX = 24 + inner - (fieldW * 4 + 36);
+                int fx = rowX;
                 nodeWrap.Location = new Point(fx, 122);
                 nodeWrap.Size = new Size(fieldW, BtnH);
                 nodeLabel.Location = new Point(fx, 100); nodeLabel.Width = fieldW;
@@ -3034,15 +3036,28 @@ namespace WinTune
                 threadWrap.Size = new Size(fieldW, BtnH);
                 threadLabel.Location = new Point(fx, 100); threadLabel.Width = fieldW;
                 fx += fieldW + 12;
-                targetWrap.Location = new Point(fx, 122);
+                wanDiagBtn.Location = new Point(fx, 122);
+                wanDiagBtn.Size = new Size(fieldW, BtnH);
+                fx += fieldW + 12;
+                wanSpeedBtn.Location = new Point(fx, 122);
+                wanSpeedBtn.Size = new Size(fieldW, BtnH);
+                fx = rowX;
+                targetWrap.Location = new Point(fx, 188);
                 targetWrap.Size = new Size(fieldW, BtnH);
-                targetLabel.Location = new Point(fx, 100); targetLabel.Width = fieldW;
-                RightAlignButtons(24 + inner, 166,
-                    lanDiagBtn, wanDiagBtn, lanSpeedBtn, wanSpeedBtn);
-                result.Location = new Point(24, 210);
+                targetLabel.Location = new Point(fx, 166); targetLabel.Width = fieldW;
+                fx += fieldW + 12;
+                serverBtn.Location = new Point(fx, 188);
+                serverBtn.Size = new Size(fieldW, BtnH);
+                fx += fieldW + 12;
+                lanDiagBtn.Location = new Point(fx, 188);
+                lanDiagBtn.Size = new Size(fieldW, BtnH);
+                fx += fieldW + 12;
+                lanSpeedBtn.Location = new Point(fx, 188);
+                lanSpeedBtn.Size = new Size(fieldW, BtnH);
+                result.Location = new Point(24, 232);
                 result.Width = inner;
-                result.Height = Math.Max(120, ch - 210 - 44);
-                status.Location = new Point(24, 210 + result.Height + 10);
+                result.Height = Math.Max(120, ch - 232 - 44);
+                status.Location = new Point(24, 232 + result.Height + 10);
                 status.Width = inner;
             };
             content.Resize += delegate { layout(); };

@@ -116,7 +116,14 @@ namespace WinTune
                 btn.Invalidate();
                 return;
             }
-            if (c is MintGradientPanel) { c.Invalidate(); return; }
+            if (c is MintGradientPanel)
+            {
+                // 透明标签透出的是父控件 BackColor 而非 OnPaint 渐变，
+                // 底色必须同步为深绿，否则白字落在浅灰底上看不清。
+                c.BackColor = PrimaryEnd;
+                c.Invalidate();
+                return;
+            }
             Form f = c as Form;
             if (f != null) { f.BackColor = Salt; f.ForeColor = Ink; NativeTheme(f); return; }
             Label lb = c as Label;
@@ -645,9 +652,16 @@ namespace WinTune
     // 顶栏薄荷渐变（mint-500 -> teal-700，深色 mint-300 -> mint-500）。
     class MintGradientPanel : Panel
     {
-        public MintGradientPanel() { DoubleBuffered = true; }
+        public MintGradientPanel()
+        {
+            DoubleBuffered = true;
+            // 同 ApplyOne：透明子标签透出 BackColor，须为深绿而非默认浅灰。
+            BackColor = MintTheme.PrimaryEnd;
+        }
 
-        protected override void OnPaint(PaintEventArgs e)
+        // 渐变画在背景层：透明标签模拟透明时只重绘父控件背景，
+        // 画在 OnPaint 里标签处会透出 BackColor 形成浅色块。
+        protected override void OnPaintBackground(PaintEventArgs e)
         {
             Rectangle r = ClientRectangle;
             if (r.Width <= 0 || r.Height <= 0) return; // 零尺寸渐变抛异常

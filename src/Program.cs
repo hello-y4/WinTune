@@ -185,10 +185,12 @@ namespace WinTune
             title.Text = "WinTune";
             title.Font = new Font("Microsoft YaHei UI", 16f, FontStyle.Bold);
             title.Tag = "onprimary"; title.ForeColor = MintTheme.OnPrimary;
+            title.BackColor = Color.Transparent;
             title.AutoSize = true; title.Location = new Point(14, 8);
             sysLabel = new Label();
             sysLabel.Text = Reg.Sys.Summary + (AppPaths.Portable ? " · 便携模式" : " · 数据目录在 LocalAppData");
             sysLabel.Tag = "onprimary"; sysLabel.ForeColor = MintTheme.OnPrimary;
+            sysLabel.BackColor = Color.Transparent;
             sysLabel.AutoSize = true; sysLabel.Location = new Point(140, 15);
             top.Controls.Add(title); top.Controls.Add(sysLabel);
             root.Controls.Add(top, 0, 0);
