@@ -845,17 +845,20 @@ namespace WinTune
             bottom.Controls.Add(checkAll); bottom.Controls.Add(uncheckAll);
             bottom.Controls.Add(recommend); bottom.Controls.Add(restoreChecked);
             bottom.Controls.Add(applyPending);
-            // 五按钮等大、整组靠右对齐（右边距 12）；进度条缩短封顶 300，
-            // 不再填满左侧剩余宽度挤压按钮组。布局宽度取底栏宽与窗口可见
-            // 内容宽（窗体客户区 - 左侧导航）的较小值：底栏实际宽于可见区时
-            // （DPI 缩放/布局时序），靠右按钮也不会被推出右边缘截断。
-            // 默认窗口 1180：可见内容约 986，按钮组 798，应用右缘距右 12；
-            // 最小窗口 1020：可见内容约 826，五按钮仍完整，进度条缩到最小。
+            // 底部五按钮缩短为 110×32（仍等大、整组靠右对齐，右边距 12），
+            // 省出的宽度全给进度条：进度条从左边距 12 填到按钮组左侧。
+            // 布局宽度取底栏宽与窗口可见内容宽（窗体客户区 - 左侧导航）
+            // 的较小值：底栏实际宽于可见区时（DPI 缩放/布局时序），靠右
+            // 按钮也不会被推出右边缘截断。
+            // 默认窗口 1180：可见内容约 986，按钮组 598，进度条约 352；
+            // 最小窗口 1020：可见内容约 826，五按钮完整，进度条约 192。
+            foreach (Button b in new Button[] { checkAll, uncheckAll, recommend, restoreChecked, applyPending })
+                b.Width = 110;
             Action layoutBottom = delegate
             {
                 int avail = VisibleAvail(bottom);
                 LayoutRightRow(bottom, 68, 12, avail, checkAll, uncheckAll, recommend, restoreChecked, applyPending);
-                progress.Width = Math.Max(80, Math.Min(300, checkAll.Left - 24));
+                progress.Width = Math.Max(80, checkAll.Left - 24);
                 detailLabel.Width = Math.Max(200, avail - 24);
             };
             bottom.Resize += delegate { layoutBottom(); };
@@ -1227,13 +1230,24 @@ namespace WinTune
             return n;
         }
 
+        // 当前窗口实际勾选项数：列表里勾着的就算，包括已优化项
+        // （勾选数显示勾选数，不只算待变更项）。
+        int CheckedCountForCurrentWindow()
+        {
+            if (list == null || list.IsDisposed) return 0;
+            int n = 0;
+            foreach (ListViewItem li in list.Items)
+                if (li.Checked && li.Tag as TuneItem != null) n++;
+            return n;
+        }
+
         void UpdatePendingLabel()
         {
             if (detailLabel == null || detailLabel.IsDisposed) return;
-            int n = PendingCountForCurrentWindow();
+            int n = CheckedCountForCurrentWindow();
             detailLabel.Text = n == 0
-                ? "当前窗口无待应用变更。"
-                : "已勾选 " + n + " 项待应用，点「应用」生效。";
+                ? "当前窗口未勾选任何项。"
+                : "已勾选 " + n + " 项，点「应用」生效。";
         }
 
         void ApplyPreset(string key)
@@ -1276,7 +1290,7 @@ namespace WinTune
                 { bulkClearedIds.Remove(t.Id); pendingChecks[t.Id] = true; }
                 RebuildList();
                 if (detailLabel != null)
-                    detailLabel.Text = "已勾选一键修复，待应用 " + PendingCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。";
+                    detailLabel.Text = "已勾选一键修复，当前窗口已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。";
             });
         }
 
@@ -1333,7 +1347,7 @@ namespace WinTune
             finally { rebuilding = false; }
             if (detailLabel != null)
                 detailLabel.Text = check
-                    ? "已勾选「" + target.Header + "」组，待应用 " + PendingCountForCurrentWindow()
+                    ? "已勾选「" + target.Header + "」组，当前窗口已勾选 " + CheckedCountForCurrentWindow()
                         + " 项（只勾选，未优化）。确认后点「应用」生效。"
                     : "已取消勾选「" + target.Header + "」组 " + applicable
                         + " 项（只清勾选，不还原已优化项）。";
@@ -1364,7 +1378,7 @@ namespace WinTune
             RebuildList();
             if (detailLabel != null)
                 detailLabel.Text = check
-                    ? "已全选勾选当前窗口，待应用 " + PendingCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。"
+                    ? "已全选勾选当前窗口，已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。"
                     : "已取消当前窗口勾选 " + n + " 项（只清勾选，不还原已优化项）。";
         }
 
@@ -1399,7 +1413,7 @@ namespace WinTune
             }
             RebuildList();
             if (detailLabel != null && !detailLabel.IsDisposed)
-                detailLabel.Text = "已勾选当前窗口推荐优化，待应用 " + PendingCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。";
+                detailLabel.Text = "已勾选当前窗口推荐优化，已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「应用」生效。";
         }
 
         static bool NeedsConfirm(List<TuneItem> items)
