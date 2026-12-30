@@ -1084,8 +1084,12 @@ namespace WinTune
                                     if (pctIdx > 0)
                                     {
                                         int start = pctIdx - 1;
-                                        while (start >= 0 && char.IsDigit(line[start])) start--;
-                                        int.TryParse(line.Substring(start + 1, pctIdx - start - 1), out pct);
+                                        while (start >= 0 && (char.IsDigit(line[start]) || line[start] == '.')) start--;
+                                        double pctD;
+                                        if (double.TryParse(line.Substring(start + 1, pctIdx - start - 1),
+                                            System.Globalization.NumberStyles.Float,
+                                            System.Globalization.CultureInfo.InvariantCulture, out pctD))
+                                            pct = (int)Math.Round(pctD);
                                         if (pct >= 0 && pct <= 100) lastPct = pct;
                                     }
                                     try

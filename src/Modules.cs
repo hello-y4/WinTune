@@ -231,8 +231,6 @@ namespace WinTune
             L.Add(I(NET, "net_dns_cache_ttl", "DNS 优化", "增大 DNS 缓存时间", "DNS 缓存上限提高到 1 天，减少重复解析。", OP, A, RB, "download",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters", "MaxCacheTtl", 86400, null),
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters", "MaxNegativeCacheTtl", 0, null)));
-            L.Add(Cmd(I(NET, "net_flush_dns", "DNS 优化", "刷新 DNS 缓存", "立即清空 DNS 解析缓存，解决改解析后不生效。", SF, A, IM, "broadband"),
-                "ipconfig.exe /flushdns", null));
             L.Add(Cmd(I(NET, "net_autotuning", "带宽优化", "TCP 自动调优设为 normal", "先在网络状态里看当前 autotuninglevel，已是 normal 不用改。确保接收窗口自动调优开启，宽带跑满。确保型：取消勾选不恢复原值。", SF, A, IM, "conservative,gaming,broadband,download"),
                 "netsh.exe interface tcp set global autotuninglevel=normal",
                 "netsh.exe interface tcp set global autotuninglevel=normal"));

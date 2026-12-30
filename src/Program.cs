@@ -324,8 +324,8 @@ namespace WinTune
                 else if (module == "备份还原") BuildBackupPage();
                 else if (module == "网速测试") BuildSpeedPage();
                 else BuildPlaceholderPage(module);
-                EnableDoubleBuffer(this);
-                MintTheme.Apply(this);
+                EnableDoubleBuffer(content);
+                MintTheme.Apply(content);
             }
             finally
             {
@@ -347,20 +347,22 @@ namespace WinTune
 
         // 递归给容器/列表开双缓冲（DoubleBuffered/SetStyle 为 protected，
         // 经反射设置）：切页、滚动、逐项刷新状态时不闪烁。
+        static readonly System.Reflection.PropertyInfo DoubleBufferedProp =
+            typeof(Control).GetProperty("DoubleBuffered",
+                System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.NonPublic);
+        static readonly System.Reflection.MethodInfo SetStyleMethod =
+            typeof(Control).GetMethod("SetStyle",
+                System.Reflection.BindingFlags.Instance
+                | System.Reflection.BindingFlags.NonPublic);
         static void EnableDoubleBuffer(Control root)
         {
             if (root == null || root.IsDisposed) return;
             try
             {
-                System.Reflection.PropertyInfo db = typeof(Control).GetProperty(
-                    "DoubleBuffered",
-                    System.Reflection.BindingFlags.Instance
-                    | System.Reflection.BindingFlags.NonPublic);
+                System.Reflection.PropertyInfo db = DoubleBufferedProp;
                 if (db != null) db.SetValue(root, true, null);
-                System.Reflection.MethodInfo setStyle = typeof(Control).GetMethod(
-                    "SetStyle",
-                    System.Reflection.BindingFlags.Instance
-                    | System.Reflection.BindingFlags.NonPublic);
+                System.Reflection.MethodInfo setStyle = SetStyleMethod;
                 if (setStyle != null)
                     setStyle.Invoke(root, new object[] {
                         ControlStyles.OptimizedDoubleBuffer
@@ -381,12 +383,30 @@ namespace WinTune
             foreach (Control c in root.Controls) EnableDoubleBuffer(c);
         }
 
+        static readonly Dictionary<string, Font> FontCache =
+            new Dictionary<string, Font>();
+        static Font SharedFont(float size, bool bold)
+        {
+            string key = size.ToString("0.0") + (bold ? "b" : "");
+            Font f;
+            lock (FontCache)
+            {
+                if (!FontCache.TryGetValue(key, out f))
+                {
+                    f = new Font("Microsoft YaHei UI", size,
+                        bold ? FontStyle.Bold : FontStyle.Regular);
+                    FontCache[key] = f;
+                }
+            }
+            return f;
+        }
+
         Label MakeLabel(string text, int x, int y, float size, bool bold)
         {
             Label l = new Label();
             l.Text = text; l.AutoSize = true; l.Location = new Point(x, y);
             l.ForeColor = MintTheme.Ink; l.BackColor = Color.Transparent;
-            l.Font = new Font("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular);
+            l.Font = SharedFont(size, bold);
             return l;
         }
         // 所有页面按钮统一等宽等高（Windows 工具页网格按钮除外，见 BuildWinToolsPage）。
@@ -727,7 +747,8 @@ namespace WinTune
                 SetPlaceholder(searchBox, "搜索");
                 System.Windows.Forms.Timer searchTimer = new System.Windows.Forms.Timer();
                 searchTimer.Interval = 250;
-                searchTimer.Tick += delegate { searchTimer.Stop(); RebuildList(); };
+                TextBox boxAtStart = searchBox;
+                searchTimer.Tick += delegate { searchTimer.Stop(); if (searchBox == boxAtStart && !boxAtStart.IsDisposed) RebuildList(); };
                 searchBox.TextChanged += delegate { searchTimer.Stop(); searchTimer.Start(); };
                 searchWrap.Controls.Add(searchBox);
                 searchWrap.Click += delegate { searchBox.Focus(); };
@@ -826,11 +847,26 @@ namespace WinTune
                 Button status = MakeButton("查看网络状态", 0, 44);
                 status.Click += delegate { ShowTextDialogAsync("网络状态", delegate { return NetStatus.Collect(); }); };
                 bar.Controls.Add(status);
+                Button flushDns = MakeButton("清理DNS缓存", 0, 44);
+                flushDns.Click += delegate
+                {
+                    ShowTextDialogAsync("清理DNS缓存", delegate
+                    {
+                        string output;
+                        int code = Runner.Run("ipconfig.exe /flushdns", out output, 60);
+                        Logger.Log("清理DNS缓存 退出码 " + code + " " + output);
+                        return code == 0
+                            ? "✓ DNS 缓存已清理。\n" + output
+                            : "✗ 清理失败（退出码 " + code + "）\n" + output;
+                    });
+                };
+                bar.Controls.Add(flushDns);
                 string[,] presets = new string[,] {
                     { "默认预设", "netdefault" }, { "普通宽带", "broadband" },
                     { "游戏低延迟", "gaming" }, { "下载优化", "download" } };
                 List<Button> presetBtns = new List<Button>();
                 presetBtns.Add(status);
+                presetBtns.Add(flushDns);
                 for (int pi = 0; pi < presets.GetLength(0); pi++)
                 {
                     string key = presets[pi, 1];
@@ -902,7 +938,7 @@ namespace WinTune
 
             Panel bottom = new Panel();
             bottom.Dock = DockStyle.Fill;
-            detailLabel = MakeLabel("勾选或取消勾选后点「应用」生效（该禁用的禁用、该启用的启用，取消勾选 = 恢复默认）。", 12, 6, 9.5f, false);
+            detailLabel = MakeLabel("勾选后点「应用」只优化勾选项；未勾选不还原。恢复默认：勾选后点「还原」。", 12, 6, 9.5f, false);
             detailLabel.AutoSize = false; detailLabel.Width = 600; detailLabel.Height = 40;
             bottom.Controls.Add(detailLabel);
             countLabel = MakeLabel("", 12, 50, 9.5f, true);
@@ -973,11 +1009,13 @@ namespace WinTune
                     rebuilding = true; e.Item.Checked = false; rebuilding = false;
                     return;
                 }
-                bulkClearedIds.Remove(t.Id);
-                // 勾回原状态（已优化项重新勾选、未优化项取消勾选）不是
-                // 变更，不进待应用队列，避免计数比实际变更多。
-                if (IsNoOpCheck(t, e.Item.Checked)) pendingChecks.Remove(t.Id);
-                else pendingChecks[t.Id] = e.Item.Checked;
+                if (e.Item.Checked) bulkClearedIds.Remove(t.Id);
+                else bulkClearedIds.Add(t.Id);
+                // 应用只执行勾选项：取消勾选只清待应用，绝不排队还原
+                // 未勾选项（还原走「还原」按钮，作用于勾选项）。
+                if (!e.Item.Checked || IsNoOpCheck(t, true))
+                    pendingChecks.Remove(t.Id);
+                else pendingChecks[t.Id] = true;
                 UpdatePendingLabel();
             };
             list.SelectedIndexChanged += delegate
@@ -1153,8 +1191,10 @@ namespace WinTune
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
                     string state;
+                    ProbeSemaphore.WaitOne();
                     try { state = Reg.State(t); }
                     catch { state = "未知"; }
+                    finally { ProbeSemaphore.Release(); }
                     // 代次已过期（切页/应用后清缓存）不写回旧状态，
                     // 否则下次重建显示错误勾选/已优化数。
                     if (seq == stateSeq)
@@ -1203,6 +1243,7 @@ namespace WinTune
         void ComputeStatesAsync(List<TuneItem> items,
             Action<Dictionary<string, string>> done)
         {
+            int seq = stateSeq;
             Dictionary<string, string> states = new Dictionary<string, string>();
             if (items.Count == 0) { done(states); return; }
             int[] remaining = new int[] { items.Count };
@@ -1217,7 +1258,8 @@ namespace WinTune
                     catch { state = "未知"; }
                     finally { ProbeSemaphore.Release(); }
                     lock (states) states[t.Id] = state;
-                    lock (knownStates) knownStates[t.Id] = state;
+                    if (seq == stateSeq)
+                        lock (knownStates) knownStates[t.Id] = state;
                     if (System.Threading.Interlocked.Decrement(ref remaining[0]) == 0)
                     {
                         try
@@ -1235,7 +1277,10 @@ namespace WinTune
             if (countLabel == null || countLabel.IsDisposed) return;
             int moduleTotal = 0, enabled = 0;
             foreach (TuneItem t in allItems)
-                if (t.Module == currentModule)
+            {
+                string reason;
+                if (t.Module == currentModule && Reg.Applicable(t, out reason)
+                    && (t.Entries.Count > 0 || !string.IsNullOrEmpty(t.StateProbe)))
                 {
                     moduleTotal++;
                     // 只读已知状态，不在计数时同步触发慢探测（旧实现
@@ -1245,9 +1290,14 @@ namespace WinTune
                     lock (knownStates) hasSt = knownStates.TryGetValue(t.Id, out st);
                     if (hasSt)
                     { if (st == "已优化") enabled++; }
-                    else if (!CmdState.IsSlow(t) && Reg.State(t) == "已优化")
-                        enabled++;
+                    else if (!CmdState.IsSlow(t))
+                    {
+                        st = Reg.State(t);
+                        lock (knownStates) knownStates[t.Id] = st;
+                        if (st == "已优化") enabled++;
+                    }
                 }
+            }
             int shown = (list == null || list.IsDisposed) ? 0 : list.Items.Count;
             countLabel.Text = GlobalSearchActive()
                 ? "全项目搜索「" + searchBox.Text.Trim() + "」显示 " + shown + " 项"
@@ -1305,9 +1355,10 @@ namespace WinTune
                 if (t.Module != currentModule
                     && !(GlobalSearchActive() && SearchMatches(t, searchBox.Text.Trim())))
                     continue;
+                if (!kv.Value) continue;
                 string reason;
                 if (!Reg.Applicable(t, out reason)) continue;
-                if (IsNoOpCheck(t, kv.Value)) continue;
+                if (IsNoOpCheck(t, true)) continue;
                 n++;
             }
             return n;
@@ -1340,11 +1391,14 @@ namespace WinTune
             {
                 int dn = 0;
                 foreach (TuneItem t in allItems)
-                    if (t.Module == currentModule)
-                    { bulkClearedIds.Remove(t.Id); pendingChecks[t.Id] = false; dn++; }
+                {
+                    string reason;
+                    if (t.Module == currentModule && Reg.Applicable(t, out reason))
+                    { bulkClearedIds.Remove(t.Id); pendingChecks[t.Id] = true; dn++; }
+                }
                 RebuildList();
                 if (detailLabel != null)
-                    detailLabel.Text = "默认预设：待应用 " + PendingCountForCurrentWindow() + " 项（只勾选，未执行）。点「应用」恢复默认。";
+                    detailLabel.Text = "默认预设：已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未执行）。点「还原」恢复默认，点「应用」只优化勾选项。";
                 return;
             }
             List<TuneItem> candidates = new List<TuneItem>();
@@ -1359,6 +1413,15 @@ namespace WinTune
             if (detailLabel != null && !detailLabel.IsDisposed)
                 detailLabel.Text = "正在检测当前状态…";
             string moduleAtStart = currentModule;
+            // 预设只勾选：清掉本模块残留的未勾选待还原，绝不取消其它已优化
+            List<string> stale = new List<string>();
+            foreach (KeyValuePair<string, bool> kv in pendingChecks)
+            {
+                TuneItem pt;
+                if (!kv.Value && byId.TryGetValue(kv.Key, out pt)
+                    && pt.Module == currentModule) stale.Add(kv.Key);
+            }
+            foreach (string k in stale) pendingChecks.Remove(k);
             ComputeStatesAsync(candidates, delegate(Dictionary<string, string> states)
             {
                 if (currentModule != moduleAtStart || applying) return;
@@ -1472,6 +1535,10 @@ namespace WinTune
         void CheckRecommended()
         {
             if (list == null || list.IsDisposed) return;
+            List<string> stale = new List<string>();
+            foreach (KeyValuePair<string, bool> kv in pendingChecks)
+                if (!kv.Value) stale.Add(kv.Key);
+            foreach (string k in stale) pendingChecks.Remove(k);
             int n = 0;
             foreach (ListViewItem li in list.Items)
             {
@@ -1615,6 +1682,7 @@ namespace WinTune
                 if (t.Module != currentModule
                     && !(GlobalSearchActive() && SearchMatches(t, searchBox.Text.Trim()))) continue;
                 doneKeys.Add(kv.Key);
+                if (!kv.Value) continue; // 未勾选不还原，应用只执行勾选项
                 if (t.Entries.Count == 0 && t.StateProbe == null)
                 {
                     if (kv.Value) toOptimize.Add(t); // 一次性动作：勾选 = 执行
@@ -2094,6 +2162,7 @@ namespace WinTune
                         }
                         Logger.Log("失败 " + t.Name + " : " + ex.Message);
                     }
+                    CmdState.Invalidate();
                     compare.Add(t.Name + "\t" + before[t.Id] + "\t" + Reg.State(t) + "\t" + result);
                     Logger.Log((restoreToDefault ? "禁用 " : "开启 ") + t.Name + " -> " + result);
                     if (progress != null && !progress.IsDisposed && progress.Value < progress.Maximum)
@@ -2124,6 +2193,7 @@ namespace WinTune
                 try { File.WriteAllText(compareFile, csb.ToString(), Encoding.UTF8); } catch { }
 
                 // 应用改了状态：清掉这批项的旧状态显示，后台重新探测
+                CmdState.Invalidate();
                 lock (knownStates)
                     foreach (TuneItem t in items) knownStates.Remove(t.Id);
                 RebuildList();

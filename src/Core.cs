@@ -1383,7 +1383,7 @@ namespace WinTune
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
-                req.UserAgent = "WinTune";
+                req.UserAgent = SpeedUserAgent;
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (StreamReader reader = new StreamReader(resp.GetResponseStream()))
                     return reader.ReadToEnd().Trim();
@@ -1479,6 +1479,41 @@ namespace WinTune
             SpeedNode node = SpeedNodes[nodeIndex];
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== 外网测速 " + Now() + " ===");
+            // 预检所选节点：Cloudflare 等端点会 403 拒绝非浏览器客户端，
+            // 直接测只会报下载失败。预检不过自动换可用节点并注明，
+            // 顺序：所选 → 国内高校 → 其余节点，最多试 6 个。
+            string probeErr;
+            if (!ProbeSpeedNode(node, out probeErr))
+            {
+                sb.AppendLine("△ 所选节点 " + node.Name + " 预检失败（"
+                    + probeErr + "），自动换节点…");
+                SpeedNode fallback = null;
+                int tried = 0;
+                for (int pass = 0; pass < 2 && fallback == null; pass++)
+                {
+                    for (int i = 0; i < SpeedNodes.Length && tried < 6; i++)
+                    {
+                        if (i == nodeIndex) continue;
+                        bool domestic = SpeedNodes[i].Name.StartsWith("中国");
+                        if ((pass == 0) != domestic) continue;
+                        tried++;
+                        string err;
+                        if (ProbeSpeedNode(SpeedNodes[i], out err))
+                        { fallback = SpeedNodes[i]; break; }
+                        sb.AppendLine("△ 节点 " + SpeedNodes[i].Name
+                            + " 预检失败（" + err + "）");
+                    }
+                }
+                if (fallback != null)
+                {
+                    node = fallback;
+                    sb.AppendLine("✓ 已切换到可用节点：" + node.Name
+                        + "（结果代表该节点线路，非原选地区）");
+                }
+                else
+                    sb.AppendLine("✗ 预检的节点都不可用，仍按所选节点测一次；"
+                        + "若失败请换地区或先跑外网诊断。");
+            }
             sb.AppendLine("节点：" + node.Name + "（" + node.Host + "）");
             sb.AppendLine("方式：" + (threads == 1 ? "单线（1 线程）"
                 : "多线（" + threads + " 线程）")
@@ -1509,6 +1544,71 @@ namespace WinTune
             Logger.Log("外网测速完成\n" + text);
             return text;
         }
+
+        // 节点预检：小流量下载+上传各一次，403/404/超时即判不可用。
+        static bool ProbeSpeedNode(SpeedNode node, out string error)
+        {
+            error = null;
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            try
+            {
+                string u = node.DownloadUrl
+                    + (node.DownloadUrl.Contains("?") ? "&" : "?")
+                    + "r=" + Guid.NewGuid().ToString("N");
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(u);
+                req.Timeout = 6000;
+                req.ReadWriteTimeout = 6000;
+                req.UserAgent = SpeedUserAgent;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream stream = resp.GetResponseStream())
+                {
+                    byte[] buf = new byte[65536];
+                    int total = 0, n;
+                    while (total < 262144
+                        && (n = stream.Read(buf, 0, buf.Length)) > 0)
+                        total += n;
+                    if (total < 65536)
+                    { error = "下载数据太少（" + total + " 字节）"; return false; }
+                }
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse r = ex.Response as HttpWebResponse;
+                error = r != null
+                    ? "下载 HTTP " + (int)r.StatusCode + " " + r.StatusDescription
+                    : "下载 " + ex.Message;
+                return false;
+            }
+            catch (Exception ex) { error = "下载 " + ex.Message; return false; }
+            try
+            {
+                byte[] payload = new byte[65536];
+                new Random(7).NextBytes(payload);
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(node.UploadUrl);
+                req.Method = "POST";
+                req.Timeout = 6000;
+                req.ReadWriteTimeout = 6000;
+                req.UserAgent = SpeedUserAgent;
+                req.ContentLength = payload.Length;
+                using (Stream stream = req.GetRequestStream())
+                    stream.Write(payload, 0, payload.Length);
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse r = ex.Response as HttpWebResponse;
+                error = r != null
+                    ? "上传 HTTP " + (int)r.StatusCode + " " + r.StatusDescription
+                    : "上传 " + ex.Message;
+                return false;
+            }
+            catch (Exception ex) { error = "上传 " + ex.Message; return false; }
+            return true;
+        }
+
+        const string SpeedUserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            + "(KHTML, like Gecko) Chrome/126.0 Safari/537.36 WinTune";
 
         static int ClampThreads(int threads)
         {
@@ -1623,7 +1723,7 @@ namespace WinTune
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(u);
                     req.Timeout = 10000;
                     req.ReadWriteTimeout = 15000;
-                    req.UserAgent = "WinTune";
+                    req.UserAgent = SpeedUserAgent;
                     req.CachePolicy = new System.Net.Cache.RequestCachePolicy(
                         System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
                     try
@@ -1668,7 +1768,7 @@ namespace WinTune
                     req.Method = "POST";
                     req.Timeout = 10000;
                     req.ReadWriteTimeout = 15000;
-                    req.UserAgent = "WinTune";
+                    req.UserAgent = SpeedUserAgent;
                     req.AllowWriteStreamBuffering = false;
                     // 每请求固定 8MB（LibreSpeed empty.php 对定长 POST
                     // 兼容最好），发完再发下一请求，直到限时/上限。
