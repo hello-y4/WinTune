@@ -2,7 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Management;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Security.Principal;
+using System.ServiceProcess;
 using System.Text;
 using Microsoft.Win32;
 
@@ -1073,6 +1077,368 @@ namespace WinTune
         }
     }
 
+    // ===== 网络诊断 / 网速测试（网络优化页按钮，后台采集）=====
+    // 内网：网关延迟、DNS 服务器、局域网已知设备连通（ARP 表内主机，
+    // 不做网段扫描）；外网：公网延迟/丢包、DNS 解析、出口 IP；
+    // 测速：Cloudflare 公开测速接口下载/上传，限时采样算速率。
+    // 全部结果进日志；无网络时明确提示离线，不假装测出数值。
+    public static class NetDiag
+    {
+        static string Now()
+        { return DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"); }
+
+        // ping count 次，返回 "平均 X ms，丢包 Y%"；全丢返回 null
+        static string PingStat(string host, int count, out double avgMs, out int lossPct)
+        {
+            avgMs = -1; lossPct = 100;
+            long total = 0; int ok = 0;
+            for (int i = 0; i < count; i++)
+            {
+                try
+                {
+                    using (Ping ping = new Ping())
+                    {
+                        PingReply r = ping.Send(host, 1000);
+                        if (r != null && r.Status == IPStatus.Success)
+                        { ok++; total += r.RoundtripTime; }
+                    }
+                }
+                catch { }
+            }
+            lossPct = (count - ok) * 100 / count;
+            if (ok == 0) return null;
+            avgMs = (double)total / ok;
+            return "平均 " + avgMs.ToString("0") + " ms，丢包 " + lossPct + "%";
+        }
+
+        static List<string> Gateways()
+        {
+            List<string> list = new List<string>();
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    foreach (GatewayIPAddressInformation g in
+                        ni.GetIPProperties().GatewayAddresses)
+                    {
+                        string ip = g.Address.ToString();
+                        if (g.Address.AddressFamily == AddressFamily.InterNetwork
+                            && ip != "0.0.0.0" && !list.Contains(ip))
+                            list.Add(ip);
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        static List<string> DnsServers()
+        {
+            List<string> list = new List<string>();
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    foreach (IPAddress dns in ni.GetIPProperties().DnsAddresses)
+                    {
+                        string ip = dns.ToString();
+                        if (!list.Contains(ip)) list.Add(ip);
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        // DNS 解析计时（可能命中系统缓存，已注明）；失败/超时返回 null
+        static string DnsResolve(string host, out long ms)
+        {
+            ms = -1;
+            try
+            {
+                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+                IAsyncResult ar = Dns.BeginGetHostEntry(host, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(3000)) return null;
+                IPHostEntry entry = Dns.EndGetHostEntry(ar);
+                sw.Stop();
+                ms = sw.ElapsedMilliseconds;
+                if (entry.AddressList.Length == 0) return null;
+                return entry.AddressList[0].ToString();
+            }
+            catch { return null; }
+        }
+
+        public static string LanDiagnose()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== 内网诊断 " + Now() + " ===");
+            sb.AppendLine();
+            List<string> gateways = Gateways();
+            if (gateways.Count == 0)
+                sb.AppendLine("✗ 未检测到默认网关：网线/Wi-Fi 可能未连接，或网卡被禁用。");
+            foreach (string gw in gateways)
+            {
+                double avg; int loss;
+                string stat = PingStat(gw, 4, out avg, out loss);
+                sb.AppendLine(stat == null
+                    ? "✗ 网关 " + gw + " 不通（4 次全丢包）：检查网线/路由器，或网关禁 ping。"
+                    : (loss > 0 ? "△" : "✓") + " 网关 " + gw + "：" + stat
+                        + (avg > 10 ? "（内网延迟偏高，Wi-Fi 信号或路由器负载问题）" : ""));
+            }
+            List<string> dns = DnsServers();
+            sb.AppendLine();
+            sb.AppendLine("[DNS 服务器] " + (dns.Count == 0 ? "未配置" : string.Join("、", dns.ToArray())));
+            foreach (string d in dns)
+            {
+                double avg; int loss;
+                string stat = PingStat(d, 2, out avg, out loss);
+                sb.AppendLine(stat == null
+                    ? "△ DNS " + d + " ping 不通（可能禁 ping，不代表解析不可用）"
+                    : "✓ DNS " + d + "：" + stat);
+            }
+            long dnsMs;
+            string resolved = DnsResolve("www.baidu.com", out dnsMs);
+            sb.AppendLine(resolved == null
+                ? "✗ DNS 解析 www.baidu.com 失败/超时：DNS 服务器不可用或无外网。"
+                : "✓ DNS 解析 www.baidu.com -> " + resolved + "，耗时 " + dnsMs
+                    + " ms（可能命中系统缓存）");
+            sb.AppendLine();
+            sb.AppendLine("[局域网设备连通]（ARP 表已知主机，最多测 8 台，不扫网段）");
+            List<string> neighbors = ArpNeighbors(gateways);
+            if (neighbors.Count == 0)
+                sb.AppendLine("△ ARP 表为空：先访问一次局域网设备再测，或本机刚开机。");
+            int reachable = 0;
+            foreach (string host in neighbors)
+            {
+                double avg; int loss;
+                string stat = PingStat(host, 2, out avg, out loss);
+                if (stat != null) reachable++;
+                sb.AppendLine(stat == null
+                    ? "△ " + host + " 不通（可能已关机/休眠或禁 ping）"
+                    : "✓ " + host + "：" + stat);
+            }
+            if (neighbors.Count > 0)
+                sb.AppendLine("已知设备 " + neighbors.Count + " 台，连通 " + reachable + " 台。");
+            string text = sb.ToString();
+            Logger.Log("内网诊断完成\n" + text);
+            return text;
+        }
+
+        static List<string> ArpNeighbors(List<string> exclude)
+        {
+            List<string> list = new List<string>();
+            try
+            {
+                string output = Runner.Capture("arp.exe -a");
+                foreach (string raw in output.Split('\n'))
+                {
+                    string line = raw.Trim();
+                    string[] parts = line.Split(new char[] { ' ', '\t' },
+                        StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length < 2) continue;
+                    IPAddress ip;
+                    if (!IPAddress.TryParse(parts[0], out ip)) continue;
+                    if (ip.AddressFamily != AddressFamily.InterNetwork) continue;
+                    string s = ip.ToString();
+                    if (s.EndsWith(".255") || s.StartsWith("224.") || s.StartsWith("239."))
+                        continue;
+                    if (exclude.Contains(s) || list.Contains(s)) continue;
+                    list.Add(s);
+                    if (list.Count >= 8) break;
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        public static string WanDiagnose()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== 外网诊断 " + Now() + " ===");
+            sb.AppendLine();
+            string[] targets = new string[] { "223.5.5.5", "114.114.114.114", "8.8.8.8" };
+            string[] names = new string[] { "阿里 DNS", "114 DNS", "Google DNS" };
+            // 三个目标并行 ping，总耗时约等于单个目标
+            string[] results = new string[targets.Length];
+            int[] left = new int[] { targets.Length };
+            using (System.Threading.ManualResetEvent done =
+                new System.Threading.ManualResetEvent(false))
+            {
+                for (int i = 0; i < targets.Length; i++)
+                {
+                    int idx = i;
+                    System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        double avg; int loss;
+                        string stat = PingStat(targets[idx], 4, out avg, out loss);
+                        results[idx] = stat == null
+                            ? "✗ " + names[idx] + " " + targets[idx] + " 不通（4 次全丢包）"
+                            : (loss > 0 ? "△" : "✓") + " " + names[idx] + " "
+                                + targets[idx] + "：" + stat;
+                        if (System.Threading.Interlocked.Decrement(ref left[0]) == 0)
+                            done.Set();
+                    });
+                }
+                done.WaitOne(15000);
+            }
+            bool anyUp = false;
+            foreach (string r in results)
+            {
+                if (r == null) continue;
+                if (r.StartsWith("✓") || r.StartsWith("△")) anyUp = true;
+                sb.AppendLine(r);
+            }
+            sb.AppendLine();
+            long ms1, ms2;
+            string r1 = DnsResolve("www.baidu.com", out ms1);
+            sb.AppendLine(r1 == null
+                ? "✗ DNS 解析 www.baidu.com 失败/超时"
+                : "✓ DNS 解析 www.baidu.com -> " + r1 + "，耗时 " + ms1 + " ms（可能命中缓存）");
+            string r2 = DnsResolve("www.google.com", out ms2);
+            sb.AppendLine(r2 == null
+                ? "△ DNS 解析 www.google.com 失败/超时（国内网络常见，不代表断网）"
+                : "✓ DNS 解析 www.google.com -> " + r2 + "，耗时 " + ms2 + " ms（可能命中缓存）");
+            sb.AppendLine();
+            string exitIp = ExitIp();
+            sb.AppendLine(exitIp == null
+                ? "✗ 出口 IP 获取失败：无外网，或测速/查询接口被拦截。"
+                : "✓ 出口 IP：" + exitIp + "（经系统代理时为代理出口）");
+            if (!anyUp && exitIp == null)
+                sb.AppendLine("\n结论：外网不通。先看内网诊断网关是否通，再查路由器/宽带。");
+            string text = sb.ToString();
+            Logger.Log("外网诊断完成\n" + text);
+            return text;
+        }
+
+        static string HttpGetText(string url, int timeoutMs)
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.UserAgent = "WinTune";
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader reader = new StreamReader(resp.GetResponseStream()))
+                    return reader.ReadToEnd().Trim();
+            }
+            catch { return null; }
+        }
+
+        static string ExitIp()
+        {
+            string ip = HttpGetText("https://api.ipify.org", 5000);
+            if (string.IsNullOrEmpty(ip))
+                ip = HttpGetText("https://ifconfig.me/ip", 5000);
+            IPAddress parsed;
+            return ip != null && IPAddress.TryParse(ip, out parsed) ? ip : null;
+        }
+
+        // 下载/上传测速：Cloudflare 公开接口，限时采样（下载最多 25MB/
+        // 15 秒，上传最多 10MB/10 秒，先到为准），按实际字节/耗时算速率。
+        public static string SpeedTest()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("=== 网速测试 " + Now() + " ===");
+            sb.AppendLine("测速节点：Cloudflare（speed.cloudflare.com），结果受节点距离/代理影响，");
+            sb.AppendLine("与宽带标称速率对比时请关代理、插网线再测。");
+            sb.AppendLine();
+            double downMbps, upMbps;
+            string downErr = DownloadTest(out downMbps);
+            sb.AppendLine(downErr != null
+                ? "✗ 下载测速失败：" + downErr
+                : "✓ 下载速度：" + downMbps.ToString("0.0") + " Mbps（约 "
+                    + (downMbps / 8).ToString("0.0") + " MB/s）");
+            string upErr = UploadTest(out upMbps);
+            sb.AppendLine(upErr != null
+                ? "✗ 上传测速失败：" + upErr
+                : "✓ 上传速度：" + upMbps.ToString("0.0") + " Mbps（约 "
+                    + (upMbps / 8).ToString("0.0") + " MB/s）");
+            if (downErr != null && upErr != null)
+                sb.AppendLine("\n下载上传都失败：当前可能离线，或测速接口被代理/防火墙拦截。先跑外网诊断。");
+            string text = sb.ToString();
+            Logger.Log("网速测试完成\n" + text);
+            return text;
+        }
+
+        static string DownloadTest(out double mbps)
+        {
+            mbps = 0;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(
+                    "https://speed.cloudflare.com/__down?bytes=25000000");
+                req.Timeout = 10000;
+                req.ReadWriteTimeout = 15000;
+                req.UserAgent = "WinTune";
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream stream = resp.GetResponseStream())
+                {
+                    byte[] buf = new byte[65536];
+                    long total = 0;
+                    System.Diagnostics.Stopwatch sw =
+                        System.Diagnostics.Stopwatch.StartNew();
+                    int n;
+                    while ((n = stream.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        total += n;
+                        if (sw.ElapsedMilliseconds >= 15000) break;
+                    }
+                    sw.Stop();
+                    if (total < 100000 || sw.ElapsedMilliseconds < 200)
+                        return "数据量太小，无法测速（连接可能被中断）";
+                    mbps = total * 8.0 / (sw.ElapsedMilliseconds / 1000.0) / 1000000.0;
+                    return null;
+                }
+            }
+            catch (Exception ex) { return ex.Message; }
+        }
+
+        static string UploadTest(out double mbps)
+        {
+            mbps = 0;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                byte[] payload = new byte[1024 * 1024];
+                new Random(12345).NextBytes(payload); // 不可压缩，避免中间压缩虚高
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(
+                    "https://speed.cloudflare.com/__up");
+                req.Method = "POST";
+                req.Timeout = 10000;
+                req.ReadWriteTimeout = 15000;
+                req.UserAgent = "WinTune";
+                req.AllowWriteStreamBuffering = false;
+                req.SendChunked = true; // 限时采样：发满 10MB 或 10 秒先到为准
+                long total = 0;
+                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+                using (Stream stream = req.GetRequestStream())
+                {
+                    for (int i = 0; i < 10; i++)
+                    {
+                        stream.Write(payload, 0, payload.Length);
+                        stream.Flush();
+                        total += payload.Length;
+                        if (sw.ElapsedMilliseconds >= 10000) break;
+                    }
+                }
+                sw.Stop();
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+                if (total < 100000 || sw.ElapsedMilliseconds < 200)
+                    return "数据量太小，无法测速（连接可能被中断）";
+                mbps = total * 8.0 / (sw.ElapsedMilliseconds / 1000.0) / 1000000.0;
+                return null;
+            }
+            catch (Exception ex) { return ex.Message; }
+        }
+    }
+
     // ===== 状态型命令项检测 =====
     // 纯命令项若有可读的当前状态（netsh show / 注册表 / WMI / 服务），
     // TuneItem.StateProbe 指向这里的探测键，状态显示已优化/默认/自定义，
@@ -1085,26 +1451,80 @@ namespace WinTune
         static readonly object Gate = new object();
         static readonly Dictionary<string, string> Cache = new Dictionary<string, string>();
         static readonly Dictionary<string, DateTime> CacheAt = new Dictionary<string, DateTime>();
+        static readonly Dictionary<string, object> KeyLocks = new Dictionary<string, object>();
+        static int generation = 0;
 
         public static void Invalidate()
         {
-            lock (Gate) { Cache.Clear(); CacheAt.Clear(); }
+            lock (Gate) { Cache.Clear(); CacheAt.Clear(); generation++; }
             OrgPolicy.InvalidateCache();
         }
 
+        // 按 key 加锁：同 key 并发只抓一次（防重复起进程/WMI），
+        // 不同 key 并行抓（旧实现全程持全局锁，共享页的 PowerShell/
+        // 防火墙 COM/WMI 服务表被迫串行，打开页面要等全部探完）。
         static string Cached(string key, int ttlSec, Func<string> fetch)
         {
+            object keyLock;
             lock (Gate)
             {
                 string v; DateTime at;
                 if (Cache.TryGetValue(key, out v) && CacheAt.TryGetValue(key, out at)
                     && (DateTime.Now - at).TotalSeconds < ttlSec)
                     return v;
+                if (!KeyLocks.TryGetValue(key, out keyLock))
+                {
+                    keyLock = new object();
+                    KeyLocks[key] = keyLock;
+                }
+            }
+            lock (keyLock)
+            {
+                lock (Gate)
+                {
+                    string v; DateTime at;
+                    if (Cache.TryGetValue(key, out v) && CacheAt.TryGetValue(key, out at)
+                        && (DateTime.Now - at).TotalSeconds < ttlSec)
+                        return v;
+                }
+                int gen;
+                lock (Gate) gen = generation;
                 string fresh = null;
                 try { fresh = fetch(); } catch { fresh = null; }
-                Cache[key] = fresh;
-                CacheAt[key] = DateTime.Now;
+                lock (Gate)
+                {
+                    // 抓取期间发生过 Invalidate（应用改了系统状态）：
+                    // 这份结果可能是旧值，不写回缓存毒害后续回读。
+                    if (gen == generation)
+                    {
+                        Cache[key] = fresh;
+                        CacheAt[key] = DateTime.Now;
+                    }
+                }
                 return fresh;
+            }
+        }
+
+        // 慢探测 = 起进程（netsh/PowerShell/manage-bde 等）/ WMI /
+        // 防火墙 COM 全表枚举 / 组织策略递归计数。列表页先显示、
+        // 后台并行探这类项；纯注册表探测（Nagle/DNS/来宾/匿名等）
+        // 毫秒级，仍同步显示。
+        public static bool IsSlow(TuneItem t)
+        {
+            if (t == null || string.IsNullOrEmpty(t.StateProbe)) return false;
+            string kind = t.StateProbe.Split(':')[0];
+            switch (kind)
+            {
+                case "net_autotuning": case "net_ecn": case "net_rss":
+                case "net_rsc_off": case "net_congestion":
+                case "feature": case "firewall": case "fwgroup":
+                case "guest_off": case "lockout": case "bitlocker_decrypt":
+                case "defrag_schedule_off": case "trim_on":
+                case "lan_profile_private": case "svc_auto": case "svc_stop":
+                case "org_policy": case "org_edge": case "org_mdm": case "org_gpo":
+                    return true;
+                default:
+                    return false;
             }
         }
 
@@ -1264,7 +1684,7 @@ namespace WinTune
         // ---- netsh ----
         static string NetshGlobal()
         {
-            return Cached("netsh-global", 10, delegate
+            return Cached("netsh-global", 30, delegate
             { return RunOut("netsh.exe interface tcp show global", 15); });
         }
         static string NetshGlobalValue(string[] labels)
@@ -1273,7 +1693,7 @@ namespace WinTune
         }
         static string CongestionProvider()
         {
-            string output = Cached("netsh-supplemental", 10, delegate
+            string output = Cached("netsh-supplemental", 30, delegate
             { return RunOut("netsh.exe interface tcp show supplemental", 15); });
             if (string.IsNullOrEmpty(output)) return null;
             string template = "", provider = null, only = null;
@@ -1492,7 +1912,7 @@ namespace WinTune
         // ---- 防火墙 ----
         static string FirewallState(bool wantOn)
         {
-            string output = Cached("fw-allprofiles", 10, delegate
+            string output = Cached("fw-allprofiles", 30, delegate
             { return RunOut("netsh.exe advfirewall show allprofiles state", 15); });
             if (string.IsNullOrEmpty(output)) return null;
             int on = 0, off = 0;
@@ -1519,10 +1939,12 @@ namespace WinTune
         // 数 Enabled。全部启用=已优化，部分=自定义，未启用=默认。
         static string FwGroupCounts(string group)
         {
-            string guid = group == "discovery" ? "@FirewallAPI.dll,-32752" : "@FirewallAPI.dll,-28502";
-            return Cached("fwgroup:" + group, 10, delegate
+            // 两组共用一趟全表枚举（旧实现每组各枚举全部规则一遍，
+            // 反射逐条读 Grouping，是共享页最慢的探测之一）。
+            // 缓存值格式："发现yes/total|共享yes/total"，无规则为 0/0。
+            string both = Cached("fwgroups", 30, delegate
             {
-                int yes = 0, no = 0;
+                int discYes = 0, discNo = 0, shareYes = 0, shareNo = 0;
                 Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
                 if (policyType == null) return null;
                 object policy = Activator.CreateInstance(policyType);
@@ -1539,11 +1961,15 @@ namespace WinTune
                             Type rt = rule.GetType();
                             string grouping = Convert.ToString(rt.InvokeMember("Grouping",
                                 System.Reflection.BindingFlags.GetProperty, null, rule, null));
-                            if (!string.Equals(grouping, guid, StringComparison.OrdinalIgnoreCase))
-                                continue;
+                            bool isDisc = string.Equals(grouping, "@FirewallAPI.dll,-32752",
+                                StringComparison.OrdinalIgnoreCase);
+                            bool isShare = !isDisc && string.Equals(grouping,
+                                "@FirewallAPI.dll,-28502", StringComparison.OrdinalIgnoreCase);
+                            if (!isDisc && !isShare) continue;
                             bool enabled = Convert.ToBoolean(rt.InvokeMember("Enabled",
                                 System.Reflection.BindingFlags.GetProperty, null, rule, null));
-                            if (enabled) yes++; else no++;
+                            if (isDisc) { if (enabled) discYes++; else discNo++; }
+                            else { if (enabled) shareYes++; else shareNo++; }
                         }
                         catch { }
                         finally
@@ -1558,9 +1984,13 @@ namespace WinTune
                     if (System.Runtime.InteropServices.Marshal.IsComObject(policy))
                         System.Runtime.InteropServices.Marshal.ReleaseComObject(policy);
                 }
-                if (yes == 0 && no == 0) return null;
-                return yes + "/" + (yes + no);
+                return discYes + "/" + (discYes + discNo)
+                    + "|" + shareYes + "/" + (shareYes + shareNo);
             });
+            if (string.IsNullOrEmpty(both)) return null;
+            string[] parts = both.Split('|');
+            string counts = group == "discovery" ? parts[0] : parts[1];
+            return counts == "0/0" ? null : counts;
         }
         static string FwGroupState(string group)
         {
@@ -1812,14 +2242,20 @@ namespace WinTune
         }
         static string LanProfileState()
         {
-            string output = Cached("lan-profile", 15, delegate
+            // 缓存值 = 已连接网络类别列表，如 "Private,Public"。
+            // 优先走 Network List Manager COM（不起进程）；旧实现每次
+            // 冷探测起 PowerShell 跑 Get-NetConnectionProfile，光进程
+            // 启动+模块加载就要数秒。COM 读不到时回退 PowerShell。
+            string output = Cached("lan-profile", 30, delegate
             {
+                string com = LanCategoriesCom();
+                if (!string.IsNullOrEmpty(com)) return com;
                 return RunOut("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command " +
                     "\"Get-NetConnectionProfile | ForEach-Object { $_.NetworkCategory }\"", 20);
             });
             if (string.IsNullOrEmpty(output)) return null;
             int priv = 0, pub = 0;
-            foreach (string raw in output.Split('\n'))
+            foreach (string raw in output.Split(new char[] { '\n', ',' }))
             {
                 string line = raw.Trim();
                 if (line == "Private" || line == "DomainAuthenticated") priv++;
@@ -1830,23 +2266,102 @@ namespace WinTune
             if (priv == 0) return "默认";
             return "自定义";
         }
+        // INetworkListManager.GetNetworks(NLM_ENUM_NETWORK_CONNECTED=1)
+        // 只列已连接网络（与 Get-NetConnectionProfile 同口径，注册表
+        // NetworkList 里有历史残留配置不能直接数）。GetCategory:
+        // 0=Public 1=Private 2=DomainAuthenticated。
+        static string LanCategoriesCom()
+        {
+            try
+            {
+                Type nlmType = Type.GetTypeFromCLSID(
+                    new Guid("{DCB00C01-570F-4A9B-8D69-199FDBA5723B}"));
+                if (nlmType == null) return null;
+                object nlm = Activator.CreateInstance(nlmType);
+                try
+                {
+                    object networks = nlmType.InvokeMember("GetNetworks",
+                        System.Reflection.BindingFlags.InvokeMethod, null, nlm,
+                        new object[] { 1 });
+                    System.Collections.IEnumerable list =
+                        networks as System.Collections.IEnumerable;
+                    if (list == null) return null;
+                    List<string> cats = new List<string>();
+                    foreach (object net in list)
+                    {
+                        try
+                        {
+                            int cat = Convert.ToInt32(net.GetType().InvokeMember(
+                                "GetCategory",
+                                System.Reflection.BindingFlags.InvokeMethod, null, net, null));
+                            cats.Add(cat == 0 ? "Public"
+                                : (cat == 1 ? "Private" : "DomainAuthenticated"));
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (net != null && System.Runtime.InteropServices.Marshal.IsComObject(net))
+                                System.Runtime.InteropServices.Marshal.ReleaseComObject(net);
+                        }
+                    }
+                    return cats.Count == 0 ? null : string.Join(",", cats.ToArray());
+                }
+                finally
+                {
+                    if (System.Runtime.InteropServices.Marshal.IsComObject(nlm))
+                        System.Runtime.InteropServices.Marshal.ReleaseComObject(nlm);
+                }
+            }
+            catch { return null; }
+        }
 
-        // ---- 服务（WMI 全表缓存）----
+        // ---- 服务（SCM 全表缓存）----
         // name -> "StartMode|State"，如 "Auto|Running" / "Manual|Stopped"
+        // 运行状态走 ServiceController.GetServices（直连 SCM），启动类型
+        // 读注册表 Start 值（2=Auto 3=Manual 4=Disabled，延迟自动也是 2，
+        // 与 Win32_Service.StartMode 口径一致）。旧实现 WMI Win32_Service
+        // 全表查询 notoriously 慢（秒级），是共享页卡顿主因之一。
         static Dictionary<string, string> Services()
         {
-            string raw = Cached("services", 15, delegate
+            string raw = Cached("services", 30, delegate
             {
-                StringBuilder sb = new StringBuilder();
+                try
+                {
+                    StringBuilder sb = new StringBuilder();
+                    foreach (ServiceController sc in ServiceController.GetServices())
+                    {
+                        using (sc)
+                        {
+                            string startMode = "Manual";
+                            string start = Reg.Read(new RegEntry("HKLM",
+                                @"SYSTEM\CurrentControlSet\Services\" + sc.ServiceName,
+                                "Start", "DWORD", null, null));
+                            if (start == "2") startMode = "Auto";
+                            else if (start == "4") startMode = "Disabled";
+                            else if (start == "0" || start == "1") startMode = "Boot";
+                            string state = sc.Status == ServiceControllerStatus.Running
+                                ? "Running"
+                                : (sc.Status == ServiceControllerStatus.Stopped
+                                    ? "Stopped" : sc.Status.ToString());
+                            sb.Append(sc.ServiceName).Append('|')
+                              .Append(startMode).Append('|')
+                              .Append(state).Append('\n');
+                        }
+                    }
+                    if (sb.Length > 0) return sb.ToString();
+                }
+                catch { }
+                // SCM 读不到时回退 WMI 全表
+                StringBuilder wmi = new StringBuilder();
                 using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
                     "SELECT Name,StartMode,State FROM Win32_Service"))
                 {
                     foreach (ManagementObject mo in searcher.Get())
-                        sb.Append(Convert.ToString(mo["Name"])).Append('|')
+                        wmi.Append(Convert.ToString(mo["Name"])).Append('|')
                           .Append(Convert.ToString(mo["StartMode"])).Append('|')
                           .Append(Convert.ToString(mo["State"])).Append('\n');
                 }
-                return sb.ToString();
+                return wmi.ToString();
             });
             Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (string.IsNullOrEmpty(raw)) return map;

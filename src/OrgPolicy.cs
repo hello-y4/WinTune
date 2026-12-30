@@ -561,6 +561,7 @@ namespace WinTune
         static readonly object ResidualGate = new object();
         static readonly Dictionary<string, int> ResidualCache = new Dictionary<string, int>();
         static readonly Dictionary<string, DateTime> ResidualCacheAt = new Dictionary<string, DateTime>();
+        static readonly Dictionary<string, object> ResidualLocks = new Dictionary<string, object>();
         public static void InvalidateCache()
         {
             lock (ResidualGate) { ResidualCache.Clear(); ResidualCacheAt.Clear(); }
@@ -569,8 +570,10 @@ namespace WinTune
         // 残留计数（状态检测用）：0 = 已清理干净。口径见上方统一规则；
         // 5 秒缓存防列表刷新反复递归数注册表，命令执行后由
         // CmdState.Invalidate 清掉，回读验证读最新值。
+        // 按 kind 加锁：四类计数可并行（列表页后台探测），同类只数一次。
         public static int ResidualCount(string kind)
         {
+            object kindLock;
             lock (ResidualGate)
             {
                 int cached; DateTime at;
@@ -578,9 +581,28 @@ namespace WinTune
                     && ResidualCacheAt.TryGetValue(kind, out at)
                     && (DateTime.Now - at).TotalSeconds < 5)
                     return cached;
+                if (!ResidualLocks.TryGetValue(kind, out kindLock))
+                {
+                    kindLock = new object();
+                    ResidualLocks[kind] = kindLock;
+                }
+            }
+            lock (kindLock)
+            {
+                lock (ResidualGate)
+                {
+                    int cached; DateTime at;
+                    if (ResidualCache.TryGetValue(kind, out cached)
+                        && ResidualCacheAt.TryGetValue(kind, out at)
+                        && (DateTime.Now - at).TotalSeconds < 5)
+                        return cached;
+                }
                 int n = ResidualCountFresh(kind);
-                ResidualCache[kind] = n;
-                ResidualCacheAt[kind] = DateTime.Now;
+                lock (ResidualGate)
+                {
+                    ResidualCache[kind] = n;
+                    ResidualCacheAt[kind] = DateTime.Now;
+                }
                 return n;
             }
         }
