@@ -175,51 +175,68 @@ namespace WinTune
         // 结尾有失败输出清单并 exit 1，全部成功 exit 0。
         static string PsCommand(string script)
         {
+            // 前置须紧凑：整条命令经 cmd /c 有 8191 字符上限，
+            // Policy/MDM 清理脚本本身已占大半（见 PolicyCleanCommand）。
+            // 前置须紧凑（别名/短消息）：整条命令经 cmd /c 有 8191
+            // 字符上限，Policy/MDM 清理脚本本身已占大半。
             string pre =
-                "$ErrorActionPreference='Continue'; $fails=@(); "
-                + "$b=Join-Path $env:SystemDrive ('WinTune-Policy-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss-fff)+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8)); "
-                + @"function Bak($k){ if(-not (Test-Path -LiteralPath $k)){return $true}; "
-                + @"if(-not (Test-Path $script:b)){New-Item -ItemType Directory -Force $script:b | Out-Null}; "
-                + @"$rp=$k -replace '^Registry::HKEY_USERS\\','HKU\' -replace '^HKLM:\\','HKLM\' -replace '^HKCU:\\','HKCU\'; "
-                + @"$h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($rp))).Replace('-','').Substring(0,12); $f=Join-Path $script:b (($rp -replace '[^A-Za-z0-9]+','_')+'-'+$h+'.reg'); "
-                + @"& reg.exe export $rp $f /y | Out-Null; "
-                + @"if($LASTEXITCODE -ne 0){$script:fails+=('备份失败,未删除 '+$k); return $false}; return $true }; "
+                "$ErrorActionPreference='Continue';$fails=@();"
+                + "$b=$env:SystemDrive+'\\WinTune-Policy-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss-fff)+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8);"
+                + @"function Fail($m){$global:fails+=$m};"
+                // 备份校验完整性：reg export 退出码 0 不够，文件须存在、
+                // 非空、首行是 .reg 头且含键段、SHA256 写进清单，任一
+                // 不过视为备份失败、不删除原键。读失败也不算键不存在。
+                + @"function Bak($k){try{if(-not(Test-Path $k -ea Stop)){return $true};"
+                + @"if(-not(Test-Path $global:b)){ni $global:b -Type Directory -Force -ea Stop>$null};"
+                + @"$rp=$k.Replace('Registry::HKEY_USERS\','HKU\').Replace('HKLM:\','HKLM\').Replace('HKCU:\','HKCU\');"
+                + @"$f=$global:b+'\'+($rp -replace '[^A-Za-z0-9]+','_')+'-'+[Math]::Abs($rp.GetHashCode())+'.reg';"
+                + @"& reg.exe export $rp $f /y>$null;if($LASTEXITCODE){throw 'reg export 失败'};"
+                + @"$fi=gi $f -ea Stop;if($fi.Length -le 0){throw '备份为空'};"
+                + @"$head=@(gc $f -TotalCount 4 -ea Stop);"
+                + @"if($head.Count -eq 0 -or $head[0] -notmatch 'Windows Registry Editor Version|REGEDIT4'){throw '备份头不正确'};"
+                + @"if(-not($head -match '^\[')){throw '备份无键段'};"
+                + @"$sha=(Get-FileHash $f -Algorithm SHA256 -ea Stop).Hash;"
+                + @"ac ($global:b+'\backup-manifest.txt') ($sha+' '+$fi.Name+' '+$rp) -Encoding UTF8 -ea Stop;return $true}"
+                + @"catch{Fail('备份失败未删 '+$k+':'+$_);return $false}};"
                 // 取所有权+授予管理员完全控制（PolicyManager/Enrollments 等键归
                 // SYSTEM 所有，管理员直接删会被 ACL 拒绝）。递归有预算上限，
                 // 大树（如 PolicyManager 2 万值）靠 MDM 的 SYSTEM 任务兜底。
-                + @"function OwnRec($hive,$rel,$depth){ if($script:ownBudget -le 0){return}; $script:ownBudget--; "
-                + @"$sid=New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'); "
-                + @"$rights=[System.Security.AccessControl.RegistryRights]::TakeOwnership "
-                + @"-bor [System.Security.AccessControl.RegistryRights]::ChangePermissions "
-                + @"-bor [System.Security.AccessControl.RegistryRights]::ReadKey; "
-                + @"try{ $key=$hive.OpenSubKey($rel,[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,$rights); "
-                + @"if($null -eq $key){return}; $subs=@(); "
-                + @"try{ $acl=$key.GetAccessControl(); $acl.SetOwner($sid); $key.SetAccessControl($acl); "
-                + @"$acl=$key.GetAccessControl(); "
-                + @"$rule=New-Object System.Security.AccessControl.RegistryAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); "
-                + @"$acl.AddAccessRule($rule); $key.SetAccessControl($acl); $subs=@($key.GetSubKeyNames()) } "
-                + @"finally{ $key.Close() }; "
-                + @"if($depth -lt 6){ foreach($s in $subs){ OwnRec $hive ($rel+'\'+$s) ($depth+1) } } }catch{} }; "
-                + @"function OwnKey($k){ $script:ownBudget=3000; try{ $hive=$null; $rel=$null; "
-                + @"if($k.StartsWith('HKLM:\')){$hive=[Microsoft.Win32.Registry]::LocalMachine; $rel=$k.Substring(6)} "
-                + @"elseif($k.StartsWith('HKCU:\')){$hive=[Microsoft.Win32.Registry]::CurrentUser; $rel=$k.Substring(6)} "
-                + @"elseif($k.StartsWith('Registry::HKEY_USERS\')){$hive=[Microsoft.Win32.Registry]::Users; $rel=$k.Substring(21)} "
-                + @"else{return}; OwnRec $hive $rel 0 }catch{} }; "
-                + @"function DelKey($k){ if(Test-Path -LiteralPath $k){ if(Bak $k){ "
-                + @"try{Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop} "
-                + @"catch{ OwnKey $k; "
-                + @"try{Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop} "
-                + @"catch{$script:fails+=($k+' : '+$_.Exception.Message)} } } } }; "
-                + @"function DelVal($k,$n){ if(Test-Path -LiteralPath $k){ "
-                + @"$p=Get-ItemProperty -LiteralPath $k -Name $n -ErrorAction SilentlyContinue; "
-                + @"if($null -ne $p){ try{Remove-ItemProperty -LiteralPath $k -Name $n -Force -ErrorAction Stop} "
-                + @"catch{$script:fails+=($k+'\'+$n+' : '+$_.Exception.Message)} } } }; ";
+                + @"$sid=[System.Security.Principal.SecurityIdentifier]'S-1-5-32-544';"
+                + @"$RR=[System.Security.AccessControl.RegistryRights];"
+                + @"$rights=$RR::TakeOwnership -bor $RR::ChangePermissions -bor $RR::ReadKey;"
+                + @"$rule=New-Object System.Security.AccessControl.RegistryAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow');"
+                + @"function OwnRec($h,$r,$d){if($global:ob-- -le 0){return};"
+                + @"try{$k=$h.OpenSubKey($r,2,$global:rights);if($null -eq $k){return};$subs=@();"
+                + @"try{$a=$k.GetAccessControl();$a.SetOwner($global:sid);$k.SetAccessControl($a);"
+                + @"$a=$k.GetAccessControl();$a.AddAccessRule($global:rule);$k.SetAccessControl($a);"
+                + @"$subs=@($k.GetSubKeyNames())}finally{$k.Close()};"
+                + @"if($d -lt 6){foreach($x in $subs){OwnRec $h ($r+'\'+$x) ($d+1)}}}catch{}};"
+                + @"function OwnKey($k){$global:ob=3000;$RG=[Microsoft.Win32.Registry];try{"
+                + @"if($k.StartsWith('HKLM:\')){OwnRec $RG::LocalMachine $k.Substring(6) 0}"
+                + @"elseif($k.StartsWith('HKCU:\')){OwnRec $RG::CurrentUser $k.Substring(6) 0}"
+                + @"elseif($k.StartsWith('Registry::HKEY_USERS\')){OwnRec $RG::Users $k.Substring(21) 0}}catch{}};"
+                // 逐项回读：Test-Path/读值失败不算「不存在」；删除后
+                // 再读一次，仍存在即记失败，不恒报成功。
+                + @"function DelKey($k){try{$e=Test-Path $k -ea Stop}"
+                + @"catch{Fail('读失败未删 '+$k+':'+$_);return};"
+                + @"if(-not $e){return};if(-not(Bak $k)){return};"
+                + @"try{ri $k -Recurse -Force -ea Stop}"
+                + @"catch{OwnKey $k;try{ri $k -Recurse -Force -ea Stop}catch{Fail($k+':'+$_)}};"
+                + @"try{if(Test-Path $k -ea Stop){Fail($k+':删后仍存在')}}"
+                + @"catch{Fail($k+':删后回读失败 '+$_)}};"
+                // DelVal 的备份由调用方整键 Bak 先行（见 PolicyCleanCommand）。
+                + @"function Names($k){@((gi $k -ea Stop).GetValueNames())};"
+                + @"function DelVal($k,$n){try{if(-not(Test-Path $k -ea Stop)){return};"
+                + @"if((Names $k) -notcontains $n){return};"
+                + @"rp $k -Name $n -Force -ea Stop;"
+                + @"if((Names $k) -contains $n){Fail($k+'\'+$n+':删后仍存在')}}"
+                + @"catch{Fail($k+'\'+$n+':'+$_)}};";
             string post =
-                "if($fails.Count -gt 0){ Write-Output ('清理失败 '+$fails.Count+' 项:'); "
-                + "$fails | ForEach-Object { Write-Output $_ }; "
-                + "if(Test-Path $b){ Write-Output ('已删除项的备份目录: '+$b) }; exit 1 }; "
-                + "if(Test-Path $b){ Write-Output ('清理完成,备份目录: '+$b) } "
-                + "else { Write-Output '清理完成(无可删项,未生成备份)' }; exit 0";
+                "if($fails.Count){Write-Output ('清理失败 '+$fails.Count+' 项:');"
+                + "$fails|%{Write-Output $_};"
+                + "if(Test-Path $b){Write-Output ('备份目录: '+$b)};exit 1};"
+                + "if(Test-Path $b){Write-Output ('清理完成,备份目录: '+$b)}"
+                + "else{Write-Output '清理完成(无可删项)'};exit 0";
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
                 + pre + script + post + "\"";
         }
@@ -297,41 +314,86 @@ namespace WinTune
             // MDM 键归 SYSTEM 所有且 PolicyManager 树很大：先备份+普通删，
             // 删不掉的取所有权重试，仍残留的用 SYSTEM 计划任务删（SYSTEM
             // 是这些键的所有者，不受 ACL 限制），最后逐键验证，仍在的
-            // 进失败清单如实报告，不假装成功。
+            // 进失败清单如实报告，不假装成功。SYSTEM 任务用唯一名/唯一
+            // 脚本与结果文件，查任务结果并等其真正结束才删任务与脚本；
+            // 超时不删（留待排查）并记失败。dmwappushservice 按原状态
+            // 快照恢复（原运行才重启，原停止保持停止），pending 等终态。
             return PsCommand("$r=@(" + PsQuoteList(roots) + "); "
-                + "$svc=Get-Service dmwappushservice -ErrorAction SilentlyContinue; "
-                + "$wasRunning=($null -ne $svc -and $svc.Status -eq 'Running'); "
-                + "if($wasRunning){try{Stop-Service dmwappushservice -Force -ErrorAction Stop}catch{$fails+=('停 dmwappushservice: '+$_.Exception.Message)}}; "
+                + "$svc=Get-Service dmwappushservice -ea 0; "
+                + "$wasRunning=$false; "
+                + "if($null -ne $svc){ try{ if($svc.Status -eq 'StartPending'){ $svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $svc.Refresh() } "
+                + "elseif($svc.Status -eq 'StopPending'){ $svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)); $svc.Refresh() }; "
+                + "$wasRunning=($svc.Status -eq 'Running'); "
+                + "if($wasRunning){ Stop-Service dmwappushservice -Force -ea Stop; "
+                + "$svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) } } "
+                + "catch{ $fails+=('停 dmwappushservice: '+$_) } }; "
                 + "$left=@(); "
-                + "foreach($k in $r){ if(Test-Path -LiteralPath $k){ if(Bak $k){ "
-                + "try{Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop} "
+                + "foreach($k in $r){ try{ $exists=Test-Path $k -ea Stop } "
+                + "catch{ $fails+=('读取失败,未删除 '+$k+' : '+$_); continue }; "
+                + "if($exists){ if(Bak $k){ "
+                + "try{Remove-Item $k -Recurse -Force -ea Stop} "
                 + "catch{ OwnKey $k; "
-                + "try{Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop} "
-                + "catch{ $left+=$k } } } } }; "
+                + "try{Remove-Item $k -Recurse -Force -ea Stop} "
+                + "catch{ $left+=$k } }; "
+                + "try{ if((Test-Path $k -ea Stop) -and ($left -notcontains $k)){ $left+=$k } } "
+                + "catch{ $fails+=($k+' : 删除后回读失败 '+$_) } } } }; "
                 + "if($left.Count -gt 0){ "
-                + "$sp=$env:SystemRoot+'\\Temp\\WinTuneMdmClean.ps1'; "
-                + "$dp=$env:SystemRoot+'\\Temp\\WinTuneMdmClean.done'; "
-                + "Remove-Item $dp -Force -ErrorAction SilentlyContinue; "
-                + "$lines=@(); foreach($k in $left){ "
-                + "$lines+=('Remove-Item -LiteralPath '''+$k+''' -Recurse -Force -ErrorAction SilentlyContinue') }; "
-                + "$lines+=('New-Item -ItemType File -Force -Path '''+$dp+''' | Out-Null'); "
-                + "Set-Content -LiteralPath $sp -Value $lines -Encoding ASCII; "
-                + "& schtasks.exe /create /tn WinTuneMdmClean "
+                + "$uid=[Guid]::NewGuid().ToString('N').Substring(0,12); "
+                + "$tn='WinTuneMdmClean-'+$uid; "
+                + "$sp=$env:SystemRoot+'\\Temp\\WinTuneMdmClean-'+$uid+'.ps1'; "
+                + "$rp2=$env:SystemRoot+'\\Temp\\WinTuneMdmClean-'+$uid+'.result'; "
+                + "$lines=@('$res=@(); $bad=0'); foreach($k in $left){ "
+                + "$lines+=('try{ Remove-Item '''+$k+''' -Recurse -Force -ea Stop; "
+                + "if(Test-Path '''+$k+'''){ $res+=(''FAIL still-exists ''+'''+$k+'''); $bad++ } "
+                + "else{ $res+=(''OK ''+'''+$k+''') } }catch{ $res+=(''FAIL ''+'''+$k+''' +'' ''+$_); $bad++ }') }; "
+                + "$lines+=('Set-Content '''+$rp2+''' -Value $res -Encoding UTF8'); "
+                + "$lines+=('exit $bad'); "
+                + "try{ Set-Content $sp -Value $lines -Encoding ASCII -ea Stop } "
+                + "catch{ $fails+=('写 SYSTEM 脚本失败: '+$_) }; "
+                + "if(Test-Path $sp){ "
+                + "& schtasks.exe /create /tn $tn "
                 + "/tr ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File '+$sp) "
-                + "/sc once /st 00:00 /ru SYSTEM /f | Out-Null; "
-                + "if($LASTEXITCODE -ne 0){ $fails+=('创建 SYSTEM 清理任务失败,残留键未删除: '+($left -join '; ')) } "
-                + "else{ & schtasks.exe /run /tn WinTuneMdmClean | Out-Null; "
-                + "$wait=0; while((-not (Test-Path $dp)) -and $wait -lt 180){ Start-Sleep -Seconds 1; $wait++ }; "
-                + "& schtasks.exe /delete /tn WinTuneMdmClean /f | Out-Null }; "
-                + "Remove-Item $sp,$dp -Force -ErrorAction SilentlyContinue; "
-                + "foreach($k in $left){ if(Test-Path -LiteralPath $k){ "
-                + "$fails+=($k+' : 取所有权与 SYSTEM 任务删除后仍存在(可能被系统服务重建或仍被占用),注销/重启后重试') } "
-                + "else{ Write-Output ('已由 SYSTEM 任务删除 '+$k) } } }; "
-                + "if($wasRunning){try{Start-Service dmwappushservice -ErrorAction Stop}catch{$fails+=('启 dmwappushservice: '+$_.Exception.Message)}}; "
-                + "$t=@(Get-ScheduledTask -TaskPath '\\Microsoft\\Windows\\EnterpriseMgmt\\*' "
-                + "-ErrorAction SilentlyContinue); "
-                + "foreach($x in $t){ try{ if(-not (Test-Path $b)){New-Item -ItemType Directory -Force $b | Out-Null}; Export-ScheduledTask -InputObject $x -ErrorAction Stop | Set-Content -LiteralPath (Join-Path $b (('task-'+$x.TaskName) -replace '[^A-Za-z0-9]+','_' + '.xml')) -Encoding Unicode; Unregister-ScheduledTask -InputObject $x -Confirm:$false -ErrorAction Stop} "
-                + "catch{$fails+=('计划任务 '+$x.TaskPath+$x.TaskName+' : '+$_.Exception.Message)} }; ");
+                + "/sc once /st 00:00 /ru SYSTEM /f >$null; "
+                + "if($LASTEXITCODE -ne 0){ $fails+=('创建 SYSTEM 任务 '+$tn+' 失败,残留未删: '+($left -join '; ')); "
+                + "Remove-Item $sp -Force -ea 0 } "
+                + "else{ & schtasks.exe /run /tn $tn >$null; "
+                + "if($LASTEXITCODE -ne 0){ $fails+=('启动 SYSTEM 任务 '+$tn+' 失败') }; "
+                + "$wait=0; $finished=$false; "
+                + "while($wait -lt 300){ $task=Get-ScheduledTask -TaskName $tn -ea 0; "
+                + "if((Test-Path $rp2) -and $null -ne $task -and $task.State -ne 'Running'){ $finished=$true; break }; "
+                + "if($null -eq $task){ break }; Start-Sleep -Seconds 1; $wait++ }; "
+                + "if(-not $finished){ $fails+=('SYSTEM 任务 '+$tn+' 未在 300 秒内结束,任务与脚本保留: '+$sp) } "
+                + "else{ $info=Get-ScheduledTaskInfo -TaskName $tn -ea 0; "
+                + "$lr=if($null -ne $info){$info.LastTaskResult}else{'未知'}; "
+                + "Write-Output ('SYSTEM 任务 '+$tn+' 结果码 '+$lr); "
+                + "Get-Content $rp2 -ea 0 | ForEach-Object { Write-Output ('  '+$_) }; "
+                + "if($lr -ne 0){ $fails+=('SYSTEM 任务 '+$tn+' 结果码 '+$lr) }; "
+                + "& schtasks.exe /delete /tn $tn /f >$null; "
+                + "if($LASTEXITCODE -ne 0){ $fails+=('删除 SYSTEM 任务 '+$tn+' 失败,请手动删除') }; "
+                + "Remove-Item $sp,$rp2 -Force -ea 0 } } }; "
+                + "foreach($k in $left){ try{ if(Test-Path $k -ea Stop){ "
+                + "$fails+=($k+' : SYSTEM 任务删后仍存在,注销/重启后重试') } "
+                + "else{ Write-Output ('SYSTEM 已删 '+$k) } } "
+                + "catch{ $fails+=($k+' : 清理后回读失败 '+$_) } } }; "
+                + "if($wasRunning){ try{ Start-Service dmwappushservice -ea Stop; "
+                + "$svc=Get-Service dmwappushservice -ea Stop; "
+                + "$svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $svc.Refresh(); "
+                + "if($svc.Status -ne 'Running'){ $fails+=('dmwappushservice 回读未运行: '+$svc.Status) } } "
+                + "catch{ $fails+=('启 dmwappushservice: '+$_) } }; "
+                // EnterpriseMgmt 任务：导出 XML 并校验非空含 <Task，
+                // 注销后回读确认任务已消失；枚举失败不算无任务。
+                + "$t=@(); try{ $t=@(Get-ScheduledTask -TaskPath '\\Microsoft\\Windows\\EnterpriseMgmt\\*' -ea Stop) } "
+                + "catch{ if($_ -notmatch 'No MSFT_ScheduledTask|找不到|not found'){ "
+                + "$fails+=('枚举 EnterpriseMgmt 任务失败: '+$_) } }; "
+                + "foreach($x in $t){ try{ if(-not (Test-Path $b)){New-Item -ItemType Directory -Force $b -ea Stop >$null}; "
+                + "$xf=Join-Path $b (('task-'+$x.TaskName) -replace '[^A-Za-z0-9]+','_' + '.xml'); "
+                + "Export-ScheduledTask -InputObject $x -ea Stop | Set-Content $xf -Encoding Unicode -ea Stop; "
+                + "$xml=Get-Content $xf -Raw -ea Stop; "
+                + "if([string]::IsNullOrWhiteSpace($xml) -or $xml -notmatch '<Task'){ throw '任务 XML 校验失败未注销' }; "
+                + "Unregister-ScheduledTask -InputObject $x -Confirm:$false -ea Stop; "
+                + "$still=Get-ScheduledTask -TaskPath $x.TaskPath -TaskName $x.TaskName -ea 0; "
+                + "if($null -ne $still){ $fails+=('任务 '+$x.TaskPath+$x.TaskName+' 注销后仍存在') } } "
+                + "catch{ $fails+=('任务 '+$x.TaskPath+$x.TaskName+':'+$_) } }; ");
         }
 
         // 本地组策略文件：只删 Registry.pol（先整目录备份），gpupdate 后不再重新应用。
@@ -348,13 +410,28 @@ namespace WinTune
             string script =
                 "$g=Join-Path $env:SystemDrive ('WinTune-GPO-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss-fff)+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8)); "
                 + "$src=@(($env:SystemRoot+'\\System32\\GroupPolicy'),($env:SystemRoot+'\\System32\\GroupPolicyUsers')); "
-                + "foreach($s in $src){ if(Test-Path $s){ $ok=$true; "
-                + "try{ if(-not (Test-Path $g)){New-Item -ItemType Directory -Force $g | Out-Null}; "
-                + "Copy-Item $s (Join-Path $g (Split-Path $s -Leaf)) -Recurse -Force -ErrorAction Stop } "
-                + "catch{ $ok=$false; $fails+=('备份失败,未删除 Registry.pol: '+$s+' : '+$_.Exception.Message) }; "
-                + "if($ok){ Get-ChildItem $s -Recurse -Filter Registry.pol -Force -ErrorAction SilentlyContinue "
-                + "| ForEach-Object { try{Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop} "
-                + "catch{$fails+=($_.FullName+' : '+$_.Exception.Message)} } } } }; "
+                + "foreach($s in $src){ try{ $srcExists=Test-Path $s -ErrorAction Stop } "
+                + "catch{ $fails+=('读取失败,未删除 Registry.pol: '+$s+' : '+$_.Exception.Message); continue }; "
+                + "if($srcExists){ $ok=$true; $dst=Join-Path $g (Split-Path $s -Leaf); "
+                + "try{ if(-not (Test-Path $g)){New-Item -ItemType Directory -Force $g -ErrorAction Stop | Out-Null}; "
+                + "Copy-Item $s $dst -Recurse -Force -ErrorAction Stop; "
+                // 备份校验完整性：逐文件比对相对路径/大小/SHA256，
+                // 源文件在备份中缺失或不一致就不删 Registry.pol。
+                + "$srcFiles=@(Get-ChildItem $s -Recurse -File -Force -ErrorAction Stop); "
+                + "foreach($sf in $srcFiles){ $rel=$sf.FullName.Substring($s.Length); "
+                + "$df=$dst+$rel; if(-not (Test-Path -LiteralPath $df)){ throw ('备份缺文件 '+$rel) }; "
+                + "if((Get-Item -LiteralPath $df -ErrorAction Stop).Length -ne $sf.Length){ throw ('备份大小不一致 '+$rel) }; "
+                + "if((Get-FileHash -LiteralPath $df -Algorithm SHA256 -ErrorAction Stop).Hash -ne "
+                + "(Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA256 -ErrorAction Stop).Hash){ throw ('备份哈希不一致 '+$rel) } } } "
+                + "catch{ $ok=$false; $fails+=('备份失败或校验不完整,未删除 Registry.pol: '+$s+' : '+$_.Exception.Message) }; "
+                + "if($ok){ try{ $pols=@(Get-ChildItem $s -Recurse -Filter Registry.pol -Force -ErrorAction Stop) } "
+                + "catch{ $pols=@(); $fails+=('枚举 Registry.pol 失败: '+$s+' : '+$_.Exception.Message) }; "
+                + "foreach($pol in $pols){ try{ Remove-Item -LiteralPath $pol.FullName -Force -ErrorAction Stop; "
+                + "if(Test-Path -LiteralPath $pol.FullName -ErrorAction Stop){ $fails+=($pol.FullName+' : 删除后回读仍存在') } } "
+                + "catch{ $fails+=($pol.FullName+' : '+$_.Exception.Message) } }; "
+                + "try{ $leftPol=@(Get-ChildItem $s -Recurse -Filter Registry.pol -Force -ErrorAction Stop); "
+                + "if($leftPol.Count -gt 0){ $fails+=($s+' : 残留 Registry.pol '+$leftPol.Count+' 个') } } "
+                + "catch{ $fails+=($s+' : Registry.pol 残留回读失败 '+$_.Exception.Message) } } } }; "
                 + "if(Test-Path $g){ Write-Output ('组策略文件备份目录: '+$g) }; "
                 + "$r=@(" + PsQuoteList(hist) + "); foreach($k in $r){DelKey $k}; ";
             return PsCommand(script);
@@ -421,6 +498,8 @@ namespace WinTune
 
         // 递归数一个键下的值个数；键不存在/空骨架键 = 0。
         // excludeSub：跳过该名字的直接子键（如 knobs、Logger）。
+        // 读取失败（权限/键在枚举后打不开等）返回 -1 = 未知：
+        // 绝不能当 0，否则状态假报已清理干净、清理项触发不了。
         static int CountKeyValues(string kind, string path, string excludeSub)
         {
             try
@@ -431,7 +510,7 @@ namespace WinTune
                     return CountKeyValuesRec(k, excludeSub, true);
                 }
             }
-            catch { return 0; }
+            catch { return -1; }
         }
         static int CountKeyValuesRec(RegistryKey k, string excludeSub, bool top)
         {
@@ -441,14 +520,14 @@ namespace WinTune
                 if (top && excludeSub != null
                     && string.Equals(sub, excludeSub, StringComparison.OrdinalIgnoreCase))
                     continue;
-                try
+                using (RegistryKey sk = k.OpenSubKey(sub, false))
                 {
-                    using (RegistryKey sk = k.OpenSubKey(sub, false))
-                    {
-                        if (sk != null) n += CountKeyValuesRec(sk, null, false);
-                    }
+                    // 枚举得到却打不开：读失败，未知（异常上抛同样 -1）
+                    if (sk == null) return -1;
+                    int subCount = CountKeyValuesRec(sk, null, false);
+                    if (subCount < 0) return -1;
+                    n += subCount;
                 }
-                catch { }
             }
             return n;
         }
@@ -465,7 +544,7 @@ namespace WinTune
                     foreach (string name in names) if (present.Contains(name)) n++;
                 }
             }
-            catch { }
+            catch { return -1; }
             return n;
         }
         // 有效 MDM 登记：子键带 ProviderID 或 UPN。系统自带的
@@ -482,7 +561,7 @@ namespace WinTune
                     {
                         using (RegistryKey sk = k.OpenSubKey(sub, false))
                         {
-                            if (sk == null) continue;
+                            if (sk == null) return -1; // 枚举得到却打不开 = 未知
                             string provider = Convert.ToString(sk.GetValue("ProviderID"));
                             string upn = Convert.ToString(sk.GetValue("UPN"));
                             if (provider.Length == 0 && upn.Length == 0) continue;
@@ -495,7 +574,7 @@ namespace WinTune
                     }
                 }
             }
-            catch { }
+            catch { return -1; }
             return n;
         }
         static int CountWorkplaceJoin()
@@ -510,13 +589,13 @@ namespace WinTune
                     foreach (string sub in k.GetSubKeyNames())
                         using (RegistryKey sk = k.OpenSubKey(sub, false))
                         {
-                            if (sk == null) continue;
+                            if (sk == null) return -1;
                             if (Convert.ToString(sk.GetValue("TenantId")).Length > 0
                                 || Convert.ToString(sk.GetValue("UserEmail")).Length > 0) n++;
                         }
                 }
             }
-            catch { }
+            catch { return -1; }
             return n;
         }
         static List<CountLine> MdmBreakdown(List<string> enrollSummary)
@@ -525,8 +604,11 @@ namespace WinTune
             int enroll = CountValidEnrollments("HKLM",
                 @"SOFTWARE\Microsoft\Enrollments", enrollSummary);
             foreach (HiveRef h in UserHives())
-                enroll += CountValidEnrollments(h.Kind,
+            {
+                int more = CountValidEnrollments(h.Kind,
                     @"Software\Microsoft\Enrollments", enrollSummary);
+                enroll = (enroll < 0 || more < 0) ? -1 : enroll + more;
+            }
             lines.Add(new CountLine("有效 MDM 登记（ProviderID/UPN）", enroll));
             lines.Add(new CountLine(@"PolicyManager\current\device 策略值（除 knobs 电源默认值）",
                 CountKeyValues("HKLM", @"SOFTWARE\Microsoft\PolicyManager\current\device", "knobs")));
@@ -535,6 +617,7 @@ namespace WinTune
             lines.Add(new CountLine("WorkplaceJoin 租户登记", CountWorkplaceJoin()));
             return lines;
         }
+        // null = 读取失败（未知），空表 = 确实没有 >8 字节的 Registry.pol。
         static List<string> GpoPolFiles()
         {
             List<string> files = new List<string>();
@@ -549,12 +632,11 @@ namespace WinTune
                     foreach (string f in Directory.GetFiles(dir, "Registry.pol",
                         SearchOption.AllDirectories))
                     {
-                        try { if (new FileInfo(f).Length > 8) files.Add(f); }
-                        catch { files.Add(f); }
+                        if (new FileInfo(f).Length > 8) files.Add(f);
                     }
                 }
             }
-            catch { }
+            catch { return null; }
             return files;
         }
 
@@ -567,7 +649,8 @@ namespace WinTune
             lock (ResidualGate) { ResidualCache.Clear(); ResidualCacheAt.Clear(); }
         }
 
-        // 残留计数（状态检测用）：0 = 已清理干净。口径见上方统一规则；
+        // 残留计数（状态检测用）：0 = 已清理干净，-1 = 读取失败（未知，
+        // 调用方须显示未知、Verify 须失败，绝不假报已清理）。口径见上方统一规则；
         // 5 秒缓存防列表刷新反复递归数注册表，命令执行后由
         // CmdState.Invalidate 清掉，回读验证读最新值。
         // 按 kind 加锁：四类计数可并行（列表页后台探测），同类只数一次。
@@ -598,13 +681,20 @@ namespace WinTune
                         return cached;
                 }
                 int n = ResidualCountFresh(kind);
-                lock (ResidualGate)
+                if (n >= 0) // 未知不缓存，下次探测重试读取
                 {
-                    ResidualCache[kind] = n;
-                    ResidualCacheAt[kind] = DateTime.Now;
+                    lock (ResidualGate)
+                    {
+                        ResidualCache[kind] = n;
+                        ResidualCacheAt[kind] = DateTime.Now;
+                    }
                 }
                 return n;
             }
+        }
+        static int AddCount(int total, int part)
+        {
+            return (total < 0 || part < 0) ? -1 : total + part;
         }
         static int ResidualCountFresh(string kind)
         {
@@ -616,41 +706,44 @@ namespace WinTune
                     foreach (HiveRef h in PolicyHives())
                     {
                         foreach (string rel in PolicyRelRoots)
-                            n += CountKeyValues(h.Kind, rel, null);
-                        n += CountListedValues(h.Kind,
+                            n = AddCount(n, CountKeyValues(h.Kind, rel, null));
+                        n = AddCount(n, CountListedValues(h.Kind,
                             @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
-                            ExplorerPolicyValues);
-                        n += CountListedValues(h.Kind,
+                            ExplorerPolicyValues));
+                        n = AddCount(n, CountListedValues(h.Kind,
                             @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
-                            SystemPolicyValues);
+                            SystemPolicyValues));
                         foreach (string sub in new string[] { "DisallowRun", "RestrictRun" })
-                            n += CountKeyValues(h.Kind,
+                            n = AddCount(n, CountKeyValues(h.Kind,
                                 @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\" + sub,
-                                null);
+                                null));
                     }
                     foreach (string rel in PolicyHklmRoots)
-                        n += CountKeyValues("HKLM", rel, null);
-                    n += CountListedValues("HKLM",
-                        @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", UxSettingsValues);
+                        n = AddCount(n, CountKeyValues("HKLM", rel, null));
+                    n = AddCount(n, CountListedValues("HKLM",
+                        @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", UxSettingsValues));
                 }
                 else if (kind == "edge")
                 {
                     foreach (HiveRef h in PolicyHives())
                         foreach (string rel in EdgeRelRoots)
-                            n += CountKeyValues(h.Kind, rel, null);
-                    n += CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", null);
-                    n += CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", null);
+                            n = AddCount(n, CountKeyValues(h.Kind, rel, null));
+                    n = AddCount(n, CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", null));
+                    n = AddCount(n, CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", null));
                 }
                 else if (kind == "mdm")
                 {
-                    foreach (CountLine line in MdmBreakdown(null)) n += line.Count;
+                    foreach (CountLine line in MdmBreakdown(null))
+                        n = AddCount(n, line.Count);
                 }
                 else if (kind == "gpo")
                 {
-                    n = GpoPolFiles().Count;
+                    List<string> pol = GpoPolFiles();
+                    n = pol == null ? -1 : pol.Count;
                 }
+                else return -1;
             }
-            catch { }
+            catch { return -1; }
             return n;
         }
 
@@ -674,6 +767,12 @@ namespace WinTune
 
         // 本次检测已计过的值（hive\\路径\\值名），各节重叠时只计一次。
         static HashSet<string> scanSeen;
+        // 本次检测任一处读取失败：结论只能报未知，不能报干净。
+        static bool scanReadFailed;
+        static string CountText(int n)
+        {
+            return n < 0 ? "未知（读取失败）" : n.ToString();
+        }
 
         static string MaskUpn(string upn)
         {
@@ -700,7 +799,8 @@ namespace WinTune
             }
             catch (Exception ex)
             {
-                if (omitted == 0) sb.AppendLine("  " + display + " 读取失败: " + ex.Message);
+                scanReadFailed = true;
+                sb.AppendLine("  " + display + " 读取失败（未知，不算无残留）: " + ex.Message);
             }
             return count;
         }
@@ -729,12 +829,12 @@ namespace WinTune
                 {
                     using (RegistryKey sk = k.OpenSubKey(sub, false))
                     {
-                        if (sk != null)
-                            count += ScanKeyRec(sb, sk, display + "\\" + sub,
+                        if (sk == null) scanReadFailed = true;
+                        else count += ScanKeyRec(sb, sk, display + "\\" + sub,
                                 keyPath + "\\" + sub, ref maxLines, ref omitted);
                     }
                 }
-                catch { }
+                catch { scanReadFailed = true; }
             }
             return count;
         }
@@ -763,7 +863,11 @@ namespace WinTune
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                scanReadFailed = true;
+                sb.AppendLine("  " + display + "\\" + path + " 读取失败（未知，不算无残留）: " + ex.Message);
+            }
             return count;
         }
 
@@ -780,7 +884,7 @@ namespace WinTune
                     return CountKeyRec(k, ref subKeys);
                 }
             }
-            catch { return 0; }
+            catch { scanReadFailed = true; return -1; }
         }
 
         static int CountKeyRec(RegistryKey k, ref int subKeys)
@@ -789,14 +893,13 @@ namespace WinTune
             foreach (string sub in k.GetSubKeyNames())
             {
                 subKeys++;
-                try
+                using (RegistryKey sk = k.OpenSubKey(sub, false))
                 {
-                    using (RegistryKey sk = k.OpenSubKey(sub, false))
-                    {
-                        if (sk != null) count += CountKeyRec(sk, ref subKeys);
-                    }
+                    if (sk == null) { scanReadFailed = true; return -1; }
+                    int subCount = CountKeyRec(sk, ref subKeys);
+                    if (subCount < 0) return -1;
+                    count += subCount;
                 }
-                catch { }
             }
             return count;
         }
@@ -805,6 +908,7 @@ namespace WinTune
         {
             InvalidateCache();
             scanSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            scanReadFailed = false;
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== 残留策略检测 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===");
             sb.AppendLine("说明：下列策略值只要存在，设置对应页就可能显示「其中一些设置由你的组织管理」。");
@@ -828,7 +932,7 @@ namespace WinTune
                     }
                 }
             }
-            catch { }
+            catch { scanReadFailed = true; }
             bool domainJoined = domain.Length > 0;
             int cloudJoin = 0;
             string cloudUser = "";
@@ -842,7 +946,7 @@ namespace WinTune
                         {
                             using (RegistryKey sk = k.OpenSubKey(sub, false))
                             {
-                                if (sk == null) continue;
+                                if (sk == null) { scanReadFailed = true; continue; }
                                 if (Convert.ToString(sk.GetValue("TenantId")).Length > 0
                                     || Convert.ToString(sk.GetValue("UserEmail")).Length > 0)
                                 {
@@ -853,7 +957,7 @@ namespace WinTune
                         }
                 }
             }
-            catch { }
+            catch { scanReadFailed = true; }
             sb.AppendLine("[组织状态]");
             sb.AppendLine("  传统域: " + (domainJoined
                 ? domain + "（已加域，域策略会在 gpupdate/重启后重新下发，本地清理只能临时解除）"
@@ -872,7 +976,7 @@ namespace WinTune
                         {
                             using (RegistryKey sk = k.OpenSubKey(sub, false))
                             {
-                                if (sk == null) continue;
+                                if (sk == null) { scanReadFailed = true; continue; }
                                 string provider = Convert.ToString(sk.GetValue("ProviderID"));
                                 string upn = Convert.ToString(sk.GetValue("UPN"));
                                 if (provider.Length > 0 || upn.Length > 0)
@@ -886,8 +990,9 @@ namespace WinTune
                         }
                 }
             }
-            catch { }
-            if (enrollCount == 0) sb.AppendLine("  MDM 登记: 未检测到有效登记");
+            catch { scanReadFailed = true; }
+            if (enrollCount == 0 && !scanReadFailed) sb.AppendLine("  MDM 登记: 未检测到有效登记");
+            else if (enrollCount == 0) sb.AppendLine("  MDM 登记: 读取失败，未知（不算未登记）");
             sb.AppendLine();
 
             // 以下各节计数与状态检测 ResidualCount 完全同口径：
@@ -897,7 +1002,8 @@ namespace WinTune
             int edgeCount = ResidualCount("edge");
             int mdmCount = ResidualCount("mdm");
             int polCount = ResidualCount("gpo");
-            int total = policyCount + edgeCount + mdmCount;
+            int total = (policyCount < 0 || edgeCount < 0 || mdmCount < 0)
+                ? -1 : policyCount + edgeCount + mdmCount;
 
             // 开始菜单相关：个性化>开始 提示的直接来源（下面两节的子集，
             // 单列方便对照，不重复计入总数）
@@ -918,12 +1024,13 @@ namespace WinTune
             startCount += ScanKey(sb, "HKLM",
                 @"SOFTWARE\Microsoft\PolicyManager\current\user\Start",
                 @"HKLM\SOFTWARE\Microsoft\PolicyManager\current\user\Start", 20, ref omitted);
-            if (startCount == 0) sb.AppendLine("  无");
+            if (startCount == 0 && !scanReadFailed) sb.AppendLine("  无");
+            else if (startCount == 0) sb.AppendLine("  读取失败，未知（不算无）");
             sb.AppendLine();
 
             // 组策略残留（与「清理组策略」项同清单：策略根 + 限制值 +
             // DisallowRun/RestrictRun + 更新 UX 暂停值，含两个 HKCU）
-            sb.AppendLine("[组策略残留 " + policyCount + " 个值]");
+            sb.AppendLine("[组策略残留 " + CountText(policyCount) + " 个值]");
             omitted = 0;
             foreach (HiveRef h in PolicyHives())
             {
@@ -947,6 +1054,7 @@ namespace WinTune
                 UxSettingsValues, "HKLM");
             if (omitted > 0) sb.AppendLine("  …另有 " + omitted + " 个值未列出");
             if (policyCount == 0) sb.AppendLine("  无（空骨架键不计）");
+            else if (policyCount < 0) sb.AppendLine("  读取失败，未知（不算已清理）");
             // WindowsSelfHost 明示：预览体验通道设置，不属组织策略，清理不删、不计数
             try
             {
@@ -956,11 +1064,11 @@ namespace WinTune
                         + (k == null ? "不存在" : "存在（非组织策略，清理不会删除）"));
                 }
             }
-            catch { }
+            catch { scanReadFailed = true; sb.AppendLine("  WindowsSelfHost 读取失败，未知"); }
             sb.AppendLine();
 
             // Edge 策略（与「清理 Edge 策略」项同清单）
-            sb.AppendLine("[Edge 策略残留 " + edgeCount + " 个值]");
+            sb.AppendLine("[Edge 策略残留 " + CountText(edgeCount) + " 个值]");
             omitted = 0;
             foreach (HiveRef h in PolicyHives())
                 foreach (string rel in EdgeRelRoots)
@@ -971,15 +1079,16 @@ namespace WinTune
                 @"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", 5, ref omitted);
             if (omitted > 0) sb.AppendLine("  …另有 " + omitted + " 个值未列出");
             if (edgeCount == 0) sb.AppendLine("  无（空骨架键不计）");
+            else if (edgeCount < 0) sb.AppendLine("  读取失败，未知（不算已清理）");
             sb.AppendLine();
 
             // MDM 残留：只数有效登记与 PolicyManager 策略值；
             // Enrollments 系统条目、SyncML 默认 URI 表、knobs 电源
             // 默认值等骨架/默认值不计（清理触发时仍整键删除）。
-            sb.AppendLine("[MDM / 组织登记残留 " + mdmCount + " 处]");
+            sb.AppendLine("[MDM / 组织登记残留 " + CountText(mdmCount) + " 处]");
             List<string> enrollSummary = new List<string>();
             foreach (CountLine line in MdmBreakdown(enrollSummary))
-                sb.AppendLine("  " + line.Label + "：" + line.Count);
+                sb.AppendLine("  " + line.Label + "：" + CountText(line.Count));
             foreach (string line in enrollSummary) sb.AppendLine(line);
             int knobsSub = 0;
             int knobsCount = CountKey("HKLM",
@@ -989,11 +1098,15 @@ namespace WinTune
                     + " 个电源策略默认值，系统会自动重建，不计入残留）");
             if (mdmCount == 0)
                 sb.AppendLine("  无有效登记/策略残留（系统骨架键与默认值不计）");
+            else if (mdmCount < 0)
+                sb.AppendLine("  读取失败，未知（不算已清理）");
             sb.AppendLine();
 
             // 本地组策略文件（与状态检测同口径：>8 字节的 Registry.pol）
-            sb.AppendLine("[本地组策略文件 Registry.pol " + polCount + " 个]");
-            foreach (string f in GpoPolFiles())
+            sb.AppendLine("[本地组策略文件 Registry.pol " + CountText(polCount) + " 个]");
+            List<string> polFiles = GpoPolFiles();
+            if (polFiles == null) scanReadFailed = true;
+            foreach (string f in polFiles ?? new List<string>())
             {
                 try
                 {
@@ -1004,10 +1117,21 @@ namespace WinTune
                 catch { sb.AppendLine("  " + f); }
             }
             if (polCount == 0) sb.AppendLine("  无（或为空/仅文件头）");
+            else if (polCount < 0) sb.AppendLine("  读取失败，未知（不算无文件）");
             sb.AppendLine();
 
             sb.AppendLine("[结论]");
-            if (total == 0 && polCount == 0)
+            if (total < 0 || polCount < 0 || scanReadFailed)
+            {
+                sb.AppendLine("检测中有读取失败，残留状态未知，不能判定已清理干净。");
+                sb.AppendLine("请以管理员身份运行后重新检测；仍失败把本结果复制出来对照。");
+                if (total > 0 || polCount > 0)
+                    sb.AppendLine("已确认的残留：组策略 " + CountText(policyCount)
+                        + "、Edge 策略 " + CountText(edgeCount)
+                        + "、MDM 登记/策略 " + CountText(mdmCount)
+                        + "，本地组策略文件 " + CountText(polCount) + " 个。");
+            }
+            else if (total == 0 && polCount == 0)
             {
                 sb.AppendLine("未检测到残留策略值与本地组策略文件。设置里若仍提示组织管理，");
                 sb.AppendLine("多为清理后未注销/重启（开始菜单等策略需重新登录才刷新），或域/MDM 重新下发；");
@@ -1015,9 +1139,9 @@ namespace WinTune
             }
             else
             {
-                sb.AppendLine("共检测到残留 " + total + " 处（组策略 " + policyCount
-                    + "、Edge 策略 " + edgeCount + "、MDM 登记/策略 " + mdmCount
-                    + "），本地组策略文件 " + polCount + " 个。");
+                sb.AppendLine("共检测到残留 " + total + " 处（组策略 " + CountText(policyCount)
+                    + "、Edge 策略 " + CountText(edgeCount) + "、MDM 登记/策略 " + CountText(mdmCount)
+                    + "），本地组策略文件 " + CountText(polCount) + " 个。");
                 sb.AppendLine("处理：全部勾选本页清理项后点「应用」（含本地组策略文件与刷新组策略），");
                 sb.AppendLine("完成后注销或重启，再点本检测复查；仍有残留把本结果复制出来对照。");
                 if (domainJoined || cloudJoin > 0 || enrollCount > 0)

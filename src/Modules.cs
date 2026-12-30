@@ -106,34 +106,93 @@ namespace WinTune
                 + "if($fail.Count -gt 0){ Write-Output ('NetBIOS 设置失败: '+($fail -join '; ')); exit 1 }; exit 0\"";
         }
 
-        // 服务链（停服务→清文件/改目录→起服务）：逐服务执行、收集
-        // 失败、最后回读 Running。旧版 net stop/del/net start 全
-        // >nul + exit /b 0，start 失败服务停摆也报成功。
+        // 服务链（停服务→清文件/改目录→恢复服务）：先快照命名服务
+        // 及正在运行的依赖服务（启动类型含延迟自动 + 运行状态），
+        // 停时先停依赖、恢复时按原状态恢复（原停止的保持停止、原
+        // 运行的启回，依赖服务一并启回），不再无条件全启动。
+        // 停不掉则跳过删除/重命名（文件仍被占用），直接恢复快照。
+        // 删除逐项收集失败并残留回读，残留即失败，不恒成功。
         // stopServices/startServices 逗号分隔服务名；deletePaths 为
         // PS 数组字面量（如 @('C:\a\*')，null=不删）；renamePairs 为
-        // PS 代码片段（null=无）。删除残留只报告不判失败（占用跳过
-        // 是预期），服务起不来才 exit 1。
+        // PS 代码片段（null=无，可用 $fail 收集失败）。
         static string SvcChainCmd(string stopServices, string deletePaths,
             string renameCode, string startServices)
         {
-            string ps = "$fail=@(); "
-                + "foreach($n in @(" + QuoteList(stopServices) + ")){ "
-                + "try{ $s=Get-Service -Name $n -ErrorAction Stop; "
-                + "if($s.Status -ne 'Stopped'){ Stop-Service -Name $n -Force -ErrorAction Stop; "
-                + "$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) } }"
-                + "catch{ $fail+=('停 '+$n+': '+$_.Exception.Message) } }; ";
+            string ps = "$fail=@(); $snap=@{}; $deps=@(); "
+                + "function SnapSvc($n){ if($global:snap.ContainsKey($n)){return}; "
+                + "try{ $s=Get-Service -Name $n -ErrorAction Stop } "
+                + "catch{ $global:fail+=('快照服务 '+$n+': '+$_.Exception.Message); "
+                + "$global:snap[$n]=@('Missing','',''); return }; "
+                + "try{ if($s.Status -eq 'StartPending'){ $s.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)) } "
+                + "elseif($s.Status -eq 'StopPending'){ $s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) }; $s.Refresh() } "
+                + "catch{ $global:fail+=('等服务 '+$n+' 终态: '+$_.Exception.Message) }; "
+                + "$rk='HKLM:\\SYSTEM\\CurrentControlSet\\Services\\'+$n; "
+                + "$sv=(Get-ItemProperty -LiteralPath $rk -Name Start -ErrorAction SilentlyContinue).Start; "
+                + "$dv=(Get-ItemProperty -LiteralPath $rk -Name DelayedAutoStart -ErrorAction SilentlyContinue).DelayedAutoStart; "
+                + "$global:snap[$n]=@($s.Status.ToString(),[string]$sv,[string]$dv); "
+                + "foreach($d in $s.DependentServices){ "
+                + "if($d.Status -eq 'Running' -or $d.Status -eq 'StartPending'){ "
+                + "if($global:deps -notcontains $d.Name){ $global:deps+=$d.Name }; "
+                + "SnapSvc $d.Name } } }; "
+                + "foreach($n in @(" + QuoteList(stopServices) + ")){ SnapSvc $n }; "
+                + "foreach($n in @(" + QuoteList(startServices) + ")){ SnapSvc $n }; "
+                + "$stopOrder=@(); for($i=$deps.Count-1;$i -ge 0;$i--){ $stopOrder+=$deps[$i] }; "
+                + "foreach($n in @(" + QuoteList(stopServices) + ")){ if($stopOrder -notcontains $n){ $stopOrder+=$n } }; "
+                + "$failBefore=$fail.Count; "
+                + "foreach($n in $stopOrder){ if($snap[$n][0] -eq 'Running'){ "
+                + "try{ Stop-Service -Name $n -Force -ErrorAction Stop; "
+                + "$s=Get-Service -Name $n -ErrorAction Stop; "
+                + "$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)); $s.Refresh(); "
+                + "if($s.Status -ne 'Stopped'){ $fail+=($n+' 回读未停止: '+$s.Status) } } "
+                + "catch{ $fail+=('停 '+$n+': '+$_.Exception.Message) } } }; "
+                + "if($fail.Count -eq $failBefore){ ";
             if (deletePaths != null)
                 ps += "foreach($p in " + deletePaths + "){ "
-                    + "Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }; ";
+                    + "$before=@(Get-ChildItem $p -Recurse -Force -File -ErrorAction SilentlyContinue); "
+                    + "foreach($f in $before){ try{ Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop } "
+                    + "catch{ if($fail.Count -lt 20){ $fail+=('删 '+$f.FullName+': '+$_.Exception.Message) } } }; "
+                    + "$after=@(Get-ChildItem $p -Recurse -Force -File -ErrorAction SilentlyContinue); "
+                    + "Write-Output ($p+' 清理前 '+$before.Count+' 个文件，残留 '+$after.Count+' 个'); "
+                    + "if($after.Count -gt 0){ $fail+=($p+' 残留 '+$after.Count+' 个文件（可能被占用）') } }; ";
             if (renameCode != null) ps += renameCode + " ";
-            ps += "foreach($n in @(" + QuoteList(startServices) + ")){ "
-                + "try{ $s=Get-Service -Name $n -ErrorAction Stop; "
-                + "if($s.Status -ne 'Running'){ Start-Service -Name $n -ErrorAction Stop; "
-                + "$s.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)) }; "
-                + "$s.Refresh(); Write-Output ($n+' 状态='+$s.Status); "
-                + "if($s.Status -ne 'Running'){ $fail+=($n+' 回读未运行') } }"
-                + "catch{ $fail+=('起 '+$n+': '+$_.Exception.Message) } }; "
+            ps += "} else { Write-Output '服务未全部停下，跳过删除/重命名，直接恢复快照' }; "
+                + "$restoreOrder=@(); foreach($n in @(" + QuoteList(startServices) + ")){ if($restoreOrder -notcontains $n){ $restoreOrder+=$n } }; "
+                + "foreach($n in @(" + QuoteList(stopServices) + ")){ if($restoreOrder -notcontains $n){ $restoreOrder+=$n } }; "
+                + "foreach($n in $deps){ if($restoreOrder -notcontains $n){ $restoreOrder+=$n } }; "
+                + "foreach($n in $restoreOrder){ $orig=$snap[$n]; if($orig[0] -eq 'Missing'){continue}; "
+                + "$mode=switch($orig[1]){ '2'{if($orig[2] -eq '1'){'delayed-auto'}else{'auto'}} "
+                + "'3'{'demand'} '4'{'disabled'} '0'{'boot'} '1'{'system'} default{$null} }; "
+                + "if($mode){ & sc.exe config $n start= $mode | Out-Null; "
+                + "if($LASTEXITCODE -ne 0){ $fail+=($n+' 恢复启动类型退出码 '+$LASTEXITCODE) } }; "
+                + "try{ $s=Get-Service -Name $n -ErrorAction Stop; $s.Refresh(); "
+                + "if($orig[0] -eq 'Running' -and $s.Status -ne 'Running'){ Start-Service -Name $n -ErrorAction Stop }; "
+                + "if($orig[0] -eq 'Stopped' -and $s.Status -ne 'Stopped'){ Stop-Service -Name $n -Force -ErrorAction Stop }; "
+                + "if($orig[0] -eq 'Running' -or $orig[0] -eq 'Stopped'){ "
+                + "$s.WaitForStatus($orig[0],[TimeSpan]::FromSeconds(30)); $s.Refresh(); "
+                + "Write-Output ($n+' 状态='+$s.Status+'（原 '+$orig[0]+'）'); "
+                + "if($s.Status -ne $orig[0]){ $fail+=($n+' 回读状态 '+$s.Status+' 应为原状态 '+$orig[0]) } } } "
+                + "catch{ $fail+=('恢复 '+$n+': '+$_.Exception.Message) } }; "
                 + "if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0";
+            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
+        }
+
+        // 文件清理：逐文件删除收集失败（清单封顶 20 条），删后残留
+        // 回读，仍有残留文件即 exit 1。旧版 del >nul 2>&1 & exit /b 0
+        // 恒成功，一个没删掉也报清理完成。targets 为 PS 数组字面量，
+        // 元素是路径/通配表达式（如 @($env:TEMP+'\*')）。
+        static string CleanCmd(string targets)
+        {
+            string ps = "$fail=@(); $failCount=0; $deleted=0; "
+                + "foreach($p in " + targets + "){ "
+                + "$before=@(Get-ChildItem $p -Recurse -Force -File -ErrorAction SilentlyContinue); "
+                + "foreach($f in $before){ try{ Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $deleted++ } "
+                + "catch{ $failCount++; if($fail.Count -lt 20){ $fail+=($f.FullName+': '+$_.Exception.Message) } } }; "
+                + "$after=@(Get-ChildItem $p -Recurse -Force -File -ErrorAction SilentlyContinue); "
+                + "Write-Output ($p+' 清理前 '+$before.Count+' 个文件，残留 '+$after.Count+' 个'); "
+                + "if($after.Count -gt 0){ $failCount++; $fail+=($p+' 残留 '+$after.Count+' 个文件（可能被占用，请关闭相关程序后重试）') } }; "
+                + "Write-Output ('共删除 '+$deleted+' 个文件'); "
+                + "if($failCount -gt 0){ Write-Output ('清理未完全成功，失败/残留 '+$failCount+' 处:'); "
+                + "$fail | ForEach-Object { Write-Output $_ }; exit 1 }; exit 0";
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
         }
         static string QuoteList(string csv)
@@ -142,6 +201,120 @@ namespace WinTune
             string[] parts = csv.Split(',');
             for (int i = 0; i < parts.Length; i++) parts[i] = "'" + parts[i].Trim() + "'";
             return string.Join(",", parts);
+        }
+
+        // 服务启/停并等终态回读：sc start/stop 返回时可能还在
+        // pending，只看退出码会假成功。mode: start/stop/config-demand。
+        static string SvcWaitCmd(string svc, string mode)
+        {
+            string body;
+            if (mode == "start")
+                body = "try{ $s=Get-Service -Name '" + svc + "' -ErrorAction Stop; "
+                    + "if($s.Status -ne 'Running'){ Start-Service -Name '" + svc + "' -ErrorAction Stop }; "
+                    + "$s.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $s.Refresh(); "
+                    + "Write-Output ('" + svc + " 状态='+$s.Status); "
+                    + "if($s.Status -ne 'Running'){ Write-Output ('" + svc + " 回读未运行'); exit 1 }; exit 0 } "
+                    + "catch{ Write-Output ('启 " + svc + " 失败: '+$_.Exception.Message); exit 1 }";
+            else if (mode == "stop")
+                body = "try{ $s=Get-Service -Name '" + svc + "' -ErrorAction Stop; "
+                    + "if($s.Status -ne 'Stopped'){ Stop-Service -Name '" + svc + "' -Force -ErrorAction Stop }; "
+                    + "$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)); $s.Refresh(); "
+                    + "Write-Output ('" + svc + " 状态='+$s.Status); "
+                    + "if($s.Status -ne 'Stopped'){ Write-Output ('" + svc + " 回读未停止'); exit 1 }; exit 0 } "
+                    + "catch{ Write-Output ('停 " + svc + " 失败: '+$_.Exception.Message); exit 1 }";
+            else
+                body = "& sc.exe config " + svc + " start= demand | Out-Null; "
+                    + "if($LASTEXITCODE -ne 0){ Write-Output ('" + svc + " 改手动退出码 '+$LASTEXITCODE); exit 1 }; "
+                    + "$v=(Get-ItemProperty -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\" + svc
+                    + "' -Name Start -ErrorAction SilentlyContinue).Start; "
+                    + "if($v -ne 3){ Write-Output ('" + svc + " Start 回读='+$v+' 应为 3'); exit 1 }; exit 0";
+            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + body + "\"";
+        }
+
+        // 家庭组：服务缺失不算已禁用（逐项记失败），改启动类型后
+        // 停服务等终态并回读 Start+状态。还原改手动并回读 Start=3。
+        static string HomegroupCmd(bool disable)
+        {
+            string names = disable
+                ? "'HomeGroupListener','HomeGroupProvider'"
+                : "'HomeGroupProvider','HomeGroupListener'";
+            string mode = disable ? "disabled" : "demand";
+            string wantStart = disable ? "4" : "3";
+            string ps = "$fail=@(); foreach($n in @(" + names + ")){ "
+                + "$s=Get-Service -Name $n -ErrorAction SilentlyContinue; "
+                + "if(-not $s){ $fail+=($n+' 服务不存在，无法确认已" + (disable ? "禁用" : "恢复")
+                + "（缺失不算已禁用）'); continue }; "
+                + "& sc.exe config $n start= " + mode + " | Out-Null; "
+                + "if($LASTEXITCODE -ne 0){ $fail+=($n+' 改启动类型退出码 '+$LASTEXITCODE) }; ";
+            if (disable)
+                ps += "try{ $s.Refresh(); if($s.Status -ne 'Stopped'){ "
+                    + "Stop-Service -Name $n -Force -ErrorAction Stop; "
+                    + "$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) } } "
+                    + "catch{ $fail+=('停 '+$n+': '+$_.Exception.Message) }; ";
+            ps += "$v=(Get-ItemProperty -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\'+$n) "
+                + "-Name Start -ErrorAction SilentlyContinue).Start; "
+                + "if($v -ne " + wantStart + "){ $fail+=($n+' Start 回读='+$v+' 应为 " + wantStart + "') }; ";
+            if (disable)
+                ps += "$s.Refresh(); if($s.Status -ne 'Stopped'){ $fail+=($n+' 回读未停止: '+$s.Status) }; ";
+            ps += "}; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0";
+            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
+        }
+
+        // 还原点命令与探针统一口径：Disable-ComputerRestore +
+        // DisableSR=1 回读 + vssadmin 删除全部卷影副本 + 回读确认
+        // 无卷影副本残留，逐项退出码/失败收集。
+        static string RestorePointCmd()
+        {
+            string ps = "$fail=@(); "
+                + "try{ Disable-ComputerRestore -Drive $env:SystemDrive -ErrorAction Stop } "
+                + "catch{ $fail+=('关闭系统保护: '+$_.Exception.Message) }; "
+                + "try{ $rk='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore'; "
+                + "if(-not (Test-Path $rk)){ New-Item -Path $rk -Force -ErrorAction Stop | Out-Null }; "
+                + "New-ItemProperty -LiteralPath $rk -Name DisableSR -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null; "
+                + "$v=(Get-ItemProperty -LiteralPath $rk -Name DisableSR -ErrorAction Stop).DisableSR; "
+                + "if($v -ne 1){ $fail+=('DisableSR 回读='+$v+' 应为 1') } } "
+                + "catch{ $fail+=('写 DisableSR: '+$_.Exception.Message) }; "
+                + "& vssadmin.exe delete shadows /all /quiet | Out-Null; "
+                + "if($LASTEXITCODE -ne 0){ $fail+=('删除还原点 vssadmin 退出码 '+$LASTEXITCODE) }; "
+                + "$list=& vssadmin.exe list shadows 2>&1 | Out-String; "
+                + "if($LASTEXITCODE -ne 0){ $fail+=('卷影副本残留回读 vssadmin 退出码 '+$LASTEXITCODE) } "
+                + "elseif($list -match 'Shadow Copy ID|卷影副本 ID'){ $fail+=('仍有卷影副本残留') } "
+                + "else{ Write-Output '卷影副本已清空' }; "
+                + "if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0";
+            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
+        }
+
+        // 右键命令提示符：逐键 reg add/delete 查退出码，删值前先查
+        // 存在（不存在不算失败、存在删不掉算失败），最后回读两键
+        // HideBasedOnVelocityId/Extended 与目标一致。旧版 & exit /b 0
+        // 把 reg delete 的失败全吞。
+        static string CmdContextMenuCmd(bool show)
+        {
+            string ps = "$fail=@(); foreach($k in @('HKCR\\Directory\\shell\\cmd',"
+                + "'HKCR\\Directory\\Background\\shell\\cmd')){ "
+                + "$rk='Registry::HKEY_CLASSES_ROOT\\'+$k.Substring(5); ";
+            if (show)
+                ps += "& reg.exe add $k /v HideBasedOnVelocityId /t REG_DWORD /d 0 /f | Out-Null; "
+                    + "if($LASTEXITCODE -ne 0){ $fail+=($k+' 写 HideBasedOnVelocityId 退出码 '+$LASTEXITCODE) }; "
+                    + "try{ $names=@((Get-Item -LiteralPath $rk -ErrorAction Stop).GetValueNames()); "
+                    + "if($names -contains 'Extended'){ Remove-ItemProperty -LiteralPath $rk -Name Extended -Force -ErrorAction Stop }; "
+                    + "$names=@((Get-Item -LiteralPath $rk -ErrorAction Stop).GetValueNames()); "
+                    + "$hide=(Get-ItemProperty -LiteralPath $rk -Name HideBasedOnVelocityId -ErrorAction Stop).HideBasedOnVelocityId; "
+                    + "if($hide -ne 0){ $fail+=($k+' HideBasedOnVelocityId 回读='+$hide+' 应为 0') }; "
+                    + "if($names -contains 'Extended'){ $fail+=($k+' Extended 删除后回读仍存在') } } "
+                    + "catch{ $fail+=($k+': '+$_.Exception.Message) } }; ";
+            else
+                // 空字符串值用注册表 cmdlet 写（PS 传 '' 给原生 exe 会被丢弃）
+                ps += "try{ New-ItemProperty -LiteralPath $rk -Name Extended -Value '' -PropertyType String -Force -ErrorAction Stop | Out-Null } "
+                    + "catch{ $fail+=($k+' 写 Extended: '+$_.Exception.Message) }; "
+                    + "try{ $names=@((Get-Item -LiteralPath $rk -ErrorAction Stop).GetValueNames()); "
+                    + "if($names -contains 'HideBasedOnVelocityId'){ Remove-ItemProperty -LiteralPath $rk -Name HideBasedOnVelocityId -Force -ErrorAction Stop }; "
+                    + "$names=@((Get-Item -LiteralPath $rk -ErrorAction Stop).GetValueNames()); "
+                    + "if($names -notcontains 'Extended'){ $fail+=($k+' Extended 回读不存在') }; "
+                    + "if($names -contains 'HideBasedOnVelocityId'){ $fail+=($k+' HideBasedOnVelocityId 删除后回读仍存在') } } "
+                    + "catch{ $fail+=($k+': '+$_.Exception.Message) } }; ";
+            ps += "if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0";
+            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
         }
 
         // service start type: 2 auto, 3 manual, 4 disabled
@@ -157,13 +330,13 @@ namespace WinTune
                 t = I("服务优化", id, cat, name,
                     desc + "（默认已是该启动类型，本项立即停止服务；取消勾选重新启动。）",
                     risk, OsScope.All, EffectKind.Immediate, presets);
-                t.Command = "sc.exe stop " + svc;
-                t.CommandRestore = "sc.exe start " + svc;
+                t.Command = SvcWaitCmd(svc, "stop");
+                t.CommandRestore = SvcWaitCmd(svc, "start");
                 return t;
             }
             t = I("服务优化", id, cat, name, desc, risk, OsScope.All, EffectKind.Immediate, presets,
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\" + svc, "Start", optStart, defStart));
-            t.Command = "sc.exe stop " + svc;
+            t.Command = SvcWaitCmd(svc, "stop");
             // 启动类型+运行状态双回读：只看注册表 Start 会把
             // 「改了启动类型但服务没停掉」误报已优化。
             t.StateProbe = "svc_opt:" + svc + ":" + optStart + ":" + defStart;
@@ -171,8 +344,8 @@ namespace WinTune
             // auto-default services restart, manual-default get start type
             // re-asserted via sc config (entry restore writes it too).
             t.CommandRestore = defStart == 2
-                ? "sc.exe start " + svc
-                : "sc.exe config " + svc + " start= demand";
+                ? SvcWaitCmd(svc, "start")
+                : SvcWaitCmd(svc, "config-demand");
             return t;
         }
 
@@ -255,9 +428,9 @@ namespace WinTune
                 Ipv6BindingCmd(false), Ipv6BindingCmd(true)), "net_ipv6_off"));
             L.Add(I(NET, "net_delivery_opt_off", "带宽优化", "关闭传递优化（更新 P2P 分发）", "Windows 更新不再向其它电脑上传分发，省上行带宽。", OP, A, IM, "conservative,gaming,privacy,broadband,download",
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", 0, null)));
-            L.Add(Cmd(I(NET, "net_rdc_off", "带宽优化", "关闭远程差分压缩", "关闭 RDC 功能，减少文件复制时的 CPU 占用。", OP, A, RB, "gaming"),
+            L.Add(CmdT(I(NET, "net_rdc_off", "带宽优化", "关闭远程差分压缩", "关闭 RDC 功能，减少文件复制时的 CPU 占用。", OP, A, RB, "gaming"),
                 "dism.exe /online /disable-feature /featurename:MSRDC-Infrastructure /norestart",
-                "dism.exe /online /enable-feature /featurename:MSRDC-Infrastructure /all /norestart"));
+                "dism.exe /online /enable-feature /featurename:MSRDC-Infrastructure /all /norestart", 1800));
             // 24H2+ 默认即要求签名（值不存在也算开启），探针按版本判定；
             // 取消勾选删除显式值恢复系统默认，而不是写 0 把签名关到
             // 默认以下。与共享修复「允许不安全来宾登录」互斥（二选一）。
@@ -288,7 +461,7 @@ namespace WinTune
             // 注册表条目走桌面用户 hive（Reg 映射 SID），旧 reg.exe add
             // HKCU 写的是提权账户 hive，与探针读的不是同一处。
             L.Add(Probe(I(NET, "net_proxy_off", "代理", "关闭系统代理", "关闭 Internet 设置里的手动代理，解决代理软件关了还上不了网。确保型：取消勾选不恢复原代理设置（还原同样写关闭）。", OP, A, IM, "",
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Internet Settings", "ProxyEnable", 0, 0)), "proxy_off"));
+                Abs(D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Internet Settings", "ProxyEnable", 0, 0))), "proxy_off"));
 
             // ================= 隐私控制 =================
             L.Add(I(PRI, "pri_telemetry", "遥测诊断", "遥测级别降到最低", "AllowTelemetry 设 0（企业版为安全级，家庭/专业版为最低级）。", OP, A, RB, "privacy",
@@ -358,7 +531,7 @@ namespace WinTune
             // ================= 安全管理 =================
             L.Add(I(SEC, "sec_uac_admin", "账户控制", "UAC 提升时要求确认（管理员）", "管理员提升权限时在安全桌面确认，防静默提权。", SF, A, RB, "conservative",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorAdmin", 2, 5),
-                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA", 1, 1)));
+                Abs(D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA", 1, 1))));
             L.Add(I(SEC, "sec_uac_standard", "账户控制", "UAC 标准用户要求输入凭据", "标准用户提升时必须输入管理员凭据。", OP, A, RB, "",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorUser", 1, 3)));
             L.Add(I(SEC, "sec_defender_pua", "Defender", "开启 Defender 潜在有害应用防护", "拦截捆绑软件/广告软件类 PUA。", SF, A, IM, "conservative",
@@ -368,7 +541,7 @@ namespace WinTune
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet", "SubmitSamplesConsent", 1, null)));
             L.Add(I(SEC, "sec_smartscreen", "应用防护", "开启 SmartScreen 应用检查", "运行未知程序时检查信誉。", SF, A, IM, "conservative",
                 S("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen", "1", null),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\AppHost", "EnableWebContentEvaluation", 1, 1)));
+                Abs(D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\AppHost", "EnableWebContentEvaluation", 1, 1))));
             L.Add(Cmd(I(SEC, "sec_firewall_on", "防火墙", "开启 Windows 防火墙（全部配置文件）", "确保域/专用/公用三类防火墙都开启。取消勾选不关闭防火墙。", SF, A, IM, "conservative"),
                 "netsh.exe advfirewall set allprofiles state on",
                 "netsh.exe advfirewall set allprofiles state on"));
@@ -379,9 +552,9 @@ namespace WinTune
             L.Add(I(SEC, "sec_autoplay_off", "移动介质", "关闭自动播放/自动运行", "插入 U 盘不自动运行程序，防病毒传播。", SF, A, IM, "conservative",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers", "DisableAutoplay", 1, 0),
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoDriveTypeAutoRun", 255, null)));
-            L.Add(Cmd(I(SEC, "sec_smb1_off", "共享安全", "关闭 SMB1 协议", "关闭过时且高危的 SMB1。老 NAS/打印机可能受影响。", OP, A, RB, "conservative"),
+            L.Add(CmdT(I(SEC, "sec_smb1_off", "共享安全", "关闭 SMB1 协议", "关闭过时且高危的 SMB1。老 NAS/打印机可能受影响。", OP, A, RB, "conservative"),
                 "dism.exe /online /disable-feature /featurename:SMB1Protocol /norestart",
-                "dism.exe /online /enable-feature /featurename:SMB1Protocol /all /norestart"));
+                "dism.exe /online /enable-feature /featurename:SMB1Protocol /all /norestart", 1800));
             L.Add(I(SEC, "sec_wdigest_off", "凭据保护", "禁止 WDigest 明文凭据缓存", "内存中不再缓存明文密码，防 Mimikatz 抓取。", OP, A, RB, "conservative",
                 Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest", "UseLogonCredential", 0, null))));
             L.Add(I(SEC, "sec_lsass_ppl", "凭据保护", "启用 LSASS 受保护进程", "LSA 作为受保护进程运行，防凭据窃取。个别驱动可能不兼容。", CA, A, RB, "",
@@ -411,38 +584,40 @@ namespace WinTune
                 "manage-bde.exe -off %SystemDrive%", null));
 
             // ================= 垃圾清理 =================
-            L.Add(Cmd(I(CLN, "cln_user_temp", "临时文件", "清理用户临时文件", "删除 %TEMP% 下临时文件，占用中的自动跳过。", SF, A, IM, "conservative"),
-                "del /q /s /f \"%TEMP%\\*\" >nul 2>&1 & exit /b 0", null));
-            L.Add(Cmd(I(CLN, "cln_win_temp", "临时文件", "清理 Windows 临时文件", "删除 C:\\Windows\\Temp 下临时文件。", SF, A, IM, "conservative"),
-                "del /q /s /f \"%SystemRoot%\\Temp\\*\" >nul 2>&1 & exit /b 0", null));
+            // 逐文件删 + 残留回读：占用中的文件会残留并报告失败，
+            // 不再 del 吞错恒成功。清理前先关闭相关程序。
+            L.Add(CmdT(I(CLN, "cln_user_temp", "临时文件", "清理用户临时文件", "删除 %TEMP% 下临时文件。占用中的文件会残留并报告失败，关闭相关程序后重试。", SF, A, IM, "conservative"),
+                CleanCmd("@($env:TEMP+'\\*')"), null, 600));
+            L.Add(CmdT(I(CLN, "cln_win_temp", "临时文件", "清理 Windows 临时文件", "删除 C:\\Windows\\Temp 下临时文件。占用中的会残留并报告失败。", SF, A, IM, "conservative"),
+                CleanCmd("@($env:SystemRoot+'\\Temp\\*')"), null, 600));
             L.Add(Cmd(I(CLN, "cln_recycle", "回收站", "清空回收站", "永久删除回收站全部内容，不可恢复。", CA, A, IM, ""),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"try{ Clear-RecycleBin -Force -ErrorAction Stop }catch{ if($_.Exception.Message -notmatch 'empty|为空'){ Write-Output ('清空回收站失败: '+$_.Exception.Message); exit 1 } }; $left=@(Get-ChildItem ($env:SystemDrive+'\\$Recycle.Bin') -Recurse -Force -File -ErrorAction SilentlyContinue).Count; Write-Output ('回收站残留文件 '+$left+' 个'); if($left -gt 0){ exit 1 }; exit 0\"", null));
-            L.Add(Cmd(I(CLN, "cln_thumb_cache", "缓存", "清理缩略图缓存", "删除资源管理器缩略图缓存，之后自动重建。", SF, A, EX, "conservative"),
-                "del /q /f \"%LocalAppData%\\Microsoft\\Windows\\Explorer\\thumbcache_*.db\" >nul 2>&1 & exit /b 0", null));
-            L.Add(Cmd(I(CLN, "cln_icon_cache", "缓存", "清理图标缓存", "删除图标缓存，解决图标白板/错乱，之后自动重建。", SF, A, EX, ""),
-                "del /q /f \"%LocalAppData%\\Microsoft\\Windows\\Explorer\\iconcache_*.db\" >nul 2>&1 & del /q /f \"%LocalAppData%\\IconCache.db\" >nul 2>&1 & exit /b 0", null));
-            L.Add(Cmd(I(CLN, "cln_wu_cache", "系统缓存", "清理 Windows Update 下载缓存", "停更新服务后删除已下载更新包，释放数 GB 空间。", OP, A, IM, ""),
-                SvcChainCmd("wuauserv", "@($env:SystemRoot+'\\SoftwareDistribution\\Download\\*')", null, "wuauserv"), null));
-            L.Add(Cmd(I(CLN, "cln_delivery_cache", "系统缓存", "清理传递优化缓存", "删除更新分发缓存文件。", SF, A, IM, "conservative"),
-                "del /q /s /f \"%SystemRoot%\\SoftwareDistribution\\DeliveryOptimization\\*\" >nul 2>&1 & exit /b 0", null));
-            L.Add(Cmd(I(CLN, "cln_crash_dump", "系统缓存", "清理崩溃转储与错误报告", "删除内存转储、WER 错误报告存档。", OP, A, IM, ""),
-                "del /q /s /f \"%SystemRoot%\\Minidump\\*\" >nul 2>&1 & del /q /f \"%SystemRoot%\\MEMORY.DMP\" >nul 2>&1 & del /q /s /f \"%ProgramData%\\Microsoft\\Windows\\WER\\*\" >nul 2>&1 & exit /b 0", null));
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); try{ Clear-RecycleBin -Force -ErrorAction Stop }catch{ if($_.Exception.Message -notmatch 'empty|为空'){ $fail+=('清空回收站失败: '+$_.Exception.Message) } }; try{ $left=@(Get-ChildItem ($env:SystemDrive+'\\$Recycle.Bin') -Recurse -Force -File -ErrorAction Stop).Count }catch{ $left=-1; $fail+=('回收站残留回读失败: '+$_.Exception.Message) }; Write-Output ('回收站残留文件 '+$left+' 个'); if($left -gt 0){ $fail+=('回收站残留 '+$left+' 个文件') }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
+            L.Add(Cmd(I(CLN, "cln_thumb_cache", "缓存", "清理缩略图缓存", "删除资源管理器缩略图缓存，之后自动重建。占用中残留会报告失败。", SF, A, EX, "conservative"),
+                CleanCmd("@($env:LocalAppData+'\\Microsoft\\Windows\\Explorer\\thumbcache_*.db')"), null));
+            L.Add(Cmd(I(CLN, "cln_icon_cache", "缓存", "清理图标缓存", "删除图标缓存，解决图标白板/错乱，之后自动重建。占用中残留会报告失败。", SF, A, EX, ""),
+                CleanCmd("@($env:LocalAppData+'\\Microsoft\\Windows\\Explorer\\iconcache_*.db',$env:LocalAppData+'\\IconCache.db')"), null));
+            L.Add(CmdT(I(CLN, "cln_wu_cache", "系统缓存", "清理 Windows Update 下载缓存", "停更新服务后删除已下载更新包，释放数 GB 空间；服务按原状态恢复。", OP, A, IM, ""),
+                SvcChainCmd("wuauserv", "@($env:SystemRoot+'\\SoftwareDistribution\\Download\\*')", null, "wuauserv"), null, 600));
+            L.Add(CmdT(I(CLN, "cln_delivery_cache", "系统缓存", "清理传递优化缓存", "删除更新分发缓存文件。占用中残留会报告失败。", SF, A, IM, "conservative"),
+                CleanCmd("@($env:SystemRoot+'\\SoftwareDistribution\\DeliveryOptimization\\*')"), null, 600));
+            L.Add(CmdT(I(CLN, "cln_crash_dump", "系统缓存", "清理崩溃转储与错误报告", "删除内存转储、WER 错误报告存档。", OP, A, IM, ""),
+                CleanCmd("@($env:SystemRoot+'\\Minidump\\*',$env:SystemRoot+'\\MEMORY.DMP',$env:ProgramData+'\\Microsoft\\Windows\\WER\\*')"), null, 600));
             L.Add(Cmd(I(CLN, "cln_prefetch", "系统缓存", "清理预读取文件", "删除 Prefetch 预读取记录，之后自动重建。", OP, A, IM, ""),
-                "del /q /f \"%SystemRoot%\\Prefetch\\*.pf\" >nul 2>&1 & exit /b 0", null));
-            L.Add(Cmd(I(CLN, "cln_edge_cache", "浏览器缓存", "清理 Edge 缓存", "删除 Edge 浏览器缓存（不删收藏/密码/Cookie）。先关闭 Edge。", OP, A, IM, ""),
-                "del /q /s /f \"%LocalAppData%\\Microsoft\\Edge\\User Data\\Default\\Cache\\*\" >nul 2>&1 & del /q /s /f \"%LocalAppData%\\Microsoft\\Edge\\User Data\\Default\\Code Cache\\*\" >nul 2>&1 & exit /b 0", null));
-            L.Add(Cmd(I(CLN, "cln_chrome_cache", "浏览器缓存", "清理 Chrome 缓存", "删除 Chrome 浏览器缓存（不删收藏/密码/Cookie）。先关闭 Chrome。", OP, A, IM, ""),
-                "del /q /s /f \"%LocalAppData%\\Google\\Chrome\\User Data\\Default\\Cache\\*\" >nul 2>&1 & del /q /s /f \"%LocalAppData%\\Google\\Chrome\\User Data\\Default\\Code Cache\\*\" >nul 2>&1 & exit /b 0", null));
-            L.Add(Cmd(I(CLN, "cln_directx_cache", "缓存", "清理 DirectX 着色器缓存", "删除着色器缓存，解决部分游戏卡顿/花屏，之后重建。", OP, A, IM, "gaming"),
-                "del /q /s /f \"%LocalAppData%\\D3DSCache\\*\" >nul 2>&1 & del /q /s /f \"%LocalAppData%\\NVIDIA\\DXCache\\*\" >nul 2>&1 & exit /b 0", null));
-            L.Add(Cmd(I(CLN, "cln_font_cache", "缓存", "清理字体缓存", "删除字体缓存，解决字体显示异常，之后重建。", OP, A, RB, ""),
-                SvcChainCmd("FontCache", "@($env:SystemRoot+'\\ServiceProfiles\\LocalService\\AppData\\Local\\FontCache\\*')", null, "FontCache"), null));
-            L.Add(Cmd(I(CLN, "cln_old_logs", "系统缓存", "清理系统旧日志文件", "删除 Windows\\Logs 下旧日志。", SF, A, IM, "conservative"),
-                "del /q /s /f \"%SystemRoot%\\Logs\\*.log\" >nul 2>&1 & del /q /s /f \"%SystemRoot%\\Logs\\*.etl\" >nul 2>&1 & exit /b 0", null));
+                CleanCmd("@($env:SystemRoot+'\\Prefetch\\*.pf')"), null));
+            L.Add(CmdT(I(CLN, "cln_edge_cache", "浏览器缓存", "清理 Edge 缓存", "删除 Edge 浏览器缓存（不删收藏/密码/Cookie）。先关闭 Edge，占用中残留会报告失败。", OP, A, IM, ""),
+                CleanCmd("@($env:LocalAppData+'\\Microsoft\\Edge\\User Data\\Default\\Cache\\*',$env:LocalAppData+'\\Microsoft\\Edge\\User Data\\Default\\Code Cache\\*')"), null, 600));
+            L.Add(CmdT(I(CLN, "cln_chrome_cache", "浏览器缓存", "清理 Chrome 缓存", "删除 Chrome 浏览器缓存（不删收藏/密码/Cookie）。先关闭 Chrome，占用中残留会报告失败。", OP, A, IM, ""),
+                CleanCmd("@($env:LocalAppData+'\\Google\\Chrome\\User Data\\Default\\Cache\\*',$env:LocalAppData+'\\Google\\Chrome\\User Data\\Default\\Code Cache\\*')"), null, 600));
+            L.Add(CmdT(I(CLN, "cln_directx_cache", "缓存", "清理 DirectX 着色器缓存", "删除着色器缓存，解决部分游戏卡顿/花屏，之后重建。先关闭游戏。", OP, A, IM, "gaming"),
+                CleanCmd("@($env:LocalAppData+'\\D3DSCache\\*',$env:LocalAppData+'\\NVIDIA\\DXCache\\*')"), null, 600));
+            L.Add(CmdT(I(CLN, "cln_font_cache", "缓存", "清理字体缓存", "删除字体缓存，解决字体显示异常，之后重建；服务按原状态恢复。", OP, A, RB, ""),
+                SvcChainCmd("FontCache", "@($env:SystemRoot+'\\ServiceProfiles\\LocalService\\AppData\\Local\\FontCache\\*')", null, "FontCache"), null, 300));
+            L.Add(CmdT(I(CLN, "cln_old_logs", "系统缓存", "清理系统旧日志文件", "删除 Windows\\Logs 下旧日志。占用中残留会报告失败。", SF, A, IM, "conservative"),
+                CleanCmd("@($env:SystemRoot+'\\Logs\\*.log',$env:SystemRoot+'\\Logs\\*.etl')"), null, 600));
             L.Add(CmdT(I(CLN, "cln_component_cleanup", "系统缓存", "清理组件存储（WinSxS）", "DISM 清理旧组件版本，释放数 GB。耗时较久，不可回滚。", CA, A, IM, ""),
                 "dism.exe /online /cleanup-image /startcomponentcleanup", null, 3600));
-            L.Add(Cmd(I(CLN, "cln_windows_old", "系统缓存", "删除 Windows.old 旧系统", "升级后旧系统备份，删除后不能回退旧版本。", CA, A, IM, ""),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$d=$env:SystemDrive+'\\Windows.old'; if(Test-Path $d){ & takeown.exe /f $d /r /d y | Out-Null; & icacls.exe $d /grant administrators:F /t | Out-Null; Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }; if(Test-Path $d){ Write-Output 'Windows.old 未删干净（仍存在，可能被占用/权限不足）'; exit 1 }; Write-Output 'Windows.old 已删除或不存在'; exit 0\"", null));
+            L.Add(CmdT(I(CLN, "cln_windows_old", "系统缓存", "删除 Windows.old 旧系统", "升级后旧系统备份，删除后不能回退旧版本。", CA, A, IM, ""),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); $d=$env:SystemDrive+'\\Windows.old'; if(Test-Path $d){ & takeown.exe /f $d /r /d y | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=('takeown 退出码 '+$LASTEXITCODE) }; & icacls.exe $d /grant administrators:F /t | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=('icacls 退出码 '+$LASTEXITCODE) }; try{ Remove-Item $d -Recurse -Force -ErrorAction Stop }catch{ $fail+=('删除 Windows.old: '+$_.Exception.Message) } }; if(Test-Path $d){ $left=@(Get-ChildItem $d -Recurse -Force -File -ErrorAction SilentlyContinue).Count; $fail+=('Windows.old 未删干净，残留文件 '+$left+' 个（可能被占用/权限不足）') } else { Write-Output 'Windows.old 已删除或不存在' }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null, 1800));
 
             // ================= 系统修复 =================
             L.Add(CmdT(I(FIX, "fix_sfc", "系统文件", "SFC 扫描修复系统文件", "sfc /scannow 检查并修复受保护系统文件。耗时 5-20 分钟。", SF, A, IM, "conservative"),
@@ -450,39 +625,39 @@ namespace WinTune
             L.Add(CmdT(I(FIX, "fix_dism_restore", "系统文件", "DISM 修复组件存储", "DISM RestoreHealth 从更新源修复组件损坏。耗时较久，需联网或本地源。", OP, A, IM, ""),
                 "dism.exe /online /cleanup-image /restorehealth", null, 3600));
             L.Add(CmdT(I(FIX, "fix_dism_check", "系统文件", "DISM 检查组件存储健康", "只检查不修复，快速判断组件是否损坏。", SF, A, IM, "conservative"),
-                "dism.exe /online /cleanup-image /checkhealth", null, 600));
+                "dism.exe /online /cleanup-image /checkhealth", null, 1800));
             L.Add(CmdT(I(FIX, "fix_chkdsk_scan", "磁盘", "磁盘扫描（C 盘在线扫描）", "chkdsk /scan 在线扫描文件系统错误，不重启。", SF, A, IM, "conservative"),
                 "chkdsk.exe %SystemDrive% /scan", null, 1800));
             L.Add(Cmd(I(FIX, "fix_network_reset", "网络", "重置网络栈（Winsock + TCP/IP）", "解决能上 QQ 不能上网、代理残留等问题。需重启，VPN/虚拟网卡可能需重装。", CA, A, RB, ""),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); foreach($c in @(@('netsh.exe','winsock','reset'),@('netsh.exe','int','ip','reset'),@('ipconfig.exe','/release'),@('ipconfig.exe','/renew'),@('ipconfig.exe','/flushdns'))){ & $c[0] $c[1..($c.Count-1)]; if($LASTEXITCODE -ne 0){ $fail+=(($c -join ' ')+' 退出码 '+$LASTEXITCODE) } }; if($fail.Count -gt 0){ Write-Output ('部分步骤失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
             L.Add(Cmd(I(FIX, "fix_firewall_reset", "网络", "重置防火墙为默认", "防火墙规则恢复默认，自定义放行规则会丢失。", CA, A, IM, ""),
                 "netsh.exe advfirewall reset", null));
-            L.Add(Cmd(I(FIX, "fix_wu_reset", "更新", "重置 Windows Update 组件", "停服务、重命名缓存目录、重启服务，解决更新卡住/报错。", OP, A, IM, ""),
-                SvcChainCmd("wuauserv,bits,cryptsvc", null, "foreach($pair in @(@($env:SystemRoot+'\\SoftwareDistribution','SoftwareDistribution'),@($env:SystemRoot+'\\System32\\catroot2','catroot2'))){ if(Test-Path $pair[0]){ $dst=$pair[1]+'.old'; if(Test-Path (Join-Path (Split-Path $pair[0]) $dst)){ $dst=$pair[1]+'.old-'+(Get-Date -Format yyyyMMddHHmmss) }; try{ Rename-Item $pair[0] $dst -ErrorAction Stop; Write-Output ($pair[1]+' 已重命名为 '+$dst) }catch{ $fail+=('重命名 '+$pair[1]+': '+$_.Exception.Message) } } };", "cryptsvc,bits,wuauserv"), null));
+            L.Add(CmdT(I(FIX, "fix_wu_reset", "更新", "重置 Windows Update 组件", "停服务、重命名缓存目录、按原状态恢复服务（含依赖服务），解决更新卡住/报错。", OP, A, IM, ""),
+                SvcChainCmd("wuauserv,bits,cryptsvc", null, "foreach($pair in @(@($env:SystemRoot+'\\SoftwareDistribution','SoftwareDistribution'),@($env:SystemRoot+'\\System32\\catroot2','catroot2'))){ if(Test-Path $pair[0]){ $dst=$pair[1]+'.old'; if(Test-Path (Join-Path (Split-Path $pair[0]) $dst)){ $dst=$pair[1]+'.old-'+(Get-Date -Format yyyyMMddHHmmss) }; try{ Rename-Item $pair[0] $dst -ErrorAction Stop; Write-Output ($pair[1]+' 已重命名为 '+$dst) }catch{ $fail+=('重命名 '+$pair[1]+': '+$_.Exception.Message) } } };", "cryptsvc,bits,wuauserv"), null, 600));
             L.Add(Cmd(I(FIX, "fix_store_reset", "应用", "重置微软商店缓存", "wsreset 清理商店缓存，解决商店打不开/下载失败。", SF, A, IM, "conservative"),
                 "wsreset.exe", null));
-            L.Add(Cmd(I(FIX, "fix_time_sync", "时间", "同步系统时间", "重新注册并同步 Windows 时间服务。", SF, A, IM, "conservative"),
-                SvcChainCmd("w32time", null, "& w32tm.exe /unregister | Out-Null; & w32tm.exe /register | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=('w32tm /register 退出码 '+$LASTEXITCODE) };", "w32time") + " && w32tm.exe /resync /force", null));
+            L.Add(CmdT(I(FIX, "fix_time_sync", "时间", "同步系统时间", "重新注册并同步 Windows 时间服务。", SF, A, IM, "conservative"),
+                SvcChainCmd("w32time", null, "& w32tm.exe /unregister | Out-Null; if($LASTEXITCODE -ne 0){ Write-Output ('w32tm /unregister 退出码 '+$LASTEXITCODE+'（未注册时属正常）') }; & w32tm.exe /register | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=('w32tm /register 退出码 '+$LASTEXITCODE) };", "w32time") + " && w32tm.exe /resync /force", null, 300));
             L.Add(Cmd(I(FIX, "fix_gpupdate", "策略", "刷新组策略", "立即应用组策略变更。", SF, A, IM, ""),
                 "gpupdate.exe /force", null));
             L.Add(Cmd(I(FIX, "fix_power_restore", "电源", "恢复默认电源计划", "电源计划恢复出厂默认，自定义计划丢失。", CA, A, IM, ""),
                 "powercfg.exe /restoredefaultschemes", null));
-            L.Add(Cmd(I(FIX, "fix_search_rebuild", "搜索", "重建搜索索引", "删除索引数据库并重启 Search 服务，解决搜索无结果。重建需时间。", OP, A, IM, ""),
-                SvcChainCmd("WSearch", "@($env:ProgramData+'\\Microsoft\\Search\\Data\\Applications\\Windows\\*')", null, "WSearch"), null));
-            L.Add(Cmd(I(FIX, "fix_spooler_reset", "打印", "修复打印服务（清队列重启）", "停 Spooler、清空打印队列、重启服务，解决打印卡住。", SF, A, IM, "conservative"),
-                SvcChainCmd("Spooler", "@($env:SystemRoot+'\\System32\\spool\\PRINTERS\\*')", null, "Spooler"), null));
-            L.Add(Cmd(I(FIX, "fix_audio_restart", "声音", "重启音频服务", "重启 Windows Audio，解决突然没声音。", SF, A, IM, "conservative"),
-                SvcChainCmd("Audiosrv", null, null, "Audiosrv"), null));
-            L.Add(Cmd(I(FIX, "fix_explorer_restart", "桌面", "重启资源管理器", "桌面/任务栏卡死时重启 Explorer。", SF, A, IM, "conservative"),
-                "taskkill.exe /f /im explorer.exe & start explorer.exe", null));
+            L.Add(CmdT(I(FIX, "fix_search_rebuild", "搜索", "重建搜索索引", "删除索引数据库，Search 服务按原状态恢复，解决搜索无结果。重建需时间。", OP, A, IM, ""),
+                SvcChainCmd("WSearch", "@($env:ProgramData+'\\Microsoft\\Search\\Data\\Applications\\Windows\\*')", null, "WSearch"), null, 600));
+            L.Add(CmdT(I(FIX, "fix_spooler_reset", "打印", "修复打印服务（清队列重启）", "停 Spooler、清空打印队列、按原状态恢复（含依赖服务），解决打印卡住。", SF, A, IM, "conservative"),
+                SvcChainCmd("Spooler", "@($env:SystemRoot+'\\System32\\spool\\PRINTERS\\*')", null, "Spooler"), null, 300));
+            L.Add(CmdT(I(FIX, "fix_audio_restart", "声音", "重启音频服务", "重启 Windows Audio（含依赖服务按原状态恢复），解决突然没声音。原为停止时保持停止。", SF, A, IM, "conservative"),
+                SvcChainCmd("Audiosrv", null, null, "Audiosrv"), null, 300));
+            L.Add(Cmd(I(FIX, "fix_explorer_restart", "桌面", "重启资源管理器", "桌面/任务栏卡死时重启 Explorer，并回读确认已启动。", SF, A, IM, "conservative"),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); & taskkill.exe /f /im explorer.exe | Out-Null; if($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 128){ $fail+=('taskkill explorer 退出码 '+$LASTEXITCODE) }; Start-Process explorer.exe; $wait=0; while((-not (Get-Process explorer -ErrorAction SilentlyContinue)) -and $wait -lt 15){ Start-Sleep -Seconds 1; $wait++ }; if(-not (Get-Process explorer -ErrorAction SilentlyContinue)){ $fail+=('Explorer 启动后回读不存在') } else { Write-Output 'Explorer 已重启' }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
 
             // ================= 按清单新增 =================
             string SYS = "系统优化", SECU = "安全更新", ORG = "清理组织管理";
             L.Add(I(SYS, "sys_no_error_report", "系统", "禁止 Windows 发送错误报告", "程序崩溃不再向微软发送错误报告。", OP, A, IM, "",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\Windows Error Reporting", "Disabled", 1, 0),
                 D("HKCU", @"Software\Microsoft\Windows\Windows Error Reporting", "Disabled", 1, 0)));
-            L.Add(Cmd(I(SYS, "sys_no_restore_point", "系统", "关闭系统保护并删除还原点", "关闭系统保护并删除全部还原点，释放磁盘。删除后不能用还原点恢复。", CA, A, IM, ""),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); try{ Disable-ComputerRestore -Drive $env:SystemDrive -ErrorAction Stop }catch{ $fail+=('关闭系统保护: '+$_.Exception.Message) }; & vssadmin.exe delete shadows /all /quiet; if($LASTEXITCODE -ne 0){ $fail+=('删除还原点 vssadmin 退出码 '+$LASTEXITCODE) }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
+            L.Add(CmdT(I(SYS, "sys_no_restore_point", "系统", "关闭系统保护并删除还原点", "关闭系统保护、写 DisableSR=1 并删除全部还原点/卷影副本，释放磁盘。删除后不能用还原点恢复。状态按 DisableSR+无卷影副本双回读判定。", CA, A, IM, ""),
+                RestorePointCmd(), null, 600));
             L.Add(I(SYS, "sys_no_uac", "系统", "关闭用户账户控制（UAC）", "不再弹 UAC 确认，安全性降低。需重启生效。", CA, A, RB, "",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA", 0, 1)));
             L.Add(I(SYS, "sys_no_ceip", "系统", "关闭客户体验改善计划", "不再参加客户体验改善计划（CEIP）。", OP, A, IM, "",
@@ -492,9 +667,8 @@ namespace WinTune
                 D("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableNotificationCenter", 1, null)));
             L.Add(I(SYS, "sys_no_crash_dump", "系统", "禁用内存转储", "蓝屏不再写内存转储文件，省磁盘。", OP, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled", 0, 3)));
-            L.Add(Cmd(I(SYS, "sys_no_homegroup", "服务", "关闭家庭组", "禁用家庭组监听与提供程序服务（Win10）。", OP, W10, IM, ""),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); foreach($n in @('HomeGroupListener','HomeGroupProvider')){ $s=Get-Service -Name $n -ErrorAction SilentlyContinue; if(-not $s){ Write-Output ($n+' 不存在，跳过'); continue }; & sc.exe config $n start= disabled | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=($n+' 改禁用退出码 '+$LASTEXITCODE) }; try{ if($s.Status -ne 'Stopped'){ Stop-Service -Name $n -Force -ErrorAction Stop } }catch{ $fail+=('停 '+$n+': '+$_.Exception.Message) } }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"",
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); foreach($n in @('HomeGroupProvider','HomeGroupListener')){ $s=Get-Service -Name $n -ErrorAction SilentlyContinue; if(-not $s){ continue }; & sc.exe config $n start= demand | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=($n+' 改手动退出码 '+$LASTEXITCODE) } }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\""));
+            L.Add(Cmd(I(SYS, "sys_no_homegroup", "服务", "关闭家庭组", "禁用家庭组监听与提供程序服务并停止（Win10）。服务缺失不算已禁用，会报告失败。取消勾选恢复手动启动。", OP, W10, IM, ""),
+                HomegroupCmd(true), HomegroupCmd(false)));
             L.Add(I(SYS, "sys_win11_classic_menu", "右键菜单", "Win11 恢复经典右键菜单", "右键直接显示完整菜单，不用再点显示更多选项。", OP, W11, EX, "",
                 S("HKCU", @"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32", "", "", null)));
             L.Add(I(SYS, "sys_no_recent_docs", "隐私", "禁止最近文档记录", "不再记录我最近的文档。", OP, A, EX, "",
@@ -533,13 +707,13 @@ namespace WinTune
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
             // 顺序为策略键 -> Edge -> MDM -> 本地组策略文件 -> 刷新组策略。
             L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含开始菜单/更新策略）", "删除 HKLM/HKCU 的 Policies 策略键（Explorer、Personalization、CloudContent、WindowsUpdate、DataCollection、System、Defender、OneDrive 等，含 WOW6432Node），并删 CurrentVersion\\Policies\\Explorer/System 里的限制值（如 HideRecentlyAddedApps、NoStartMenuMFUprogramsList，保留 UAC 默认值）。WinTune 自身写的策略项也会被清、恢复未优化。不可逆，取消勾选不恢复。", CA, A, IM, ""),
-                OrgPolicy.PolicyCleanCommand(), null, 180));
-            L.Add(Cmd(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理 Edge 浏览器策略注册表项", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理。不可逆，取消勾选不恢复。", CA, A, IM, ""),
-                OrgPolicy.EdgeCleanCommand(), null));
+                OrgPolicy.PolicyCleanCommand(), null, 600));
+            L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理 Edge 浏览器策略注册表项", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理。不可逆，取消勾选不恢复。", CA, A, IM, ""),
+                OrgPolicy.EdgeCleanCommand(), null, 300));
             L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理 MDM 与组织登记残留", "删除 Enrollments、Provisioning\\OMADM/SyncML、PolicyManager（current/providers）、EnterpriseResourceManager、DMClient、WorkplaceJoin 残留键与 EnterpriseMgmt 计划任务。删除前先备份，删不掉的取所有权改 ACL 重试，仍残留的用 SYSTEM 计划任务删除并逐键验证，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，取消勾选不恢复。", CA, A, IM, ""),
-                OrgPolicy.MdmCleanCommand(), null, 600));
-            L.Add(Cmd(I(ORG, "org_clean_local_gpo", "组策略", "清理本地组策略文件（Registry.pol）", "先把 GroupPolicy/GroupPolicyUsers 整目录备份到系统盘 WinTune-GPO-Backup-日期，再删其中 Registry.pol 并清组策略历史缓存。只删注册表不删此文件，刷新组策略会把限制重新应用。不可逆（可从备份目录手动拷回）。", CA, A, IM, ""),
-                OrgPolicy.LocalGpoCleanCommand(), null));
+                OrgPolicy.MdmCleanCommand(), null, 900));
+            L.Add(CmdT(I(ORG, "org_clean_local_gpo", "组策略", "清理本地组策略文件（Registry.pol）", "先把 GroupPolicy/GroupPolicyUsers 整目录备份到系统盘 WinTune-GPO-Backup-日期，再删其中 Registry.pol 并清组策略历史缓存。只删注册表不删此文件，刷新组策略会把限制重新应用。不可逆（可从备份目录手动拷回）。", CA, A, IM, ""),
+                OrgPolicy.LocalGpoCleanCommand(), null, 300));
             L.Add(CmdT(I(ORG, "org_gpupdate", "组策略", "刷新组策略（gpupdate /force）", "清理后立即刷新组策略使限制解除生效。开始菜单等用户策略仍提示时注销或重启后再看，并用上方「检测残留策略」复查。", SF, A, IM, ""),
                 "gpupdate.exe /force", null, 300));
 
@@ -554,9 +728,8 @@ namespace WinTune
 
             L.Add(I(SYS, "sys_no_item_checkbox", "资源管理器", "移除所选项复选框", "文件前不再显示勾选框。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "AutoCheckSelect", 0, 1)));
-            L.Add(Cmd(I(SYS, "sys_cmd_context_menu", "右键菜单", "显示右键命令提示符图标", "文件夹右键直接显示「在此处打开命令窗口」，不用按 Shift。", OP, A, EX, ""),
-                @"reg add ""HKCR\Directory\shell\cmd"" /v HideBasedOnVelocityId /t REG_DWORD /d 0 /f && reg add ""HKCR\Directory\Background\shell\cmd"" /v HideBasedOnVelocityId /t REG_DWORD /d 0 /f && reg delete ""HKCR\Directory\shell\cmd"" /v Extended /f & reg delete ""HKCR\Directory\Background\shell\cmd"" /v Extended /f & exit /b 0",
-                @"reg add ""HKCR\Directory\shell\cmd"" /v Extended /t REG_SZ /d """" /f && reg add ""HKCR\Directory\Background\shell\cmd"" /v Extended /t REG_SZ /d """" /f && reg delete ""HKCR\Directory\shell\cmd"" /v HideBasedOnVelocityId /f & reg delete ""HKCR\Directory\Background\shell\cmd"" /v HideBasedOnVelocityId /f & exit /b 0"));
+            L.Add(Cmd(I(SYS, "sys_cmd_context_menu", "右键菜单", "显示右键命令提示符图标", "文件夹右键直接显示「在此处打开命令窗口」，不用按 Shift。逐键回读验证。", OP, A, EX, ""),
+                CmdContextMenuCmd(true), CmdContextMenuCmd(false)));
             L.Add(Any(I(SYS, "sys_small_taskbar_icons", "任务栏", "使用小任务栏图标", "任务栏图标变小，高度变窄。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSmallIcons", 1, 0),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSi", 0, 1))));
@@ -588,9 +761,9 @@ namespace WinTune
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", 0, 1)));
             L.Add(I(SYS, "sys_hide_security_center_icon", "任务栏", "关闭任务栏安全中心图标", "任务栏托盘不再显示 Windows 安全中心图标（HideSCAHealth），安全中心本身仍运行。取消勾选恢复默认。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HideSCAHealth", 1, 0)));
-            L.Add(Cmd(I(SYS, "sys_no_reserved_storage", "磁盘", "隐藏 Windows 10 系统保留空间", "关闭系统保留存储，释放约 7GB 空间。", OP, W10, IM, ""),
+            L.Add(CmdT(I(SYS, "sys_no_reserved_storage", "磁盘", "隐藏 Windows 10 系统保留空间", "关闭系统保留存储，释放约 7GB 空间。", OP, W10, IM, ""),
                 "dism.exe /Online /Set-ReservedStorageState /State:Disabled",
-                "dism.exe /Online /Set-ReservedStorageState /State:Enabled"));
+                "dism.exe /Online /Set-ReservedStorageState /State:Enabled", 1800));
             L.Add(Irr(Cmd(I(SYS, "sys_remove_onedrive", "应用", "移除 OneDrive 安装", "卸载 OneDrive 并禁止自动安装。不可逆：取消勾选只解除禁止安装策略，不会自动装回 OneDrive，需手动重装。", CA, A, IM, ""),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); Stop-Process -Name OneDrive -Force -ErrorAction SilentlyContinue; $ran=$false; foreach($p in @($env:SystemRoot+'\\SysWOW64\\OneDriveSetup.exe',$env:SystemRoot+'\\System32\\OneDriveSetup.exe')){ if(Test-Path $p){ $ran=$true; & $p /uninstall; if($LASTEXITCODE -ne 0){ $fail+=($p+' 卸载退出码 '+$LASTEXITCODE) } } }; if(-not $ran){ Write-Output '未找到 OneDriveSetup.exe（可能已卸载）' }; try{ New-Item -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive' -Force -ErrorAction Stop | Out-Null; New-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive' -Name DisableFileSyncNGSC -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null }catch{ $fail+=('写禁止策略: '+$_.Exception.Message) }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"",
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"try{ if(Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive' -Name DisableFileSyncNGSC -ErrorAction SilentlyContinue){ Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive' -Name DisableFileSyncNGSC -ErrorAction Stop }; Write-Output '已解除禁止安装策略'; exit 0 }catch{ Write-Output ('解除策略失败: '+$_.Exception.Message); exit 1 }\"")));
@@ -609,7 +782,7 @@ namespace WinTune
             // 勾选=优化、点应用才执行；命令项无恢复命令的为不可逆，说明里标注。
             L.Add(Probe(Cmd(I(DISK, "disk_no_index", "索引与服务", "关闭磁盘索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。与「Windows Search 改为手动」互斥，二选一。取消勾选恢复自动并启动。", OP, A, IM, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\WSearch", "Start", 4, 2)),
-                "sc.exe stop WSearch", "sc.exe start WSearch"), "svc_opt:WSearch:4:2"));
+                SvcWaitCmd("WSearch", "stop"), SvcWaitCmd("WSearch", "start")), "svc_opt:WSearch:4:2"));
             L.Add(I(DISK, "disk_no_8dot3", "文件系统", "关闭 8.3 短文件名创建", "新建文件不再生成 8.3 短文件名，减少目录项开销；老软件可能依赖短文件名。只影响新建文件，已有短文件名不删除。重启生效，取消勾选恢复默认（按卷）。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisable8dot3NameCreation", 1, 2)));
             // 最后访问时间：0x80000003=系统托管禁用，0x80000002=系统托管启用（Win10 1803+/Win11，

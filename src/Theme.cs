@@ -80,9 +80,12 @@ namespace WinTune
                         {
                             c.HandleCreated -= h;
                             pendingNative.Remove(c);
-                            NativeTheme(c);
+                            if (!c.IsDisposed) NativeTheme(c);
                         };
                         c.HandleCreated += h;
+                        // 句柄创建前就被销毁的控件从登记表摘掉，
+                        // 不让静态 HashSet 长期持有已销毁控件。
+                        c.Disposed += delegate { pendingNative.Remove(c); };
                     }
                     return;
                 }
@@ -100,7 +103,7 @@ namespace WinTune
 
         public static void Apply(Control root)
         {
-            if (root == null) return;
+            if (root == null || root.IsDisposed) return;
             ApplyOne(root);
             foreach (Control c in root.Controls) Apply(c);
         }
@@ -188,6 +191,25 @@ namespace WinTune
     class MintButton : Button
     {
         bool hover, down;
+        // 缩字号字体共享缓存：OnPaint 高频触发，逐次 new/Dispose
+        // 浪费 GDI 对象；同族/字号/样式只建一份，永不 Dispose。
+        static readonly Dictionary<string, Font> SmallerFontCache =
+            new Dictionary<string, Font>();
+        static Font SharedSmallerFont(Font baseFont, float size)
+        {
+            string key = baseFont.FontFamily.Name + "|"
+                + size.ToString("0.0") + "|" + (int)baseFont.Style;
+            Font f;
+            lock (SmallerFontCache)
+            {
+                if (!SmallerFontCache.TryGetValue(key, out f))
+                {
+                    f = new Font(baseFont.FontFamily, size, baseFont.Style);
+                    SmallerFontCache[key] = f;
+                }
+            }
+            return f;
+        }
         // 长文字换行显示（Windows 工具按钮），不截断。
         public bool WrapText;
 
@@ -281,15 +303,13 @@ namespace WinTune
                 while (size > 7f && TextRenderer.MeasureText(Text, drawFont).Width > textRect.Width)
                 {
                     size -= 0.5f;
-                    Font smaller = new Font(Font.FontFamily, size, Font.Style);
-                    if (drawFont != Font) drawFont.Dispose();
-                    drawFont = smaller;
+                    drawFont = SharedSmallerFont(Font, size);
                 }
             }
             TextRenderer.DrawText(g, Text, drawFont, textRect, text,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
                 | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak);
-            if (drawFont != Font) drawFont.Dispose();
+            // drawFont 或为控件 Font 或为共享缓存字体，均不得 Dispose。
         }
     }
 
@@ -558,7 +578,11 @@ namespace WinTune
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) marqueeTimer.Dispose();
+            if (disposing)
+            {
+                marqueeTimer.Stop();
+                marqueeTimer.Dispose();
+            }
             base.Dispose(disposing);
         }
 

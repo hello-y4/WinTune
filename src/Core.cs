@@ -68,17 +68,44 @@ namespace WinTune
         }
         static void MigrateOld(string oldDir, string newDir)
         {
+            // 冲突保留不删：目标已有同名文件时旧文件留在原地（旧实现
+            // 跳过移动后整目录递归删除，冲突的旧备份/配置被直接删掉）。
+            // 逐文件迁移，单个失败不影响其余；最后只删已空的目录。
             try
             {
                 if (!Directory.Exists(oldDir)) return;
                 foreach (string f in Directory.GetFiles(oldDir, "*", SearchOption.AllDirectories))
                 {
-                    string rel = f.Substring(oldDir.Length).TrimStart('\\', '/');
-                    string dst = Path.Combine(newDir, rel);
-                    Directory.CreateDirectory(Path.GetDirectoryName(dst));
-                    if (!File.Exists(dst)) File.Move(f, dst);
+                    try
+                    {
+                        string rel = f.Substring(oldDir.Length).TrimStart('\\', '/');
+                        string dst = Path.Combine(newDir, rel);
+                        if (File.Exists(dst)) continue; // 冲突：保留旧文件
+                        Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                        File.Move(f, dst);
+                    }
+                    catch { /* 该文件留在旧目录，不删 */ }
                 }
-                Directory.Delete(oldDir, true);
+                // 自底向上只删空目录；还有冲突/失败文件的目录保留。
+                string[] dirs = Directory.GetDirectories(oldDir, "*",
+                    SearchOption.AllDirectories);
+                Array.Sort(dirs, delegate(string a, string b)
+                { return b.Length.CompareTo(a.Length); });
+                foreach (string d in dirs)
+                {
+                    try
+                    {
+                        if (Directory.GetFileSystemEntries(d).Length == 0)
+                            Directory.Delete(d, false);
+                    }
+                    catch { }
+                }
+                try
+                {
+                    if (Directory.GetFileSystemEntries(oldDir).Length == 0)
+                        Directory.Delete(oldDir, false);
+                }
+                catch { }
             }
             catch { }
         }
@@ -426,9 +453,11 @@ namespace WinTune
         //  else (e.g. EnableLUA=1 alongside ConsentPromptBehaviorAdmin);
         //  explicit opposite boolean with no recorded default = 默认
         //  (policy value 0 when optimized is 1, and vice versa);
-        //  multi-value: DetectAny items need any key value optimized,
-        //  other multi-value items need at least half optimized with the
-        //  rest at default/absent (Settings writes only a subset).
+        //  multi-value: EVERY entry must be at its optimized state
+        //  (neutral Optimized==Default entries at that value or absent)
+        //  to read 已优化; partial (incl. former DetectAny / half-rule)
+        //  is 自定义, read failure is 未知. Verify was already strict;
+        //  display now matches it instead of假已优化 on a subset.
         public static string State(TuneItem t)
         {
             // Items with a probe use it even when they have registry
@@ -444,7 +473,7 @@ namespace WinTune
                 return "未知";
             }
             else if (t.Entries.Count == 0) return "可执行";
-            int opt = 0, def = 0, other = 0, unknown = 0;
+            int opt = 0, def = 0, other = 0, unknown = 0, neutralOpt = 0;
             foreach (RegEntry e in t.Entries)
             {
                 string cur = null;
@@ -456,24 +485,23 @@ namespace WinTune
                 {
                     if (e.Optimized == null && e.Default != null) opt++;
                     else if (e.AbsentOptimized) opt++;
-                    else if (sameOptDef) { /* neutral */ }
+                    else if (sameOptDef) def++; // 缺失未必=该值（如服务 Start 缺失=手动），不算到位；缺失即优化的条目标了 AbsentOptimized 走上一分支
                     else def++;
                     continue;
                 }
                 if (Eq(cur, e.Optimized, e.Kind))
                 {
-                    if (!sameOptDef) opt++;
+                    if (sameOptDef) neutralOpt++; else opt++;
                     continue;
                 }
                 if (e.Default != null && Eq(cur, e.Default, e.Kind)) { def++; continue; }
                 if (e.Default == null && IsOppositeBool(cur, e.Optimized)) { def++; continue; }
                 other++;
             }
-            if (unknown > 0 && opt == 0) return "自定义";
-            if (other == 0 && unknown == 0 && def == 0 && opt > 0) return "已优化";
-            if (t.DetectAny && opt > 0 && other == 0) return "已优化";
-            if (opt > 0 && other == 0 && unknown == 0 && opt >= def) return "已优化";
-            if (opt == 0 && other == 0 && unknown == 0) return "默认";
+            if (unknown > 0) return "未知"; // 读失败不猜状态
+            if (other == 0 && def == 0 && opt + neutralOpt > 0) return "已优化";
+            // 中性条目不挡默认判定（还原后优化=默认的条目仍在位）
+            if (opt == 0 && other == 0) return "默认";
             return "自定义";
         }
         static bool IsOppositeBool(string cur, string optimized)
@@ -880,9 +908,19 @@ namespace WinTune
 
         // runs via cmd.exe /c with UTF-8 console, returns exit code
         public static int Run(string command, out string output) { return Run(command, out output, 120); }
+        static bool IsDism(string command)
+        {
+            return System.Text.RegularExpressions.Regex.IsMatch(command ?? "",
+                @"(^|[&|]\s*)dism(\.exe)?\b",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
         public static int Run(string command, out string output, int timeoutSec)
         {
             output = "";
+            // DISM 服务组件存储耗时长且中途强杀可能损坏组件存储：
+            // 超时下限加大到 30 分钟，仍超时也不强杀，等它自然结束。
+            bool dism = IsDism(command);
+            if (dism && timeoutSec < 1800) timeoutSec = 1800;
             try
             {
                 System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
@@ -902,12 +940,21 @@ namespace WinTune
                     t1.Start(); t2.Start();
                     if (!proc.WaitForExit(timeoutSec * 1000))
                     {
+                        if (dism)
+                        {
+                            Logger.Log("DISM 超过 " + timeoutSec
+                                + " 秒未结束，不强杀，继续等待 [" + command + "]");
+                            proc.WaitForExit(); // 等终态，不杀进程树
+                        }
+                        else
+                        {
                         KillTree(proc);
                         t1.Join(2000); t2.Join(2000);
                         string partial = (Decode(outBytes) + Decode(errBytes)).Trim();
                         output = "命令超时（已终止进程树）" + (partial.Length > 0 ? "\n" + partial : "");
                         Logger.Log("命令超时 [" + command + "]");
                         return -1;
+                        }
                     }
                     t1.Join(3000); t2.Join(3000);
                     output = (Decode(outBytes) + Decode(errBytes)).Trim();
@@ -2212,7 +2259,10 @@ namespace WinTune
                 {
                     // 抓取期间发生过 Invalidate（应用改了系统状态）：
                     // 这份结果可能是旧值，不写回缓存毒害后续回读。
-                    if (gen == generation)
+                    // 服务 pending 快照不缓存：终态一到下次探测即读新值，
+                    // 不被 30 秒缓存钉在过渡状态。
+                    if (gen == generation
+                        && !(fresh != null && fresh.IndexOf("Pending") >= 0))
                     {
                         Cache[key] = fresh;
                         CacheAt[key] = DateTime.Now;
@@ -2238,6 +2288,7 @@ namespace WinTune
                 case "guest_off": case "lockout": case "bitlocker_decrypt":
                 case "defrag_schedule_off": case "trim_on":
                 case "lan_profile_private": case "svc_auto": case "svc_stop": case "svc_opt":
+                case "restore_point_off": case "homegroup_off":
                 case "org_policy": case "org_edge": case "org_mdm": case "org_gpo":
                     return true;
                 default:
@@ -2351,14 +2402,28 @@ namespace WinTune
                 case "smb_signing_on": return SmbSigningState();
                 case "lan_anonymous": return AnonymousState();
                 case "lan_blank_password": return BlankPasswordState();
-                case "org_policy": return OrgPolicy.ResidualCount("policy") == 0 ? "已优化" : "默认";
-                case "org_edge": return OrgPolicy.ResidualCount("edge") == 0 ? "已优化" : "默认";
-                case "org_mdm": return OrgPolicy.ResidualCount("mdm") == 0 ? "已优化" : "默认";
-                case "org_gpo": return OrgPolicy.ResidualCount("gpo") == 0 ? "已优化" : "默认";
+                // 残留读失败 = -1 未知（null -> 显示未知/Verify 失败），
+                // 绝不因读不到就报已清理干净。
+                case "org_policy": return OrgState("policy");
+                case "org_edge": return OrgState("edge");
+                case "org_mdm": return OrgState("mdm");
+                case "org_gpo": return OrgState("gpo");
             }
             return null;
         }
 
+        static string OrgState(string kind)
+        {
+            int n = OrgPolicy.ResidualCount(kind);
+            if (n < 0) return null;
+            return n == 0 ? "已优化" : "默认";
+        }
+        static string OrgDetail(string label, string kind, string unit)
+        {
+            int n = OrgPolicy.ResidualCount(kind);
+            return n < 0 ? label + "读取失败，未知（不算已清理）"
+                : label + n + " " + unit;
+        }
         static string ProbeDetail(string probe)
         {
             string[] p = probe.Split(':');
@@ -2379,10 +2444,14 @@ namespace WinTune
                 case "smb_signing_on": return "RequireSecuritySignature=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature")) + "（不存在时 24H2+ 默认要求签名，旧版本默认不要求）";
                 case "lan_anonymous": return "RestrictAnonymous=" + Show(RegVal(LSA, "restrictanonymous")) + "，RestrictAnonymousSAM=" + Show(RegVal(LSA, "restrictanonymoussam")) + "，EveryoneIncludesAnonymous=" + Show(RegVal(LSA, "everyoneincludesanonymous")) + "（不存在=0/1/0）";
                 case "lan_blank_password": return "LimitBlankPasswordUse=" + Show(RegVal(LSA, "LimitBlankPasswordUse")) + "，ForceGuest=" + Show(RegVal(LSA, "ForceGuest")) + "（不存在=1/0）";
-                case "org_policy": return "残留组策略值 " + OrgPolicy.ResidualCount("policy") + " 个（空骨架键不计）";
-                case "org_edge": return "残留 Edge 策略值 " + OrgPolicy.ResidualCount("edge") + " 个（空骨架键不计）";
-                case "org_mdm": return "残留 MDM 有效登记/策略 " + OrgPolicy.ResidualCount("mdm") + " 处（系统骨架/默认值不计）";
-                case "org_gpo": return "Registry.pol 文件 " + OrgPolicy.ResidualCount("gpo") + " 个";
+                case "org_policy": return OrgDetail("残留组策略值 ", "policy", "个（空骨架键不计）");
+                case "org_edge": return OrgDetail("残留 Edge 策略值 ", "edge", "个（空骨架键不计）");
+                case "org_mdm": return OrgDetail("残留 MDM 有效登记/策略 ", "mdm", "处（系统骨架/默认值不计）");
+                case "org_gpo": return OrgDetail("Registry.pol 文件 ", "gpo", "个");
+                case "restore_point_off": return RestorePointDetail();
+                case "homegroup_off": return "家庭组服务状态 = " + Show(ServicesStartState(
+                    new string[] { "HomeGroupListener", "HomeGroupProvider" }, 4))
+                    + "（服务缺失/pending 为未知，不算已禁用）";
                 default:
                     string s = ProbeState(probe);
                     return s == null ? null : "当前状态 = " + s;
@@ -2676,16 +2745,20 @@ namespace WinTune
             }
             finally { foreach (RegistryKey k in ifs) k.Close(); }
         }
+        // 多重集比较：重复元素须逐个配对（223.5.5.5,223.5.5.5
+        // 不等于 223.5.5.5,223.6.6.6，旧集合比较会误判命中）。
         static bool SameSet(string[] a, string[] b)
         {
             if (a.Length != b.Length) return false;
+            List<string> rest = new List<string>();
+            foreach (string y in b) rest.Add(y.Trim());
             foreach (string x in a)
             {
-                bool found = false;
-                foreach (string y in b) if (x.Trim() == y) found = true;
-                if (!found) return false;
+                int i = rest.IndexOf(x.Trim());
+                if (i < 0) return false;
+                rest.RemoveAt(i);
             }
-            return true;
+            return rest.Count == 0;
         }
 
         // ---- Windows 可选功能（WMI，缓存）----
@@ -2721,7 +2794,7 @@ namespace WinTune
             string output = Cached("fw-allprofiles", 30, delegate
             { return RunOut("netsh.exe advfirewall show allprofiles state", 15); });
             if (string.IsNullOrEmpty(output)) return null;
-            int on = 0, off = 0;
+            int on = 0, off = 0, unknown = 0;
             foreach (string raw in output.Split('\n'))
             {
                 // advfirewall show 输出是「State   ON」空格分隔、无冒号
@@ -2733,8 +2806,11 @@ namespace WinTune
                 string value = NormalizeValue(m.Groups[2].Value);
                 if (value == "enabled") on++;
                 else if (value == "disabled") off++;
+                else unknown++;
             }
-            if (on == 0 && off == 0) return null;
+            // 三个配置文件必须全部读到：跳过/解析不了任一 = 未知，
+            // 不能只凭读到的那一个报全部开启/关闭。
+            if (unknown > 0 || on + off != 3) return null;
             bool allOn = off == 0, allOff = on == 0;
             if (wantOn) return allOn ? "已优化" : (allOff ? "默认" : "自定义");
             return allOff ? "已优化" : (allOn ? "默认" : "自定义");
@@ -2751,6 +2827,7 @@ namespace WinTune
             string both = Cached("fwgroups", 30, delegate
             {
                 int discYes = 0, discNo = 0, shareYes = 0, shareNo = 0;
+                bool readFailed = false;
                 Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
                 if (policyType == null) return null;
                 object policy = Activator.CreateInstance(policyType);
@@ -2777,7 +2854,7 @@ namespace WinTune
                             if (isDisc) { if (enabled) discYes++; else discNo++; }
                             else { if (enabled) shareYes++; else shareNo++; }
                         }
-                        catch { }
+                        catch { readFailed = true; } // 跳过一条可能正是目标组规则
                         finally
                         {
                             if (rule != null && System.Runtime.InteropServices.Marshal.IsComObject(rule))
@@ -2790,6 +2867,7 @@ namespace WinTune
                     if (System.Runtime.InteropServices.Marshal.IsComObject(policy))
                         System.Runtime.InteropServices.Marshal.ReleaseComObject(policy);
                 }
+                if (readFailed) return null; // 未知，不凭残缺计数判状态
                 return discYes + "/" + (discYes + discNo)
                     + "|" + shareYes + "/" + (shareYes + shareNo);
             });
@@ -2974,17 +3052,51 @@ namespace WinTune
                 return "默认";
             return null;
         }
+        // 与命令统一口径：命令 = Disable-ComputerRestore + 写
+        // DisableSR=1 + vssadmin 删除全部卷影副本；探针须同时满足
+        // DisableSR=1（策略键优先于 CurrentVersion 键）且卷影副本
+        // 为 0。只看 DisableSR 会在还原点仍存在时假报已优化；
+        // 卷影副本读不到 = 未知（null），不猜。
+        static string RestorePointDisableSr()
+        {
+            string policy = Reg.Read(new RegEntry("HKLM",
+                @"SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore",
+                "DisableSR", "DWORD", "1", "0"));
+            if (policy != null) return policy;
+            return Reg.Read(new RegEntry("HKLM",
+                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore",
+                "DisableSR", "DWORD", "1", "0"));
+        }
+        static int ShadowCopyCount()
+        {
+            string raw = Cached("shadow-copies", 30, delegate
+            {
+                int count = 0;
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    "SELECT ID FROM Win32_ShadowCopy"))
+                {
+                    foreach (ManagementObject mo in searcher.Get()) count++;
+                }
+                return count.ToString();
+            });
+            int n;
+            return raw != null && int.TryParse(raw, out n) ? n : -1;
+        }
         static string RestorePointState()
         {
-            string[] paths = new string[] {
-                @"SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore",
-                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore" };
-            foreach (string path in paths)
-            {
-                string v = Reg.Read(new RegEntry("HKLM", path, "DisableSR", "DWORD", "1", "0"));
-                if (v == "1") return "已优化";
-            }
-            return "默认";
+            string v = RestorePointDisableSr();
+            if (v != null && v != "0" && v != "1") return "自定义";
+            if (v != "1") return "默认";
+            int shadows = ShadowCopyCount();
+            if (shadows < 0) return null;
+            return shadows == 0 ? "已优化" : "自定义"; // 已关保护但还原点还在
+        }
+        static string RestorePointDetail()
+        {
+            int shadows = ShadowCopyCount();
+            return "DisableSR=" + Show(RestorePointDisableSr())
+                + "，卷影副本=" + (shadows < 0 ? "读不到（未知）" : shadows + " 个")
+                + "（两者同时到位才算已优化，与清理命令同口径）";
         }
         static string CmdContextMenuState()
         {
@@ -3064,8 +3176,10 @@ namespace WinTune
             foreach (string raw in output.Split(new char[] { '\n', ',' }))
             {
                 string line = raw.Trim();
+                if (line.Length == 0) continue;
                 if (line == "Private" || line == "DomainAuthenticated") priv++;
                 else if (line == "Public") pub++;
+                else return null; // 有一行读不懂/报错输出：未知，不跳过
             }
             if (priv == 0 && pub == 0) return null;
             if (pub == 0) return "已优化";
@@ -3093,6 +3207,7 @@ namespace WinTune
                         networks as System.Collections.IEnumerable;
                     if (list == null) return null;
                     List<string> cats = new List<string>();
+                    bool readFailed = false;
                     foreach (object net in list)
                     {
                         try
@@ -3100,17 +3215,21 @@ namespace WinTune
                             int cat = Convert.ToInt32(net.GetType().InvokeMember(
                                 "GetCategory",
                                 System.Reflection.BindingFlags.InvokeMethod, null, net, null));
-                            cats.Add(cat == 0 ? "Public"
+                            if (cat < 0 || cat > 2) readFailed = true;
+                            else cats.Add(cat == 0 ? "Public"
                                 : (cat == 1 ? "Private" : "DomainAuthenticated"));
                         }
-                        catch { }
+                        catch { readFailed = true; } // 跳过一块网卡会假报全专用
                         finally
                         {
                             if (net != null && System.Runtime.InteropServices.Marshal.IsComObject(net))
                                 System.Runtime.InteropServices.Marshal.ReleaseComObject(net);
                         }
                     }
-                    return cats.Count == 0 ? null : string.Join(",", cats.ToArray());
+                    // 任一网络类别读不到：返回 null 走 PowerShell 回退，
+                    // 回退也读不到则整体未知，不凭残缺列表判状态。
+                    return (readFailed || cats.Count == 0)
+                        ? null : string.Join(",", cats.ToArray());
                 }
                 finally
                 {
@@ -3178,18 +3297,51 @@ namespace WinTune
             }
             return map;
         }
-        static string SvcAutoState(string svc)
+        static bool IsPendingStatus(string status)
+        {
+            return status != null && status.EndsWith("Pending");
+        }
+        // 服务 pending 轮询终态：sc start/stop 返回时服务可能还在
+        // StartPending/StopPending，立即判状态会假失败/假成功。
+        // 对该服务单独轮询最长 30 秒；仍 pending 返回带 Pending 的
+        // 快照，调用方映射为未知（null），不猜终态。服务不存在
+        // 同样返回 null（缺失不算已禁用/已停止）。
+        static string ServiceStatePolled(string svc)
         {
             string v;
             if (!Services().TryGetValue(svc, out v)) return null;
+            string[] p = v.Split('|');
+            if (p.Length < 2) return null;
+            if (!IsPendingStatus(p[1])) return v;
+            DateTime deadline = DateTime.Now.AddSeconds(30);
+            while (DateTime.Now < deadline)
+            {
+                try
+                {
+                    using (ServiceController sc = new ServiceController(svc))
+                    {
+                        sc.Refresh();
+                        string status = sc.Status.ToString();
+                        if (!IsPendingStatus(status)) return p[0] + "|" + status;
+                    }
+                }
+                catch { return null; }
+                System.Threading.Thread.Sleep(500);
+            }
+            return v;
+        }
+        static string SvcAutoState(string svc)
+        {
+            string v = ServiceStatePolled(svc);
+            if (v == null || IsPendingStatus(v.Split('|')[1])) return null;
             if (v == "Auto|Running") return "已优化";
             if (v.StartsWith("Auto|")) return "自定义"; // 自动但未运行
             return "默认";
         }
         static string SvcStopState(string svc)
         {
-            string v;
-            if (!Services().TryGetValue(svc, out v)) return null;
+            string v = ServiceStatePolled(svc);
+            if (v == null || IsPendingStatus(v.Split('|')[1])) return null;
             return v.EndsWith("|Stopped") ? "已优化" : "默认";
         }
         // 服务优化项双回读：启动类型 + 运行状态。旧版无探针、Verify
@@ -3199,10 +3351,10 @@ namespace WinTune
         // 运行，还原命令含 start；手动默认运行/停止都算默认）。
         static string SvcOptState(string svc, int optStart, int defStart)
         {
-            string v;
-            if (!Services().TryGetValue(svc, out v)) return null;
+            string v = ServiceStatePolled(svc);
+            if (v == null) return null;
             string[] p = v.Split('|');
-            if (p.Length < 2) return null;
+            if (p.Length < 2 || IsPendingStatus(p[1])) return null;
             string optMode = optStart == 2 ? "Auto" : (optStart == 4 ? "Disabled" : "Manual");
             string defMode = defStart == 2 ? "Auto" : (defStart == 4 ? "Disabled" : "Manual");
             bool running = p[1] == "Running";
@@ -3213,25 +3365,26 @@ namespace WinTune
         }
         static string ServicesStartState(string[] svcs, int wantStart)
         {
-            int match = 0, exist = 0;
-            Dictionary<string, string> services = Services();
+            int match = 0;
             foreach (string svc in svcs)
             {
+                // 家庭组探针：服务缺失不算已禁用（功能被移除/读不到
+                // 都是未知），Start 值缺失也不算禁用（默认手动）。
+                string state = ServiceStatePolled(svc);
+                if (state == null || IsPendingStatus(state.Split('|')[1]))
+                    return null;
                 string v = Reg.Read(new RegEntry("HKLM",
                     @"SYSTEM\CurrentControlSet\Services\" + svc, "Start", "DWORD",
                     wantStart.ToString(), null));
-                if (v == null) { match++; continue; } // 服务不存在 = 已关闭
-                exist++;
+                if (v == null) continue; // 存在但无 Start：未禁用
                 if (v != wantStart.ToString()) continue;
                 // 启动类型到位但服务还在运行不算已关闭（旧探针只看
                 // Start，stop 失败也报已优化）。
-                string state;
-                if (wantStart == 4 && services.TryGetValue(svc, out state)
-                    && !state.EndsWith("|Stopped")) continue;
+                if (wantStart == 4 && !state.EndsWith("|Stopped")) continue;
                 match++;
             }
             if (match == svcs.Length) return "已优化";
-            if (exist > 0 && match == 0) return "默认";
+            if (match == 0) return "默认";
             return "自定义";
         }
     }
@@ -3242,7 +3395,7 @@ namespace WinTune
         string Detect(TuneItem t);
         void Apply(TuneItem t, bool restoreToDefault);
         bool Verify(TuneItem t, bool restoreToDefault, out string detail);
-        void Rollback(TuneItem t, List<BackupRecord> records);
+        int Rollback(TuneItem t, List<BackupRecord> records); // 返回失败数
     }
 
     public static class TuneService
@@ -3272,6 +3425,302 @@ namespace WinTune
 
         public static string Detect(TuneItem t) { return Reg.State(t); }
 
+        // DISM 3010 = 成功待重启：功能状态要重启后才变，Verify 跳过
+        // 回读（否则探针读到旧状态判失败并跑逆命令回滚刚装的功能）。
+        static readonly HashSet<string> DismRebootItems = new HashSet<string>();
+
+        // 命令状态快照：Apply 前抓命令项当前状态，Rollback 据此恢复。
+        // 能精确恢复的抓精确值（服务启动类型+运行状态、DNS 逐网卡
+        // 静态/自动、网络类别逐接口、防火墙逐配置文件、netsh 全局值、
+        // Guest/锁定策略、家庭组双服务）；其余靠逆命令 + 探针状态
+        // 与快照比对，恢复不到位计失败，不假报回滚成功。快照仅在
+        // 本进程内存（不进备份文件，避免污染注册表备份格式），
+        // 跨进程的 journal 回滚仍只有注册表部分。
+        class CmdSnapshot
+        {
+            public string ProbeState;      // null = 探针未知/无探针
+            public string ExactRestore;    // 精确恢复命令，null = 无
+            public string InverseCommand;  // 逆命令，null = 无
+            public bool HasCommand;
+        }
+        static readonly Dictionary<string, CmdSnapshot> Snapshots =
+            new Dictionary<string, CmdSnapshot>();
+
+        static string CaptureOut(string command)
+        {
+            string output;
+            int code = Runner.Run(command, out output, 60);
+            return code == 0 ? (output ?? "") : null;
+        }
+        static string PsCmd(string script)
+        {
+            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                + script + "\"";
+        }
+        // 服务精确快照：启动类型（含延迟自动）+ 运行状态，恢复时
+        // sc config 后按原状态启/停并等终态回读。任一读不到返回 null。
+        static string ServiceRestoreCommand(string[] names)
+        {
+            List<string> specs = new List<string>();
+            foreach (string name in names)
+            {
+                string start = Reg.Read(new RegEntry("HKLM",
+                    @"SYSTEM\CurrentControlSet\Services\" + name, "Start",
+                    "DWORD", null, null));
+                string delayed = Reg.Read(new RegEntry("HKLM",
+                    @"SYSTEM\CurrentControlSet\Services\" + name, "DelayedAutoStart",
+                    "DWORD", null, null));
+                string mode;
+                if (start == "2") mode = delayed == "1" ? "delayed-auto" : "auto";
+                else if (start == "3") mode = "demand";
+                else if (start == "4") mode = "disabled";
+                else if (start == "0") mode = "boot";
+                else if (start == "1") mode = "system";
+                else return null;
+                string status;
+                try
+                {
+                    using (ServiceController sc = new ServiceController(name))
+                    {
+                        sc.Refresh();
+                        if (sc.Status == ServiceControllerStatus.StartPending)
+                            sc.WaitForStatus(ServiceControllerStatus.Running,
+                                TimeSpan.FromSeconds(30));
+                        else if (sc.Status == ServiceControllerStatus.StopPending)
+                            sc.WaitForStatus(ServiceControllerStatus.Stopped,
+                                TimeSpan.FromSeconds(30));
+                        sc.Refresh();
+                        status = sc.Status.ToString();
+                    }
+                }
+                catch { return null; }
+                if (status != "Running" && status != "Stopped") return null;
+                specs.Add("@('" + name + "','" + mode + "','" + status + "')");
+            }
+            return PsCmd("$fail=@(); foreach($x in @("
+                + string.Join(",", specs.ToArray()) + ")){ "
+                + "& sc.exe config $x[0] start= $x[1] | Out-Null; "
+                + "if($LASTEXITCODE -ne 0){ $fail+=($x[0]+' 改启动类型退出码 '+$LASTEXITCODE) }; "
+                + "try{ $s=Get-Service -Name $x[0] -ErrorAction Stop; "
+                + "if($x[2] -eq 'Running' -and $s.Status -ne 'Running'){ Start-Service -Name $x[0] -ErrorAction Stop }; "
+                + "if($x[2] -eq 'Stopped' -and $s.Status -ne 'Stopped'){ Stop-Service -Name $x[0] -Force -ErrorAction Stop }; "
+                + "$s.WaitForStatus($x[2],[TimeSpan]::FromSeconds(30)); $s.Refresh(); "
+                + "if($s.Status -ne $x[2]){ $fail+=($x[0]+' 回读状态 '+$s.Status+' 应为 '+$x[2]) } } "
+                + "catch{ $fail+=($x[0]+': '+$_.Exception.Message) } }; "
+                + "if($fail.Count -gt 0){ Write-Output ('服务快照恢复失败: '+($fail -join '; ')); exit 1 }; exit 0");
+        }
+        static string DnsRestoreCommand()
+        {
+            string dump = CaptureOut(PsCmd(
+                "Get-DnsClient | Where-Object {$_.InterfaceAlias -notmatch 'Loopback'} "
+                + "| ForEach-Object { $guid=(Get-NetAdapter -InterfaceIndex $_.InterfaceIndex "
+                + "-ErrorAction SilentlyContinue).InterfaceGuid; $ns=''; "
+                + "if($guid){ $k='HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\'+$guid; "
+                + "$ns=(Get-ItemProperty -LiteralPath $k -Name NameServer -ErrorAction SilentlyContinue).NameServer } else { $ns='ERR' }; "
+                + "Write-Output ($_.InterfaceIndex.ToString()+'|'+$ns) }"));
+            if (string.IsNullOrEmpty(dump)) return null;
+            List<string> specs = new List<string>();
+            foreach (string line in dump.Split('\n'))
+            {
+                string[] parts = line.Trim().Split(new char[] { '|' }, 2);
+                int idx;
+                if (parts.Length != 2 || !int.TryParse(parts[0].Trim(), out idx))
+                    return null;
+                string ns = parts[1].Trim().Replace("'", "");
+                if (ns == "ERR") return null; // 网卡 GUID 读不到，不猜自动获取
+                specs.Add("@(" + idx + ",'" + ns + "')");
+            }
+            if (specs.Count == 0) return null;
+            return PsCmd("$fail=@(); foreach($x in @("
+                + string.Join(",", specs.ToArray()) + ")){ try{ "
+                + "if($x[1]){ Set-DnsClientServerAddress -InterfaceIndex $x[0] "
+                + "-ServerAddresses ($x[1].Split(',')) -ErrorAction Stop } "
+                + "else{ Set-DnsClientServerAddress -InterfaceIndex $x[0] "
+                + "-ResetServerAddresses -ErrorAction Stop } } "
+                + "catch{ $fail+=('接口 '+$x[0]+': '+$_.Exception.Message) } }; "
+                + "if($fail.Count -gt 0){ Write-Output ('DNS 快照恢复失败: '+($fail -join '; ')); exit 1 }; exit 0");
+        }
+        static string LanProfileRestoreCommand()
+        {
+            string dump = CaptureOut(PsCmd(
+                "Get-NetConnectionProfile | ForEach-Object { "
+                + "Write-Output ($_.InterfaceIndex.ToString()+'|'+$_.NetworkCategory) }"));
+            if (string.IsNullOrEmpty(dump)) return null;
+            List<string> specs = new List<string>();
+            foreach (string line in dump.Split('\n'))
+            {
+                string[] parts = line.Trim().Split('|');
+                int idx;
+                if (parts.Length != 2 || !int.TryParse(parts[0].Trim(), out idx))
+                    return null;
+                string cat = parts[1].Trim();
+                // 域配置文件类别不可手动设置，快照恢复跳过该接口
+                if (cat == "DomainAuthenticated") continue;
+                if (cat != "Private" && cat != "Public") return null;
+                specs.Add("@(" + idx + ",'" + cat + "')");
+            }
+            if (specs.Count == 0) return null;
+            return PsCmd("$fail=@(); foreach($x in @("
+                + string.Join(",", specs.ToArray()) + ")){ try{ "
+                + "Set-NetConnectionProfile -InterfaceIndex $x[0] "
+                + "-NetworkCategory $x[1] -ErrorAction Stop } "
+                + "catch{ $fail+=('接口 '+$x[0]+': '+$_.Exception.Message) } }; "
+                + "if($fail.Count -gt 0){ Write-Output ('网络类别快照恢复失败: '+($fail -join '; ')); exit 1 }; exit 0");
+        }
+        static string FirewallRestoreCommand()
+        {
+            string dump = CaptureOut(PsCmd(
+                "Get-NetFirewallProfile | ForEach-Object { "
+                + "Write-Output ($_.Name+'|'+$_.Enabled) }"));
+            if (string.IsNullOrEmpty(dump)) return null;
+            List<string> specs = new List<string>();
+            foreach (string line in dump.Split('\n'))
+            {
+                string[] parts = line.Trim().Split('|');
+                if (parts.Length != 2) return null;
+                string name = parts[0].Trim(), enabled = parts[1].Trim();
+                if (name != "Domain" && name != "Private" && name != "Public")
+                    return null;
+                if (enabled != "True" && enabled != "False") return null;
+                specs.Add("@('" + name + "','" + enabled + "')");
+            }
+            if (specs.Count != 3) return null;
+            return PsCmd("$fail=@(); foreach($x in @("
+                + string.Join(",", specs.ToArray()) + ")){ try{ "
+                + "Set-NetFirewallProfile -Profile $x[0] -Enabled $x[1] -ErrorAction Stop } "
+                + "catch{ $fail+=($x[0]+': '+$_.Exception.Message) } }; "
+                + "if($fail.Count -gt 0){ Write-Output ('防火墙快照恢复失败: '+($fail -join '; ')); exit 1 }; exit 0");
+        }
+        static string NetshValue(string output, string[] labels)
+        {
+            if (string.IsNullOrEmpty(output)) return null;
+            foreach (string raw in output.Split('\n'))
+            {
+                int i = raw.IndexOf(':');
+                int j = raw.IndexOf('：');
+                if (i < 0 || (j >= 0 && j < i)) i = j;
+                if (i <= 0) continue;
+                string label = raw.Substring(0, i).Trim();
+                foreach (string want in labels)
+                    if (string.Equals(label, want, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string v = raw.Substring(i + 1).Trim().ToLowerInvariant();
+                        if (v == "已启用" || v == "启用") return "enabled";
+                        if (v == "已禁用" || v == "禁用") return "disabled";
+                        return v.Replace(" ", "");
+                    }
+            }
+            return null;
+        }
+        static string NetshRestoreCommand(string probe)
+        {
+            string kind = probe.Split(':')[0];
+            if (kind == "net_congestion")
+            {
+                // 只取 internet 模板的提供程序（输出含多个模板，
+                // 取第一个会把 datacenter 的值写到 internet 上）
+                string output = CaptureOut("netsh.exe interface tcp show supplemental");
+                string provider = null, template = "";
+                foreach (string raw in (output ?? "").Split('\n'))
+                {
+                    string label = NetshValue(raw, new string[] { "Template", "模板" });
+                    if (label != null) template = label;
+                    string prov = NetshValue(raw, new string[] {
+                        "Congestion Control Provider", "拥塞控制提供程序" });
+                    if (prov != null && template == "internet") provider = prov;
+                }
+                if (string.IsNullOrEmpty(provider)) return null;
+                return "netsh.exe interface tcp set supplemental "
+                    + "template=internet congestionprovider=" + provider;
+            }
+            string global = CaptureOut("netsh.exe interface tcp show global");
+            string value = null, setting = null;
+            if (kind == "net_autotuning")
+            {
+                setting = "autotuninglevel";
+                value = NetshValue(global, new string[] {
+                    "Receive Window Auto-Tuning Level", "接收窗口自动调谐级别",
+                    "接收窗口自动调整级别" });
+            }
+            else if (kind == "net_ecn")
+            {
+                setting = "ecncapability";
+                value = NetshValue(global, new string[] { "ECN Capability", "ECN 功能" });
+            }
+            else if (kind == "net_rss")
+            {
+                setting = "rss";
+                value = NetshValue(global, new string[] {
+                    "Receive-Side Scaling State", "接收端缩放状态" });
+            }
+            else if (kind == "net_rsc_off")
+            {
+                setting = "rsc";
+                value = NetshValue(global, new string[] {
+                    "Receive Segment Coalescing State", "接收段合并状态" });
+            }
+            if (setting == null || string.IsNullOrEmpty(value)) return null;
+            return "netsh.exe interface tcp set global " + setting + "=" + value;
+        }
+        static string LockoutRestoreCommand()
+        {
+            string output = CaptureOut("net.exe accounts");
+            string threshold = NetshValue(output, new string[] {
+                "Lockout threshold", "锁定阈值" });
+            string duration = NetshValue(output, new string[] {
+                "Lockout duration (minutes)", "锁定持续时间 (分钟)",
+                "锁定持续时间（分钟）" });
+            string window = NetshValue(output, new string[] {
+                "Lockout observation window (minutes)", "锁定观察窗口 (分钟)",
+                "锁定观察窗口（分钟）" });
+            int t, d, w;
+            if (threshold == "never" || threshold == "从不") threshold = "0";
+            if (!int.TryParse(threshold, out t)
+                || !int.TryParse(duration, out d)
+                || !int.TryParse(window, out w)) return null;
+            return "net.exe accounts /lockoutthreshold:" + t
+                + " /lockoutduration:" + d + " /lockoutwindow:" + w;
+        }
+        static CmdSnapshot CaptureSnapshot(TuneItem t, bool restoreToDefault)
+        {
+            string cmd = restoreToDefault ? t.CommandRestore : t.Command;
+            string inverse = restoreToDefault ? t.Command : t.CommandRestore;
+            if (string.IsNullOrEmpty(cmd)) return null;
+            CmdSnapshot snap = new CmdSnapshot();
+            snap.HasCommand = true;
+            snap.InverseCommand = string.Equals(cmd, inverse,
+                StringComparison.OrdinalIgnoreCase) ? null : inverse;
+            try { snap.ProbeState = CmdState.State(t); } catch { }
+            string probe = t.StateProbe ?? "";
+            try
+            {
+                if (probe.StartsWith("svc_auto:") || probe.StartsWith("svc_stop:")
+                    || probe.StartsWith("svc_opt:"))
+                    snap.ExactRestore = ServiceRestoreCommand(
+                        new string[] { probe.Split(':')[1] });
+                else if (probe == "homegroup_off")
+                    snap.ExactRestore = ServiceRestoreCommand(new string[] {
+                        "HomeGroupListener", "HomeGroupProvider" });
+                else if (probe.StartsWith("dns:"))
+                    snap.ExactRestore = DnsRestoreCommand();
+                else if (probe == "lan_profile_private")
+                    snap.ExactRestore = LanProfileRestoreCommand();
+                else if (probe.StartsWith("firewall:"))
+                    snap.ExactRestore = FirewallRestoreCommand();
+                else if (probe.StartsWith("net_"))
+                    snap.ExactRestore = NetshRestoreCommand(probe);
+                else if (probe == "guest_off")
+                    snap.ExactRestore = snap.ProbeState == "默认"
+                        ? "net.exe user guest /active:yes"
+                        : (snap.ProbeState == "已优化"
+                            ? "net.exe user guest /active:no" : null);
+                else if (probe == "lockout")
+                    snap.ExactRestore = LockoutRestoreCommand();
+            }
+            catch { snap.ExactRestore = null; }
+            return snap;
+        }
+
         static void RunCmd(TuneItem t, string cmd)
         {
             if (string.IsNullOrEmpty(cmd)) return;
@@ -3281,12 +3730,20 @@ namespace WinTune
             if (!string.IsNullOrEmpty(output))
                 Logger.Log("命令输出 [" + t.Name + "] " + output.Replace("\r", " ").Replace("\n", " | "));
             if (code == 3010 && cmd.IndexOf("dism", StringComparison.OrdinalIgnoreCase) >= 0)
-            { Logger.Log("DISM 成功，需重启生效 [" + t.Name + "]"); return; }
+            {
+                DismRebootItems.Add(t.Id);
+                Logger.Log("DISM 成功，需重启生效 [" + t.Name + "]");
+                return;
+            }
             if (code != 0) throw new Exception("命令退出码 " + code + " " + output);
         }
 
         public static void Apply(TuneItem t, bool restoreToDefault)
         {
+            DismRebootItems.Remove(t.Id);
+            CmdSnapshot snap = CaptureSnapshot(t, restoreToDefault);
+            if (snap != null) Snapshots[t.Id] = snap;
+            else Snapshots.Remove(t.Id);
             if (t.Id == "net_ipv6_off")
             {
                 // DisabledComponents=255 在当前启动周期已把 IPv6 栈
@@ -3323,6 +3780,11 @@ namespace WinTune
         public static bool Verify(TuneItem t, bool restoreToDefault, out string detail)
         {
             detail = "";
+            if (DismRebootItems.Contains(t.Id))
+            {
+                detail = "DISM 成功（3010），需重启后生效，跳过回读校验";
+                return true;
+            }
             if (t.Entries.Count == 0)
             {
                 // 状态型命令项回读当前值验证；一次性动作无状态可验。
@@ -3401,11 +3863,14 @@ namespace WinTune
                     if (e.Default != null) allAbsentDefault = false;
                 if (allAbsentDefault) { detail = "回读校验通过（已恢复系统默认）"; return true; }
             }
-            bool sameValue = true;
+            // sameValue（优化值=默认值）豁免仅限还原方向：还原后状态
+            // 读作已优化属预期；优化方向绝不豁免——值没写到位（如
+            // ProxyEnable 仍为 1）必须判失败，旧逻辑双向豁免假成功。
+            bool sameValue = t.Entries.Count > 0;
             foreach (RegEntry e in t.Entries)
-                if (!string.Equals(e.Optimized, e.Default, StringComparison.OrdinalIgnoreCase))
+                if (!Reg.EqPublic(e.Optimized, e.Default, e.Kind))
                     sameValue = false;
-            if (after != expect && !sameValue)
+            if (after != expect && !(restoreToDefault && sameValue))
             {
                 // 有探针的项 Reg.State 已走探针（如 IPv6 注册表+网卡
                 // 绑定双回读、来宾/SMB 签名有效值），详情带原始值，
@@ -3415,16 +3880,20 @@ namespace WinTune
                     + (raw == null ? "" : "（" + raw + "）");
                 return false;
             }
-            // 显示层宽松（半数/任一）不能当 Verify：逐条严格断言，
-            // 12 条只成 6 条不许报成功。有探针项以探针为准（探针
-            // 已含缺失默认/异位键语义），不重复逐条。
-            if (string.IsNullOrEmpty(t.StateProbe) && !sameValue)
+            // 逐条严格断言全部到位，12 条只成 6 条不许报成功；
+            // sameValue 项同样逐条断言（仅状态名豁免还原方向）。
+            // 有探针项以探针为准（探针已含缺失默认/异位键语义），
+            // 不重复逐条。
+            if (string.IsNullOrEmpty(t.StateProbe))
             {
                 foreach (RegEntry e in t.Entries)
                 {
-                    // 优化=默认的中性条目（如 EnableLUA=1）不参与严格断言
-                    if (e.Optimized != null && e.Default != null
-                        && Reg.EqPublic(e.Optimized, e.Default, e.Kind)) continue;
+                    // 混合项里的中性条目（优化=默认，如 EnableLUA=1）
+                    // 缺失即默认行为，不参与严格断言；但整项 sameValue
+                    // 时必须断言，否则优化方向无人把关。
+                    bool neutral = e.Optimized != null && e.Default != null
+                        && Reg.EqPublic(e.Optimized, e.Default, e.Kind);
+                    if (neutral && !sameValue) continue;
                     string cur;
                     try { cur = Reg.Read(e); }
                     catch (Exception ex)
@@ -3435,7 +3904,8 @@ namespace WinTune
                         || (!restoreToDefault && e.AbsentOptimized)
                         || (restoreToDefault && e.AbsentOptimized && cur == null);
                     else if (cur == null)
-                        okEntry = !restoreToDefault && e.AbsentOptimized;
+                        // 只有标了 AbsentOptimized 的条目缺失才算到位
+                        okEntry = e.AbsentOptimized;
                     else okEntry = Reg.EqPublic(cur, want, e.Kind)
                         || (restoreToDefault && e.Default == null);
                     // 还原且 Default=null：上面 want==null 已处理；
@@ -3452,11 +3922,65 @@ namespace WinTune
             return true;
         }
 
-        public static void Rollback(TuneItem t, List<BackupRecord> records)
+        // 返回失败数：命令快照恢复失败 + 注册表备份恢复失败。
+        // 旧实现 void 且吞掉 Backup.Restore 的失败数，调用方无从知晓。
+        public static int Rollback(TuneItem t, List<BackupRecord> records)
         {
+            int fail = 0;
+            CmdSnapshot snap;
+            if (Snapshots.TryGetValue(t.Id, out snap) && snap.HasCommand)
+            {
+                try
+                {
+                    string restoreCmd = snap.ExactRestore ?? snap.InverseCommand;
+                    string current = null;
+                    try { current = CmdState.State(t); } catch { }
+                    bool alreadyBack = snap.ProbeState != null
+                        && current == snap.ProbeState;
+                    if (restoreCmd != null && !alreadyBack)
+                    {
+                        string output;
+                        int code = Runner.Run(restoreCmd, out output,
+                            t.CommandTimeout > 0 ? t.CommandTimeout : 120);
+                        CmdState.Invalidate();
+                        bool dismOk = code == 3010 && restoreCmd.IndexOf("dism",
+                            StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (code != 0 && !dismOk)
+                            throw new Exception("快照恢复命令退出码 " + code
+                                + " " + output);
+                        if (dismOk) DismRebootItems.Add(t.Id);
+                    }
+                    else if (restoreCmd == null && !alreadyBack)
+                    {
+                        // 一次性/不可逆命令或确保型命令无精确快照：
+                        // 状态已变又无从恢复，如实计失败。
+                        throw new Exception(snap.ProbeState == null
+                            ? "一次性命令无状态快照可回滚"
+                            : "命令状态已由「" + snap.ProbeState + "」变为「"
+                                + (current ?? "未知") + "」且无精确快照/逆命令可恢复");
+                    }
+                    // 回读与快照比对（DISM 待重启除外）
+                    if (snap.ProbeState != null
+                        && !DismRebootItems.Contains(t.Id))
+                    {
+                        string after = null;
+                        try { after = CmdState.State(t); } catch { }
+                        if (after != snap.ProbeState)
+                            throw new Exception("回滚后状态「" + (after ?? "未知")
+                                + "」与快照「" + snap.ProbeState + "」不一致");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    fail++;
+                    Logger.Log("命令快照回滚失败 " + t.Name + " : " + ex.Message);
+                }
+            }
             List<BackupRecord> mine = new List<BackupRecord>();
             foreach (BackupRecord r in records) if (r.ItemId == t.Id) mine.Add(r);
-            Backup.Restore(mine);
+            fail += Backup.Restore(mine);
+            if (fail == 0) Snapshots.Remove(t.Id);
+            return fail;
         }
     }
 }

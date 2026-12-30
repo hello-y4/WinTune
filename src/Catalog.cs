@@ -36,9 +36,9 @@ namespace WinTune
         // null = one-shot command, no detectable state （勾选执行）.
         public string StateProbe;
         public bool LaptopOnly, DesktopOnly;
-        // Multi-value item where the system Settings switch writes only one
-        // of the values (e.g. animation: MinAnimate vs TaskbarAnimations):
-        // any key value at its optimized state counts as 已优化.
+        // Formerly: any key value optimized counted as 已优化. Now
+        // state requires EVERY entry optimized (partial = 自定义),
+        // matching Verify; field kept for catalog compatibility only.
         public bool DetectAny;
         public List<RegEntry> Entries = new List<RegEntry>();
         // 配置描述与执行分离：TuneItem 只描述，执行走 Core.TuneService
@@ -100,6 +100,36 @@ namespace WinTune
         static TuneItem Min(TuneItem t, int build) { t.MinBuild = build; return t; }
         static TuneItem Lan(TuneItem t) { t.Module = "局域网共享修复"; return t; }
         static TuneItem Cmd(TuneItem t, string cmd, string restore) { t.Command = cmd; t.CommandRestore = restore; return t; }
+        static TuneItem CmdT(TuneItem t, string cmd, string restore, int timeoutSec)
+        { t.Command = cmd; t.CommandRestore = restore; t.CommandTimeout = timeoutSec; return t; }
+        // 服务启/停等终态回读（sc start/stop 返回时可能还在 pending）：
+        // mode=start-auto（改自动+启动）/start/stop/config-auto（只改自动）。
+        static string SvcWaitCmd(string svc, string mode)
+        {
+            string ps = "$fail=@(); ";
+            if (mode == "start-auto" || mode == "config-auto")
+                ps += "& sc.exe config " + svc + " start= auto | Out-Null; "
+                    + "if($LASTEXITCODE -ne 0){ $fail+=('" + svc + " 改自动退出码 '+$LASTEXITCODE) }; "
+                    + "$v=(Get-ItemProperty -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\" + svc
+                    + "' -Name Start -ErrorAction SilentlyContinue).Start; "
+                    + "if($v -ne 2){ $fail+=('" + svc + " Start 回读='+$v+' 应为 2') }; ";
+            if (mode == "start-auto" || mode == "start")
+                ps += "try{ $s=Get-Service -Name '" + svc + "' -ErrorAction Stop; "
+                    + "if($s.Status -ne 'Running'){ Start-Service -Name '" + svc + "' -ErrorAction Stop }; "
+                    + "$s.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $s.Refresh(); "
+                    + "Write-Output ('" + svc + " 状态='+$s.Status); "
+                    + "if($s.Status -ne 'Running'){ $fail+=('" + svc + " 回读未运行') } } "
+                    + "catch{ $fail+=('启 " + svc + ": '+$_.Exception.Message) }; ";
+            if (mode == "stop")
+                ps += "try{ $s=Get-Service -Name '" + svc + "' -ErrorAction Stop; "
+                    + "if($s.Status -ne 'Stopped'){ Stop-Service -Name '" + svc + "' -Force -ErrorAction Stop }; "
+                    + "$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)); $s.Refresh(); "
+                    + "Write-Output ('" + svc + " 状态='+$s.Status); "
+                    + "if($s.Status -ne 'Stopped'){ $fail+=('" + svc + " 回读未停止') } } "
+                    + "catch{ $fail+=('停 " + svc + ": '+$_.Exception.Message) }; ";
+            ps += "if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0";
+            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
+        }
         static TuneItem Svc(string id, string name, string desc, string svc, int defStart)
         { return Svc(id, name, desc, svc, defStart, "lanfix"); }
         static TuneItem Svc(string id, string name, string desc, string svc, int defStart, string presets)
@@ -112,20 +142,19 @@ namespace WinTune
                 // Command-only item; restore re-asserts auto, never stops it.
                 t = I(id, "共享服务", name, desc + "（默认已是自动启动，本项确保自动并立即启动；取消勾选不停止服务。）",
                     RiskLevel.Safe, OsScope.All, EffectKind.Immediate, presets);
-                // sc start 已运行时返回 1056：吞掉退出码，是否真在运行
-                // 由 svc_auto 探针回读（Auto|Running）判定，不假失败。
-                t.Command = "sc.exe config " + svc + " start= auto && sc.exe start " + svc;
-                t.CommandRestore = "sc.exe config " + svc + " start= auto";
+                // 等终态回读 Auto|Running，已运行时不假失败（旧 sc
+                // start 返回 1056 靠吞退出码，pending 时又假成功）。
+                t.Command = SvcWaitCmd(svc, "start-auto");
+                t.CommandRestore = SvcWaitCmd(svc, "config-auto");
             }
             else
             {
                 t = I(id, "共享服务", name, desc + "（取消勾选恢复手动启动并停止服务。）",
                     RiskLevel.Safe, OsScope.All, EffectKind.Immediate, presets,
                     D("HKLM", @"SYSTEM\CurrentControlSet\Services\" + svc, "Start", 2, defStart));
-                // 同上：手动启动但已在运行时 sc start 返回 1056，
-                // 不能因此整项失败回滚；探针回读 Auto|Running。
-                t.Command = "sc.exe start " + svc;
-                t.CommandRestore = "sc.exe stop " + svc;
+                // 同上：启动/停止都等终态回读，探针再验 Auto|Running。
+                t.Command = SvcWaitCmd(svc, "start");
+                t.CommandRestore = SvcWaitCmd(svc, "stop");
             }
             // 共享服务统一挂 svc_auto 探针（含带 Start 条目的手动默认
             // 服务）：已优化 = 自动启动且正在运行，只看 Start 值会把
@@ -415,9 +444,9 @@ namespace WinTune
             L.Add(Cmd(Lan(I("lan_smb2", "SMB 协议", "启用 SMB2 协议", "确保 SMB2/3 开启（现代共享协议）。系统默认开启，本项用于修复被关闭的值；取消勾选不关闭 SMB2。", SF, A, RB, "lanfix")),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force\"",
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force\""));
-            L.Add(Cmd(Lan(I("lan_smb1", "SMB 协议", "启用 SMB1 协议（老 NAS/老打印机）", "SMB1 已过时且有安全风险，仅老设备连不上时开启，需重启。", CA, A, RB, "")),
+            L.Add(CmdT(Lan(I("lan_smb1", "SMB 协议", "启用 SMB1 协议（老 NAS/老打印机）", "SMB1 已过时且有安全风险，仅老设备连不上时开启，需重启。", CA, A, RB, "")),
                 "dism.exe /online /enable-feature /featurename:SMB1Protocol /all /norestart",
-                "dism.exe /online /disable-feature /featurename:SMB1Protocol /norestart"));
+                "dism.exe /online /disable-feature /featurename:SMB1Protocol /norestart", 1800));
             // Guest auth may be enabled via Group Policy (Policies key,
             // overrides Parameters) or be the edition default. Since
             // Win11 24H2 (build 26100) Pro also blocks guest logons by
@@ -455,7 +484,7 @@ namespace WinTune
             L.Add(Lan(I("lan_printer_11b", "打印机共享", "修复打印机 0x0000011b 错误", "关闭打印 RPC 隐私认证（降安全），解决共享打印机连接报错 0x0000011b。不在一键修复预设内，需手动勾选。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0, 1))));
             L.Add(Cmd(Lan(I("lan_restart_services", "常见错误修复", "重启共享相关服务", "重启 Server/Workstation/发现类服务，刷新共享状态。", OP, A, IM, "")),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); foreach($n in @('LanmanServer','LanmanWorkstation','FDResPub','fdPHost')){ try{ $s=Get-Service -Name $n -ErrorAction Stop; if($s.Status -eq 'Running'){ Restart-Service -Name $n -Force -ErrorAction Stop } else { Start-Service -Name $n -ErrorAction Stop }; $s.Refresh(); Write-Output ($n+' 状态='+$s.Status); if($s.Status -ne 'Running'){ $fail+=($n+' 回读未运行') } }catch{ $fail+=($n+': '+$_.Exception.Message) } }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); foreach($n in @('LanmanServer','LanmanWorkstation','FDResPub','fdPHost')){ try{ $s=Get-Service -Name $n -ErrorAction Stop; if($s.Status -eq 'Running'){ Restart-Service -Name $n -Force -ErrorAction Stop } else { Start-Service -Name $n -ErrorAction Stop }; $s.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $s.Refresh(); Write-Output ($n+' 状态='+$s.Status); if($s.Status -ne 'Running'){ $fail+=($n+' 回读未运行') } }catch{ $fail+=($n+': '+$_.Exception.Message) } }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
             L.Add(Cmd(Lan(I("lan_clear_credentials", "常见错误修复", "清除已保存的网络凭据", "删除全部已保存的网络凭据（共享、远程桌面、映射盘等所有目标，不可逆），解决密码改了还用旧密码连不上。执行后所有已保存登录都要重新输入密码。", CA, A, IM, "")),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); $done=0; $lines = cmdkey.exe /list; foreach ($line in $lines) { if ($line -match '^\\s*(Target|目标)\\s*[:：]\\s*(.+)$') { $name = $Matches[2].Trim(); if ($name) { & cmdkey.exe ('/delete:' + $name) | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=($name+' 退出码 '+$LASTEXITCODE) } else { $done++ } } } }; Write-Output ('已删除凭据 '+$done+' 条'); if($fail.Count -gt 0){ Write-Output ('删除失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
 
