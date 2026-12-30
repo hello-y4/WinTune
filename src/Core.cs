@@ -2688,7 +2688,7 @@ namespace WinTune
 
         // ---- 账户 / 策略命令 ----
         const string LSA = @"SYSTEM\CurrentControlSet\Control\Lsa";
-        static string RegVal(string path, string name)
+        internal static string RegVal(string path, string name)
         {
             return Reg.Read(new RegEntry("HKLM", path, name, "DWORD", null, null));
         }
@@ -3149,20 +3149,50 @@ namespace WinTune
 
         public static string Detect(TuneItem t) { return Reg.State(t); }
 
+        static void RunCmd(TuneItem t, string cmd)
+        {
+            if (string.IsNullOrEmpty(cmd)) return;
+            string output;
+            int code = Runner.Run(cmd, out output, t.CommandTimeout > 0 ? t.CommandTimeout : 120);
+            CmdState.Invalidate();
+            if (!string.IsNullOrEmpty(output))
+                Logger.Log("命令输出 [" + t.Name + "] " + output.Replace("\r", " ").Replace("\n", " | "));
+            if (code != 0) throw new Exception("命令退出码 " + code + " " + output);
+        }
+
         public static void Apply(TuneItem t, bool restoreToDefault)
         {
+            if (t.Id == "net_ipv6_off")
+            {
+                // DisabledComponents=255 在当前启动周期已把 IPv6 栈
+                // 卸载：此时 Enable-NetAdapterBinding 回读 True 也不
+                // 持久，重启后绑定仍未勾选（xi 实测）。还原必须两
+                // 阶段：先删值→重启→再启用绑定。优化反之先解绑再
+                // 写 255，绑定取消才持久。
+                string before = CmdState.RegVal(
+                    @"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters",
+                    "DisabledComponents");
+                int bv;
+                bool was255 = before != null
+                    && int.TryParse(before.Trim(), out bv) && bv == 255;
+                if (!restoreToDefault)
+                {
+                    RunCmd(t, t.Command);
+                    foreach (RegEntry e in t.Entries) Reg.Write(e, e.Optimized);
+                    return;
+                }
+                foreach (RegEntry e in t.Entries) Reg.Write(e, e.Default);
+                RunCmd(t, t.CommandRestore);
+                if (was255)
+                    throw new Exception("已删除 DisabledComponents 并尝试勾选网卡 IPv6，"
+                        + "但 255 在本次启动周期仍生效、绑定勾选不持久；"
+                        + "请重启电脑后再次勾选「禁用 IPv6」点「还原」，"
+                        + "第二次启用绑定才会持久保存");
+                return;
+            }
             foreach (RegEntry e in t.Entries)
                 Reg.Write(e, restoreToDefault ? e.Default : e.Optimized);
-            string cmd = restoreToDefault ? t.CommandRestore : t.Command;
-            if (!string.IsNullOrEmpty(cmd))
-            {
-                string output;
-                int code = Runner.Run(cmd, out output, t.CommandTimeout > 0 ? t.CommandTimeout : 120);
-                CmdState.Invalidate(); // 回读验证/列表刷新读最新状态，不吃缓存
-                if (!string.IsNullOrEmpty(output))
-                    Logger.Log("命令输出 [" + t.Name + "] " + output.Replace("\r", " ").Replace("\n", " | "));
-                if (code != 0) throw new Exception("命令退出码 " + code + " " + output);
-            }
+            RunCmd(t, restoreToDefault ? t.CommandRestore : t.Command);
         }
 
         public static bool Verify(TuneItem t, bool restoreToDefault, out string detail)

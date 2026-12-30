@@ -252,7 +252,7 @@ namespace WinTune
             // 注册表 DisabledComponents 与网卡 IPv6 绑定同步：只写注册表
             // 时网卡属性里 IPv6 仍勾着、状态也测不准；还原删值（系统
             // 默认不存在）并重新勾选全部网卡 IPv6 绑定，重启后完全生效。
-            L.Add(Probe(Cmd(I(NET, "net_ipv6_off", "协议相关", "禁用 IPv6", "网络无 IPv6 或 IPv6 导致卡顿时禁用：写 DisabledComponents=255 并取消全部网卡 IPv6 绑定。还原删该值并重新勾选网卡 IPv6。部分应用/游戏可能需要 IPv6，重启后完全生效。状态按注册表+网卡绑定双回读判定，只改一半显示自定义。", CA, A, RB, "",
+            L.Add(Probe(Cmd(I(NET, "net_ipv6_off", "协议相关", "禁用 IPv6", "网络无 IPv6 或 IPv6 导致卡顿时禁用：写 DisabledComponents=255 并取消全部网卡 IPv6 绑定。还原删该值并重新勾选网卡 IPv6；若当前是 255 需重启后再点一次还原绑定才持久。部分应用/游戏可能需要 IPv6，重启后完全生效。状态按注册表+网卡绑定双回读判定，只改一半显示自定义。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters", "DisabledComponents", 255, null)),
                 Ipv6BindingCmd(false), Ipv6BindingCmd(true)), "net_ipv6_off"));
             L.Add(I(NET, "net_delivery_opt_off", "带宽优化", "关闭传递优化（更新 P2P 分发）", "Windows 更新不再向其它电脑上传分发，省上行带宽。", OP, A, IM, "conservative,gaming,privacy,broadband,download",
