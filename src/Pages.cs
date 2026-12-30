@@ -1568,7 +1568,7 @@ namespace WinTune
                 f.Controls.Add(status);
 
                 Button refresh = MakeButton("刷新列表", 0, 0);
-                Button checkAll = MakeButton("全部勾选", 0, 0);
+                Button checkAll = MakeButton("全选", 0, 0);
                 Button uninstall = MakeButton("卸载所选", 0, 0);
                 uninstall.BackColor = Color.FromArgb(0, 120, 110);
                 uninstall.ForeColor = Color.White;
@@ -1613,7 +1613,7 @@ namespace WinTune
                 {
                     bool all = lv.Items.Count > 0;
                     foreach (ListViewItem li in lv.Items) if (!li.Checked) { all = false; break; }
-                    checkAll.Text = all ? "取消勾选" : "全部勾选";
+                    checkAll.Text = all ? "取消" : "全选";
                 };
                 checkAll.Click += delegate
                 {
@@ -1894,7 +1894,7 @@ namespace WinTune
             Button clean = MakeButton("清理所选", 0, 484);
             clean.BackColor = Color.FromArgb(0, 120, 110); clean.ForeColor = Color.White;
             clean.Enabled = false;
-            Button checkAll = MakeButton("全部勾选", 0, 484);
+            Button checkAll = MakeButton("全选", 0, 484);
 
             // 预计可释放只算勾选且已扫描的分类
             bool busy = false;
@@ -1920,7 +1920,7 @@ namespace WinTune
             {
                 bool all = lv.Items.Count > 0;
                 foreach (ListViewItem li in lv.Items) if (!li.Checked) { all = false; break; }
-                checkAll.Text = all ? "取消勾选" : "全部勾选";
+                checkAll.Text = all ? "取消" : "全选";
             };
             checkAll.Click += delegate
             {
