@@ -65,7 +65,7 @@ namespace WinTune
     {
         static readonly string[] Modules = new string[] {
             "首页", "系统优化", "隐私控制", "网络优化", "安全更新", "垃圾清理", "软件卸载", "启动管理",
-            "共享修复", "系统修复", "磁盘优化", "备份还原", "Windows工具", "清理组织管理", "用户目录迁移" };
+            "共享修复", "系统修复", "磁盘优化", "备份还原", "网速测试", "Windows工具", "清理组织管理", "用户目录迁移" };
 
         ListBox nav;
         Panel content;
@@ -296,6 +296,7 @@ namespace WinTune
                 || module == "清理组织管理") BuildItemPage(module);
             else if (module == "首页") BuildHomePage();
             else if (module == "备份还原") BuildBackupPage();
+            else if (module == "网速测试") BuildSpeedPage();
             else BuildPlaceholderPage(module);
             MintTheme.Apply(this);
             nav.Invalidate();
@@ -622,7 +623,7 @@ namespace WinTune
             page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             page.Margin = new Padding(0); page.Padding = new Padding(0);
             // 磁盘优化页顶栏放磁盘信息表 + 入口按钮，需要更高。
-            page.RowStyles.Add(new RowStyle(SizeType.Absolute, module == "磁盘优化" ? 208 : (module == "网络优化" ? 124 : 84)));
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, module == "磁盘优化" ? 208 : (84)));
             page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             page.RowStyles.Add(new RowStyle(SizeType.Absolute, 118));
             content.Controls.Add(page);
@@ -738,9 +739,7 @@ namespace WinTune
             }
             if (module == "网络优化")
             {
-                // 两排等大按钮整组靠右：第一排查看状态+预设，
-                // 第二排内网诊断/外网诊断/网速测试（后台采集，弹窗先开）。
-                Button status = MakeButton("查看网络状态", 0, 8);
+                Button status = MakeButton("查看网络状态", 0, 44);
                 status.Click += delegate { ShowTextDialogAsync("网络状态", delegate { return NetStatus.Collect(); }); };
                 bar.Controls.Add(status);
                 string[,] presets = new string[,] {
@@ -751,29 +750,18 @@ namespace WinTune
                 for (int pi = 0; pi < presets.GetLength(0); pi++)
                 {
                     string key = presets[pi, 1];
-                    Button pb = MakeButton(presets[pi, 0], 0, 8);
+                    Button pb = MakeButton(presets[pi, 0], 0, 44);
                     pb.Click += delegate { ApplyPreset(key); };
                     bar.Controls.Add(pb);
                     presetBtns.Add(pb);
                 }
-                Button lanDiag = MakeButton("内网诊断", 0, 48);
-                lanDiag.Click += delegate
-                { ShowTextDialogAsync("内网诊断", delegate { return NetDiag.LanDiagnose(); }); };
-                Button wanDiag = MakeButton("外网诊断", 0, 48);
-                wanDiag.Click += delegate
-                { ShowTextDialogAsync("外网诊断", delegate { return NetDiag.WanDiagnose(); }); };
-                Button speed = MakeButton("网速测试", 0, 48);
-                speed.Click += delegate
-                { ShowTextDialogAsync("网速测试", delegate { return NetDiag.SpeedTest(); }); };
-                bar.Controls.Add(lanDiag); bar.Controls.Add(wanDiag); bar.Controls.Add(speed);
-                Label tip = MakeLabel("预设只勾选、点应用才执行；保存/导入配置在系统优化页。改 TCP 前先看网络状态里的当前值。诊断/测速结果同时写入日志。", 12, 88, 8.5f, false);
-                tip.AutoSize = false; tip.Height = 28;
+                Label tip = MakeLabel("预设只勾选、点应用才执行；保存/导入配置在系统优化页。改 TCP 前先看网络状态里的当前值。内网/外网诊断与测速在「网速测试」页。", 12, 76, 8.5f, false);
+                tip.AutoSize = false; tip.Height = 16;
                 bar.Controls.Add(tip);
                 Action layoutNet = delegate
                 {
                     int avail = VisibleAvail(bar);
-                    LayoutRightRow(bar, 8, 12, avail, presetBtns.ToArray());
-                    LayoutRightRow(bar, 48, 12, avail, lanDiag, wanDiag, speed);
+                    LayoutRightRow(bar, 44, 12, avail, presetBtns.ToArray());
                     tip.Width = Math.Max(200, avail - 24);
                 };
                 bar.Resize += delegate { layoutNet(); };

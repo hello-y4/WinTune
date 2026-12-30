@@ -2826,6 +2826,85 @@ namespace WinTune
             return new Font("Microsoft YaHei UI", 8f);
         }
 
+        // ---------- 网速测试（独立菜单页，倒数第 4）----------
+        // 内网诊断 / 外网诊断 / 下载上传测速，结果直接显示在本页
+        // 并写入日志；后台采集，页面不冻结。按钮等大 150×32 靠右。
+        void BuildSpeedPage()
+        {
+            content.Controls.Add(MakeLabel("网速测试", 24, 20, 16, true));
+            Label desc = MakeLabel(
+                "内网诊断查网关延迟、DNS 与局域网设备连通；外网诊断查公网延迟/丢包、DNS 解析与出口 IP；\r\n"
+                + "网速测试用 Cloudflare 公开接口测下载/上传（限时采样），关代理、插网线测更接近宽带标称。结果同时写入日志。",
+                24, 52, 10, false);
+            desc.AutoSize = false; desc.Height = 40;
+            content.Controls.Add(desc);
+
+            TextBox result = new TextBox();
+            result.Multiline = true; result.ReadOnly = true;
+            result.ScrollBars = ScrollBars.Both;
+            result.Font = new Font("Consolas", 10f);
+            result.Text = "点上方按钮开始：内网诊断 / 外网诊断 / 网速测试。";
+            content.Controls.Add(result);
+
+            Label status = MakeLabel("", 24, 0, 9.5f, false);
+            content.Controls.Add(status);
+
+            Button lanBtn = MakeButton("内网诊断", 0, 100);
+            Button wanBtn = MakeButton("外网诊断", 0, 100);
+            Button speedBtn = MakeButton("网速测试", 0, 100);
+            speedBtn.BackColor = Color.FromArgb(0, 120, 110);
+            speedBtn.ForeColor = Color.White;
+            content.Controls.Add(lanBtn);
+            content.Controls.Add(wanBtn);
+            content.Controls.Add(speedBtn);
+
+            Action<string, Func<string>> run = delegate(string title, Func<string> collect)
+            {
+                lanBtn.Enabled = false; wanBtn.Enabled = false; speedBtn.Enabled = false;
+                status.Text = title + "进行中…";
+                result.Text = title + "进行中，请稍候…";
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    string text;
+                    try { text = collect(); }
+                    catch (Exception ex) { text = title + "失败：" + ex.Message; }
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            if (result.IsDisposed) return;
+                            result.Text = text;
+                            status.Text = title + "完成 " + DateTime.Now.ToString("HH:mm:ss")
+                                + "，结果已写入日志。";
+                            lanBtn.Enabled = true; wanBtn.Enabled = true;
+                            speedBtn.Enabled = true;
+                        });
+                    }
+                    catch { }
+                });
+            };
+            lanBtn.Click += delegate { run("内网诊断", delegate { return NetDiag.LanDiagnose(); }); };
+            wanBtn.Click += delegate { run("外网诊断", delegate { return NetDiag.WanDiagnose(); }); };
+            speedBtn.Click += delegate { run("网速测试", delegate { return NetDiag.SpeedTest(); }); };
+
+            Action layout = delegate
+            {
+                if (result.Parent != content) return;
+                int cw = content.ClientSize.Width, ch = content.ClientSize.Height;
+                if (cw <= 0) cw = 988;
+                if (ch <= 0) ch = 714;
+                int inner = Math.Max(320, cw - 48);
+                desc.Width = inner;
+                RightAlignButtons(24 + inner, 100, lanBtn, wanBtn, speedBtn);
+                result.Location = new Point(24, 144);
+                result.Width = inner;
+                result.Height = Math.Max(140, ch - 144 - 44);
+                status.Location = new Point(24, 144 + result.Height + 10);
+            };
+            content.Resize += delegate { layout(); };
+            layout();
+        }
+
         void BuildWinToolsPage()
         {
             List<WinToolEntry> tools = ScanWinTools();
