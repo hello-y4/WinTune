@@ -541,7 +541,15 @@ namespace WinTune
             L.Add(I(PRI, "pri_cortana_policy", "搜索", "关闭 Cortana 与联网搜索", "撤回 Cortana 同意并关闭 Bing 联网搜索（普通配置键），删除旧策略残留。", OP, W10, RB, "privacy",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "CortanaConsent", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
-                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana")));
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "EnableDynamicContentInWSB"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "DisableWebSearch"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWeb"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCloudSearch"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchHistory"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchHistory"),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1)));
             L.Add(I(PRI, "pri_webcam", "摄像头麦克风", "关闭应用摄像头权限", "所有应用默认不能用摄像头。视频会议前需手动打开。", CA, A, IM, "",
                 S("HKCU", @"Software\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\{E5323777-F976-4F5B-9B55-B94699C46E44}", "Value", "Deny", "Allow")));
             L.Add(I(PRI, "pri_microphone", "摄像头麦克风", "关闭应用麦克风权限", "所有应用默认不能用麦克风。语音通话前需手动打开。", CA, A, IM, "",
@@ -844,10 +852,31 @@ namespace WinTune
             L.Add(Probe(Cmd(I(SYS, "sys_no_defrag_schedule", "磁盘", "关闭磁盘碎片整理计划", "禁用计划碎片整理任务。SSD 建议关（TRIM 仍可手动优化）；机械硬盘建议保留计划。还原时重新启用计划。与磁盘优化同名项为同一设置，二选一。", OP, A, IM, ""),
                 "schtasks.exe /change /tn \"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\" /disable",
                 "schtasks.exe /change /tn \"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\" /enable"), "defrag_schedule_off"));
-            L.Add(Any(I(SYS, "sys_no_search_ad", "搜索", "关闭搜索框广告", "关闭搜索框建议与 Bing 联网结果、动态搜索框亮点，Win10/Win11 通用。还原时恢复默认。写普通配置键并删除旧策略残留。", SF, A, EX, "conservative",
+            // 同 Catalog 搜索关闭联网结果：搜索要点/搜索历史等旧策略
+            // 残留（EnableDynamicContentInWSB/DisableSearchHistory 等）
+            // 存在就触发搜索权限页组织管理提示，须全删，普通键保持关闭。
+            L.Add(Any(I(SYS, "sys_no_search_ad", "搜索", "关闭搜索框广告", "关闭搜索框建议与 Bing 联网结果、搜索要点与搜索历史，Win10/Win11 通用。还原时恢复默认。写普通配置键并删除旧策略残留，搜索权限页不再提示组织管理。", SF, A, EX, "conservative",
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchHistory"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchHistory"),
+                DelPol("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "DisableSearchHistory"),
+                DelPol("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "DisableSearchHistory"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "EnableDynamicContentInWSB"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "EnableDynamicContentInWSB"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "DisableWebSearch"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "DisableWebSearch"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWeb"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWeb"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCloudSearch"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCloudSearch"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowSearchToUseLocation"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowSearchToUseLocation"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1))));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1))));
             L.Add(Probe(Cmd(I(SYS, "sys_no_search_index", "磁盘", "禁用索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。还原时恢复自动并启动。与磁盘优化「关闭磁盘索引服务」为同一设置，二选一。", OP, A, IM, ""),
                 SvcOptCmd("WSearch", 4, "stop"), SvcOptCmd("WSearch", 2, "start")), "svc_opt:WSearch:4:2"));
 

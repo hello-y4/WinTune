@@ -269,10 +269,34 @@ namespace WinTune
             L.Add(I("start_no_track_progs", "任务栏/开始/搜索", "关闭最常用应用跟踪", "开始菜单不再按使用频率排应用。", OP, A, EX, "privacy", D("HKCU", ADV, "Start_TrackProgs", 0, 1)));
             L.Add(I("start_no_account_notice", "任务栏/开始/搜索", "关闭开始菜单账户通知", "开始菜单不再弹账户相关推广通知。", SF, W11, EX, "conservative,privacy",
                 D("HKCU", ADV, "Start_AccountNotifications", 0, 1)));
-            L.Add(Any(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议与动态搜索框亮点）。写普通配置键并删除旧策略残留。", SF, A, EX, "conservative,privacy",
+            // 搜索权限页（隐私和安全性>搜索）组织管理提示来源：旧版写的
+            // EnableDynamicContentInWSB（搜索要点策略）/DisableSearchHistory
+            // （搜索历史策略）等策略值只要存在就显示提示，之前 DelPol
+            // 只删了 DisableSearchBoxSuggestions 一项，残留清不掉。
+            // 现普通键保持关闭（Bing/搜索要点/搜索历史），策略残留全删；
+            // 残留存在时状态显示自定义，勾选优化即可清掉。
+            L.Add(Any(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议、搜索要点与搜索历史）。写普通配置键并删除旧策略残留，搜索权限页不再提示组织管理。", SF, A, EX, "conservative,privacy",
                 DelPol("HKCU", POL_EXP, "DisableSearchBoxSuggestions"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
+                DelPol("HKCU", POL_EXP, "DisableSearchHistory"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchHistory"),
+                DelPol("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "DisableSearchHistory"),
+                DelPol("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "DisableSearchHistory"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "EnableDynamicContentInWSB"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "EnableDynamicContentInWSB"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "DisableWebSearch"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "DisableWebSearch"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWeb"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWeb"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCloudSearch"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCloudSearch"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowSearchToUseLocation"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowSearchToUseLocation"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1))));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1))));
             L.Add(I("alttab_no_edge", "任务栏/开始/搜索", "Alt+Tab 不显示 Edge 标签页", "Alt+Tab 只切换窗口，不混入浏览器标签。", OP, A, IM, "", D("HKCU", ADV, "MultiTaskingAltTabFilter", 3, 0)));
             L.Add(I("snap_no_assist", "任务栏/开始/搜索", "关闭贴靠辅助", "窗口贴边后不再弹出贴靠候选。", OP, A, IM, "", D("HKCU", ADV, "SnapAssist", 0, 1)));
             L.Add(I("no_aero_shake", "任务栏/开始/搜索", "关闭窗口摇晃最小化", "拖动窗口摇晃不再最小化其它窗口。", OP, A, IM, "gaming", D("HKCU", ADV, "DisallowShaking", 1, 0)));
