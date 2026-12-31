@@ -89,6 +89,14 @@ namespace WinTune
             @"SOFTWARE\Policies\Microsoft\SystemCertificates",
             @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services",
             @"SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore",
+            // 应用>高级应用设置组织提示来源：Appx（旁加载/开发人员模式/
+            // 非管理员安装限制）、AppInstaller（应用安装程序开关）、
+            // Defender\SmartScreen 的 ConfigureAppInstallControl
+            // （选择获取应用的位置）。此前清单漏了 Appx/AppInstaller，
+            // 组织清理删不到，提示一直残留。
+            @"SOFTWARE\Policies\Microsoft\Windows\Appx",
+            @"SOFTWARE\Policies\Microsoft\Windows\AppInstaller",
+            @"SOFTWARE\Policies\Microsoft\Windows Defender\SmartScreen",
         };
         // 仅 HKLM 的额外策略根（32 位视图）。WindowsSelfHost 是预览体验/Insider
         // 通道设置而非组织策略, 不清理; 检测时单列明示。
@@ -107,6 +115,9 @@ namespace WinTune
             @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\WindowsStore",
             @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\DeliveryOptimization",
             @"SOFTWARE\WOW6432Node\Policies\Microsoft\FindMyDevice",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Appx",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\AppInstaller",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows Defender\SmartScreen",
         };
         // CurrentVersion\Policies 下只删限制类值、不整键删：
         // System 里有 EnableLUA/ConsentPromptBehaviorAdmin 等 UAC 默认值，

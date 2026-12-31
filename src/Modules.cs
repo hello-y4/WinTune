@@ -609,7 +609,11 @@ namespace WinTune
             L.Add(I(SEC, "sec_smartscreen", "应用防护", "开启 SmartScreen 应用检查", "运行未知程序时检查信誉。写普通配置键并删除旧策略残留，不再触发组织管理提示。", SF, A, IM, "conservative",
                 S("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer", "SmartScreenEnabled", "Prompt", "Off"),
                 Abs(D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\AppHost", "EnableWebContentEvaluation", 1, 1)),
-                DelPolS("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen")));
+                DelPolS("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen"),
+                DelPolS("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControl"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControlEnabled"),
+                DelPolS("HKCU", @"Software\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControl"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControlEnabled")));
             L.Add(Cmd(I(SEC, "sec_firewall_on", "防火墙", "开启 Windows 防火墙（全部配置文件）", "确保域/专用/公用三类防火墙都开启。还原时不关闭防火墙。", SF, A, IM, "conservative"),
                 "netsh.exe advfirewall set allprofiles state on",
                 "netsh.exe advfirewall set allprofiles state on"));
@@ -767,7 +771,11 @@ namespace WinTune
                 SvcOptCmd("wuauserv", 4, "stop"), SvcOptCmd("wuauserv", 3, "none")), "svc_opt:wuauserv:4:3"));
             L.Add(I(SECU, "sec_smartscreen_off", "应用防护", "关闭 SmartScreen 应用筛选器", "运行未知应用不再弹 SmartScreen 拦截。写普通配置键并删除旧策略残留，不再触发组织管理提示。还原时恢复提示。", CA, A, IM, "",
                 S("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer", "SmartScreenEnabled", "Off", "Prompt"),
-                DelPolS("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen")));
+                DelPolS("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen"),
+                DelPolS("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControl"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControlEnabled"),
+                DelPolS("HKCU", @"Software\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControl"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControlEnabled")));
             L.Add(I(SECU, "sec_no_auto_driver", "更新", "禁止系统自动安装驱动", "新设备不再自动联网搜驱动（SearchOrderConfig=0），设备元数据/制造商应用不再联网下载（设备安装设置普通配置键）。手动装驱动不受影响；新硬件需自己装驱动。还原时恢复默认。写普通配置键并删除旧策略残留，设备安装设置不再提示组织管理。注：Windows 更新质量更新里排除驱动只能策略实现，本项不含，更新仍可能推送驱动。", OP, A, RB, "",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", 0, 1),
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata", "PreventDeviceMetadataFromNetwork", 1, 0),
