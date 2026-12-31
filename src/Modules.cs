@@ -784,7 +784,7 @@ namespace WinTune
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig")));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
             // 顺序为策略键（含本地组策略文件）-> Edge -> MDM，完成后注销/重启生效。
-            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含本地组策略文件）", "整树删除 HKLM/HKCU 的 Policies\\Microsoft 策略键（Edge 除外，含 WOW6432Node）与 CurrentVersion\\Policies 限制值（保留 UAC 等普通系统值），并删 GroupPolicy/GroupPolicyUsers 里的 Registry.pol、Preferences 首选项 XML 与 Scripts 脚本文件（不删文件刷新组策略会重新应用限制）。WinTune 已优化项自己写的普通键/策略值自动跳过保留。不备份直接删，不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含本地组策略文件）", "删除 Policies\\Microsoft 策略键与本地组策略文件（Registry.pol 等，含 WOW6432Node），解除组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.PolicyCleanCommand(), null, 600));
             L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理 Edge 浏览器策略注册表项", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.EdgeCleanCommand(), null, 300));
