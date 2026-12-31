@@ -26,6 +26,7 @@ namespace WinTune
             @"SOFTWARE\Policies\Microsoft\Windows\AppCompat",
             @"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy",
             @"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+            @"SOFTWARE\Policies\Microsoft\Windows\Search",
             @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
             @"SOFTWARE\Policies\Microsoft\Windows\GameDVR",
             @"SOFTWARE\Policies\Microsoft\Windows\OneDrive",
@@ -445,13 +446,23 @@ namespace WinTune
                 + @"if($i.GetValueNames().Count -eq 0 -and $i.GetSubKeyNames().Count -eq 0){"
                 + @"try{ri $k -Force -ea Stop}catch{OwnKey $k;ri $k -Force -ea Stop}}}"
                 + @"catch{if(Test-Path $k -ea 0){Fail($k+':空键删除失败 '+$_)}}};"
+                // DelKey: ri 删不掉（如 Printers 键报 subkey does not exist）
+                // 时 OwnKey 后再 ri、最后 reg.exe delete 兜底；删后键被系统
+                // 重建成空骨架（无值无子键，如 spooler 重建 Printers）算成功；
+                // 失败只记一条，不重复报删后仍存在。
+                + @"function RegPath($k){$k.Replace('Registry::HKEY_USERS\','HKU\').Replace('HKLM:\','HKLM\').Replace('HKCU:\','HKCU\')};"
+                + @"function KeyEmpty($k){try{$i=gi $k -ea Stop;"
+                + @"return ($i.GetValueNames().Count -eq 0 -and $i.GetSubKeyNames().Count -eq 0)}catch{return $false}};"
                 + @"function DelKey($k){try{$e=Test-Path $k -ea Stop}"
                 + @"catch{Fail('读失败未删 '+$k+':'+$_);return};"
                 + @"if(-not $e){return};if(-not(Bak $k)){return};"
                 + @"if(HasKeep $k){CleanKey $k;return};"
-                + @"try{ri $k -Recurse -Force -ea Stop}"
-                + @"catch{OwnKey $k;try{ri $k -Recurse -Force -ea Stop}catch{Fail($k+':'+$_)}};"
-                + @"try{if(Test-Path $k -ea Stop){Fail($k+':删后仍存在')}}"
+                + @"$err='';try{ri $k -Recurse -Force -ea Stop}catch{$err=''+$_;"
+                + @"OwnKey $k;try{ri $k -Recurse -Force -ea Stop;$err=''}catch{$err=''+$_;"
+                + @"$rout=& reg.exe delete (RegPath $k) /f 2>&1;"
+                + @"if($LASTEXITCODE -eq 0){$err=''}else{$err='reg delete '+$LASTEXITCODE+' '+($rout -join ' ')}}}"
+                + @"try{if(Test-Path $k -ea Stop){if(KeyEmpty $k){return};"
+                + @"Fail($k+':删后仍存在 '+$err)}}"
                 + @"catch{Fail($k+':删后回读失败 '+$_)}};"
                 // DelVal 的备份由调用方整键 Bak 先行（见 PolicyCleanCommand）。
                 + @"function Names($k){@((gi $k -ea Stop).GetValueNames())};"
