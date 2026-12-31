@@ -147,6 +147,7 @@ namespace WinTune
         // 慢探测结果合并刷新：后台只入缓冲，UI 一次排空整批。
         readonly List<object[]> probeResults = new List<object[]>();
         bool probeFlushQueued = false;
+        System.Windows.Forms.Timer probeFlushTimer;
         Dictionary<Control, bool> savedEnabled = new Dictionary<Control, bool>();
         int hwLoadSeq = 0;
 
@@ -1489,6 +1490,16 @@ namespace WinTune
             list.Columns.Add("项目", 380);
             list.Columns.Add("状态", 90);
             list.Columns.Add("说明", 560);
+            // 说明列拉满剩余宽度：原固定 380+90+560 超视口，
+            // 横向滚动条常驻、说明永远看不全。
+            list.Resize += delegate
+            {
+                if (list.Columns.Count < 3) return;
+                int w = list.ClientSize.Width - 380 - 90
+                    - SystemInformation.VerticalScrollBarWidth - 4;
+                if (w > 200 && list.Columns[2].Width != w)
+                    list.Columns[2].Width = w;
+            };
             list.ShowGroups = true;
             // 组标题行不是项目：万一触发勾选也直接取消；点组标题走整组切换
             list.ItemCheck += delegate(object sender, ItemCheckEventArgs e)
@@ -1613,6 +1624,19 @@ namespace WinTune
             int seq = ++stateSeq;
             List<TuneItem> slow = new List<TuneItem>();
             HashSet<string> slowIds = new HashSet<string>();
+            // 重建前记滚动/选中位置，搜索输入后不跳回顶部
+            int topIndex = -1;
+            string selectedId = null;
+            try
+            {
+                if (list.TopItem != null) topIndex = list.TopItem.Index;
+                if (list.SelectedItems.Count > 0)
+                {
+                    TuneItem st = list.SelectedItems[0].Tag as TuneItem;
+                    if (st != null) selectedId = st.Id;
+                }
+            }
+            catch { }
             rebuilding = true;
             list.BeginUpdate();
             try
@@ -1707,6 +1731,19 @@ namespace WinTune
                 if (list != null && !list.IsDisposed) list.EndUpdate();
                 rebuilding = false;
             }
+            try
+            {
+                if (selectedId != null)
+                    foreach (ListViewItem li in list.Items)
+                    {
+                        TuneItem lt = li.Tag as TuneItem;
+                        if (lt != null && lt.Id == selectedId)
+                        { li.Selected = true; break; }
+                    }
+                if (topIndex > 0 && topIndex < list.Items.Count)
+                    list.TopItem = list.Items[topIndex];
+            }
+            catch { }
             statePending = slow.Count;
             UpdateCount();
             UpdatePendingLabel();
@@ -1720,84 +1757,120 @@ namespace WinTune
         void QueueStateRefresh(int seq, List<TuneItem> slow)
         {
             if (slow.Count == 0 || seq != stateSeq) return;
+            // 按探测源合并入队：同源（服务全表/防火墙/netsh）只起
+            // 一个工作项占一个信号量名额，组内逐项探（缓存只抓
+            // 一次），结果逐项回填。原每项占名额，同源等待者在
+            // 缓存锁上干等、把不同源探测挤到后面。
+            Dictionary<string, List<TuneItem>> groups =
+                new Dictionary<string, List<TuneItem>>();
             foreach (TuneItem item in slow)
             {
-                TuneItem t = item;
                 lock (probeInFlight)
                 {
                     int cur;
-                    if (probeInFlight.TryGetValue(t.Id, out cur))
+                    if (probeInFlight.TryGetValue(item.Id, out cur))
                     {
                         // 已在途：把结果改投给最新一轮重建，不再起一份探测。
-                        if (seq > cur) probeInFlight[t.Id] = seq;
+                        if (seq > cur) probeInFlight[item.Id] = seq;
                         continue;
                     }
-                    probeInFlight[t.Id] = seq;
+                    probeInFlight[item.Id] = seq;
                 }
+                string key = CmdState.ProbeSourceKey(item);
+                List<TuneItem> g;
+                if (!groups.TryGetValue(key, out g))
+                {
+                    g = new List<TuneItem>();
+                    groups[key] = g;
+                }
+                g.Add(item);
+            }
+            foreach (List<TuneItem> group in groups.Values)
+            {
+                List<TuneItem> items = group;
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
-                    string state = null;
-                    int genAtStart = stateGen;
                     bool acquired = false;
                     try
                     {
-                        // 排队期间已被更新一轮取代且新轮不要它：直接放弃，
-                        // 不占信号量、不起进程。
-                        int interested;
-                        lock (probeInFlight)
-                            if (!probeInFlight.TryGetValue(t.Id, out interested))
-                                interested = -1;
-                        if (interested == stateSeq)
+                        // 不因代次过期放弃：新一轮重建若已把在途项改投
+                        // 到自己名下，放弃会让它永远等不到结果。探完
+                        // 结果入 knownStates 缓存，切回来直接命中。
+                        acquired = ProbeSemaphore.WaitOne(120000);
+                        foreach (TuneItem t in items)
                         {
-                            acquired = ProbeSemaphore.WaitOne(120000);
-                            if (acquired)
+                            string state = null;
+                            int genAtStart = stateGen;
+                            int interested;
+                            lock (probeInFlight)
+                                if (!probeInFlight.TryGetValue(t.Id, out interested))
+                                    interested = -1;
+                            if (interested >= 0)
                             {
-                                lock (probeInFlight)
-                                    if (!probeInFlight.TryGetValue(t.Id, out interested))
-                                        interested = -1;
-                                if (interested == stateSeq)
+                                if (acquired)
                                 {
                                     genAtStart = stateGen;
                                     try { state = Reg.State(t); }
                                     catch { state = "未知"; }
                                 }
+                                else state = "未知";
                             }
-                            else state = "未知";
+                            int resultSeq;
+                            lock (probeInFlight)
+                            {
+                                if (!probeInFlight.TryGetValue(t.Id, out resultSeq))
+                                    resultSeq = -1;
+                                else probeInFlight.Remove(t.Id);
+                            }
+                            if (state == null) continue;
+                            // 应用/回滚期间缓存已失效：旧探测结果不写回。
+                            if (genAtStart == stateGen)
+                                lock (knownStates)
+                                {
+                                    knownStates[t.Id] = state;
+                                    knownStateAt[t.Id] = DateTime.Now;
+                                }
+                            bool needFlush;
+                            lock (probeResults)
+                            {
+                                probeResults.Add(new object[] { resultSeq, t, state });
+                                needFlush = !probeFlushQueued;
+                                if (needFlush) probeFlushQueued = true;
+                            }
+                            if (needFlush) ScheduleProbeFlush();
                         }
                     }
                     finally { if (acquired) ProbeSemaphore.Release(); }
-                    int resultSeq;
-                    lock (probeInFlight)
-                    {
-                        if (!probeInFlight.TryGetValue(t.Id, out resultSeq))
-                            resultSeq = -1;
-                        else probeInFlight.Remove(t.Id);
-                    }
-                    if (state == null) return;
-                    // 应用/回滚期间缓存已失效：旧探测结果不写回。
-                    if (genAtStart == stateGen)
-                        lock (knownStates)
-                        {
-                            knownStates[t.Id] = state;
-                            knownStateAt[t.Id] = DateTime.Now;
-                        }
-                    bool needFlush;
-                    lock (probeResults)
-                    {
-                        probeResults.Add(new object[] { resultSeq, t, state });
-                        needFlush = !probeFlushQueued;
-                        if (needFlush) probeFlushQueued = true;
-                    }
-                    if (!needFlush) return;
-                    try
-                    {
-                        BeginInvoke((MethodInvoker)delegate { FlushProbeResults(); });
-                    }
-                    catch
-                    {
-                        lock (probeResults) probeFlushQueued = false;
-                    }
                 });
+            }
+        }
+
+        // 75ms 攒批排空：慢结果秒级逐个到达时不逐项整表重绘
+        // +重计数，滚动时不抖。首个结果排定时器，后续结果只入
+        // 缓冲等同一批排空。
+        void ScheduleProbeFlush()
+        {
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (probeFlushTimer == null)
+                    {
+                        probeFlushTimer = new System.Windows.Forms.Timer();
+                        probeFlushTimer.Interval = 75;
+                        probeFlushTimer.Tick += delegate
+                        {
+                            probeFlushTimer.Stop();
+                            FlushProbeResults();
+                        };
+                    }
+                    probeFlushTimer.Stop();
+                    probeFlushTimer.Start();
+                });
+            }
+            catch
+            {
+                lock (probeResults) probeFlushQueued = false;
             }
         }
 
@@ -1841,9 +1914,13 @@ namespace WinTune
                     string state = (string)r[2];
                     ListViewItem li;
                     if (!rows.TryGetValue(t.Id, out li)) continue;
-                    li.SubItems[1].Text = DisplayState(state);
-                    li.SubItems[1].ForeColor = state == "已优化"
+                    string disp = DisplayState(state);
+                    if (li.SubItems[1].Text != disp)
+                        li.SubItems[1].Text = disp;
+                    Color stateColor = state == "已优化"
                         ? MintTheme.Teal700 : MintTheme.Ink;
+                    if (li.SubItems[1].ForeColor != stateColor)
+                        li.SubItems[1].ForeColor = stateColor;
                     // 用户已手动勾选/取消的项不被探测结果覆盖
                     if (!pendingChecks.ContainsKey(t.Id)
                         && !bulkClearedIds.Contains(t.Id))
@@ -1851,7 +1928,8 @@ namespace WinTune
                         bool appliedCmd;
                         lock (appliedCommandIds)
                             appliedCmd = appliedCommandIds.Contains(t.Id);
-                        li.Checked = state == "已优化" || appliedCmd;
+                        bool want = state == "已优化" || appliedCmd;
+                        if (li.Checked != want) li.Checked = want;
                     }
                 }
             }
@@ -1928,6 +2006,7 @@ namespace WinTune
         {
             if (countLabel == null || countLabel.IsDisposed) return;
             int moduleTotal = 0, enabled = 0;
+            List<TuneItem> unknown = null;
             foreach (TuneItem t in allItems)
             {
                 string reason;
@@ -1944,13 +2023,11 @@ namespace WinTune
                     { if (st == "已优化") enabled++; }
                     else if (!CmdState.IsSlow(t))
                     {
-                        st = Reg.State(t);
-                        lock (knownStates)
-                        {
-                            knownStates[t.Id] = st;
-                            knownStateAt[t.Id] = DateTime.Now;
-                        }
-                        if (st == "已优化") enabled++;
+                        // 计数永不同步探测：搜索过滤掉的隐藏项旧实现
+                        // 在这里被 UI 线程逐个探完，过滤等于没省。
+                        // 未知项排后台探，结果回填后计数自愈。
+                        if (unknown == null) unknown = new List<TuneItem>();
+                        unknown.Add(t);
                     }
                 }
             }
@@ -1961,6 +2038,20 @@ namespace WinTune
                     + " 项（不含一次性动作，列表显示 " + shown + " 项）"
                     + (statePending > 0 ? "，状态检测中、未回项暂未计入已优化…" : "");
             if (countLabel.Text != countText) countLabel.Text = countText;
+            if (unknown != null && unknown.Count > 0 && !applying
+                && list != null && !list.IsDisposed)
+            {
+                // 只排未在途的，重复 UpdateCount 不重复计数/入队
+                List<TuneItem> fresh = new List<TuneItem>();
+                lock (probeInFlight)
+                    foreach (TuneItem t in unknown)
+                        if (!probeInFlight.ContainsKey(t.Id)) fresh.Add(t);
+                if (fresh.Count > 0)
+                {
+                    statePending += fresh.Count;
+                    QueueStateRefresh(stateSeq, fresh);
+                }
+            }
         }
 
         // 该勾选状态与当前优化状态一致、点优化不会执行任何动作。
@@ -2057,8 +2148,25 @@ namespace WinTune
         void UpdatePendingLabel()
         {
             if (detailLabel == null || detailLabel.IsDisposed) return;
-            int n = CheckedCountForCurrentWindow();
-            int pending = PendingCountForCurrentWindow();
+            // 单遍同时数勾选数与待优化数（口径不变），不再三遍扫表
+            int n = 0, pending = 0;
+            if (list != null && !list.IsDisposed)
+            {
+                bool globalSearch = GlobalSearchActive();
+                HashSet<string> seen = new HashSet<string>();
+                foreach (ListViewItem li in list.Items)
+                {
+                    TuneItem t = li.Tag as TuneItem;
+                    if (t == null || !li.Checked) continue;
+                    n++;
+                    if (!globalSearch && t.Module != currentModule) continue;
+                    if (!seen.Add(t.Id)) continue;
+                    string reason;
+                    if (!Reg.Applicable(t, out reason)) continue;
+                    if (IsNoOpCheck(t, true)) continue;
+                    pending++;
+                }
+            }
             string pendingText = n == 0 && pending == 0
                 ? "当前窗口未勾选任何项。勾选后点「优化」只优化勾选项；未勾选不还原，恢复默认勾选后点「还原」。"
                 : "已勾选 " + n + " 项，待优化 " + pending + " 项，点「优化」只执行勾选项。";
@@ -2185,7 +2293,7 @@ namespace WinTune
                     string reason;
                     if (!Reg.Applicable(t, out reason)) continue;
                     bool was = li.Checked;
-                    li.Checked = check;
+                    if (was != check) li.Checked = check;
                     if (check)
                     { bulkClearedIds.Remove(t.Id); pendingChecks[t.Id] = true; if (!was) n++; }
                     else
@@ -2193,7 +2301,7 @@ namespace WinTune
                 }
             }
             finally { list.EndUpdate(); rebuilding = false; }
-            UpdateCount();
+            // 勾选不改变已优化计数，不重扫全表 UpdateCount
             if (detailLabel != null)
                 detailLabel.Text = check
                     ? "已全选勾选当前窗口，已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「优化」生效。"
@@ -2249,11 +2357,11 @@ namespace WinTune
                 foreach (ListViewItem li in list.Items)
                 {
                     TuneItem t = li.Tag as TuneItem;
-                    if (t != null) li.Checked = recIds.Contains(t.Id);
+                    if (t != null && li.Checked != recIds.Contains(t.Id))
+                        li.Checked = recIds.Contains(t.Id);
                 }
             }
             finally { list.EndUpdate(); rebuilding = false; }
-            UpdateCount();
             if (detailLabel != null && !detailLabel.IsDisposed)
                 detailLabel.Text = "已勾选当前窗口推荐优化（新增 " + n + " 项，清掉手动勾选 " + cleared + " 项），已勾选 " + CheckedCountForCurrentWindow() + " 项（只勾选，未优化）。确认后点「优化」生效。";
         }

@@ -3045,6 +3045,7 @@ namespace WinTune
                     e.Cancel = true;
                     status.Text = "任务进行中，完成后才能关闭此窗口…";
                 };
+                bool suppressChecked = false;
                 Action updateCheckAll = delegate
                 {
                     bool all = lv.Items.Count > 0;
@@ -3056,10 +3057,18 @@ namespace WinTune
                     if (busy) return;
                     bool all = lv.Items.Count > 0;
                     foreach (ListViewItem li in lv.Items) if (!li.Checked) { all = false; break; }
-                    foreach (ListViewItem li in lv.Items) li.Checked = !all;
+                    // 批量勾选抑制逐项 ItemChecked 全表扫描（O(n²)）
+                    suppressChecked = true;
+                    lv.BeginUpdate();
+                    try
+                    {
+                        foreach (ListViewItem li in lv.Items)
+                            if (li.Checked != !all) li.Checked = !all;
+                    }
+                    finally { lv.EndUpdate(); suppressChecked = false; }
                     updateCheckAll();
                 };
-                lv.ItemChecked += delegate { updateCheckAll(); };
+                lv.ItemChecked += delegate { if (!suppressChecked) updateCheckAll(); };
                 checkOld.Click += delegate
                 {
                     if (busy) return;
@@ -3076,14 +3085,20 @@ namespace WinTune
                             newest[k] = d;
                     }
                     int n = 0;
-                    foreach (ListViewItem li in lv.Items)
+                    suppressChecked = true;
+                    lv.BeginUpdate();
+                    try
                     {
-                        DriverPkg d = li.Tag as DriverPkg;
-                        if (d == null) { li.Checked = false; continue; }
-                        string k = (d.Original ?? "") + "|" + (d.Provider ?? "") + "|" + (d.ClassName ?? "");
-                        li.Checked = newest[k] != d;
-                        if (li.Checked) n++;
+                        foreach (ListViewItem li in lv.Items)
+                        {
+                            DriverPkg d = li.Tag as DriverPkg;
+                            if (d == null) { li.Checked = false; continue; }
+                            string k = (d.Original ?? "") + "|" + (d.Provider ?? "") + "|" + (d.ClassName ?? "");
+                            li.Checked = newest[k] != d;
+                            if (li.Checked) n++;
+                        }
                     }
+                    finally { lv.EndUpdate(); suppressChecked = false; }
                     updateCheckAll();
                     status.Text = n > 0
                         ? "已勾选 " + n + " 个旧版本驱动（每组保留最新版）。确认后点「卸载所选」。"
@@ -4104,6 +4119,7 @@ namespace WinTune
                 try
                 {
                     using (RegistryKey k = Reg.OpenKey(sources[i, 0], sources[i, 1], false))
+                    using (RegistryKey a = Reg.OpenKey(sources[i, 0], sources[i, 2], false))
                     {
                         if (k == null) continue;
                         foreach (string name in k.GetValueNames())
@@ -4116,13 +4132,10 @@ namespace WinTune
                             e.Enabled = true;
                             try
                             {
-                                using (RegistryKey a = Reg.OpenKey(e.Hive, e.ApprovedPath, false))
+                                if (a != null)
                                 {
-                                    if (a != null)
-                                    {
-                                        byte[] b = a.GetValue(name) as byte[];
-                                        if (b != null && b.Length > 0 && (b[0] & 1) == 1) e.Enabled = false;
-                                    }
+                                    byte[] b = a.GetValue(name) as byte[];
+                                    if (b != null && b.Length > 0 && (b[0] & 1) == 1) e.Enabled = false;
                                 }
                             }
                             catch { }
@@ -4152,7 +4165,7 @@ namespace WinTune
 
             Action refresh = delegate
             {
-                lv.Items.Clear();
+                List<ListViewItem> rows = new List<ListViewItem>();
                 foreach (StartupEntry e in LoadStartup())
                 {
                     ListViewItem li = new ListViewItem(e.Name);
@@ -4161,14 +4174,21 @@ namespace WinTune
                     li.SubItems.Add(e.Command);
                     li.Tag = e;
                     if (!e.Enabled) li.ForeColor = MintTheme.Muted;
-                    lv.Items.Add(li);
+                    rows.Add(li);
                 }
-                if (lv.Items.Count == 0)
+                if (rows.Count == 0)
                 {
                     ListViewItem li = new ListViewItem("（没有注册表自启动项）");
                     li.SubItems.Add(""); li.SubItems.Add(""); li.SubItems.Add("");
-                    lv.Items.Add(li);
+                    rows.Add(li);
                 }
+                lv.BeginUpdate();
+                try
+                {
+                    lv.Items.Clear();
+                    lv.Items.AddRange(rows.ToArray());
+                }
+                finally { lv.EndUpdate(); }
             };
             refresh();
 
@@ -4972,9 +4992,10 @@ namespace WinTune
                 });
                 th.IsBackground = true; th.Start();
             };
+            bool suppressChecked = false;
             lv.ItemChecked += delegate
             {
-                if (busy) return;
+                if (busy || suppressChecked) return;
                 bool all = lv.Items.Count > 0;
                 foreach (ListViewItem li in lv.Items) if (!li.Checked) { all = false; break; }
                 checkAll.Text = all ? "取消" : "全选";
@@ -4985,7 +5006,15 @@ namespace WinTune
                 if (busy) return;
                 bool all = lv.Items.Count > 0;
                 foreach (ListViewItem li in lv.Items) if (!li.Checked) { all = false; break; }
-                foreach (ListViewItem li in lv.Items) li.Checked = !all;
+                // 扫描结果可达数千项：批量勾选抑制逐项全表扫描
+                suppressChecked = true;
+                lv.BeginUpdate();
+                try
+                {
+                    foreach (ListViewItem li in lv.Items)
+                        if (li.Checked != !all) li.Checked = !all;
+                }
+                finally { lv.EndUpdate(); suppressChecked = false; }
                 checkAll.Text = all ? "全选" : "取消";
             };
             cleanBtn.Click += delegate
@@ -7471,6 +7500,7 @@ namespace WinTune
 
             ToolTip tip = new ToolTip();
             List<Button> buttons = new List<Button>();
+            flow.SuspendLayout();
             foreach (WinToolEntry e in tools)
             {
                 WinToolEntry entry = e;
@@ -7488,6 +7518,7 @@ namespace WinTune
             }
             if (buttons.Count == 0)
                 flow.Controls.Add(MakeLabel("未扫描到 Windows 工具。", 6, 6, 10f, false));
+            flow.ResumeLayout(false);
 
             // 所有按钮等宽等高：按容器宽度算列数，平分宽度（窗口缩放时重排）。
             bool sizing = false;
@@ -7501,6 +7532,9 @@ namespace WinTune
                 int w = avail / cols - 12; // 减去按钮左右 Margin
                 if (w < 120) return;
                 sizing = true;
+                // 批量改宽挂起布局：原每按钮改宽触发整表 Flow 重排，
+                // 拖窗口 O(n²)；挂起后只在恢复时排一次。
+                flow.SuspendLayout();
                 try
                 {
                     foreach (Button b in buttons)
@@ -7515,7 +7549,7 @@ namespace WinTune
                         }
                     }
                 }
-                finally { sizing = false; }
+                finally { flow.ResumeLayout(true); sizing = false; }
             };
             flow.Resize += layout;
             layout(flow, EventArgs.Empty);

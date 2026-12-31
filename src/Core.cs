@@ -2761,6 +2761,35 @@ namespace WinTune
             }
         }
 
+        // 探测源键：同源项共用一次抓取（服务全表/防火墙规则表/
+        // netsh 全局）。入队层按源合并，一个源只占一个探测名额，
+        // 不再 9 个服务项占满信号量、7 个在缓存锁上干等。
+        public static string ProbeSourceKey(TuneItem t)
+        {
+            if (t == null || string.IsNullOrEmpty(t.StateProbe))
+                return "reg:" + (t == null ? "" : t.Id);
+            string kind = t.StateProbe.Split(':')[0];
+            switch (kind)
+            {
+                case "svc_auto": case "svc_stop": case "svc_opt":
+                case "homegroup_off": case "troubleshoot_svc_off":
+                    return "services";
+                case "fwgroup": case "llmnr_fw":
+                    return "fwgroups";
+                case "firewall":
+                    return "fw-allprofiles";
+                case "net_autotuning": case "net_ecn": case "net_rss":
+                case "net_rsc_off": case "net_congestion":
+                    return "netsh-global";
+                case "guest_off": case "guest_on":
+                    return "guest";
+                case "mp_pua": case "mp_cloud": case "mp_rtp_off":
+                    return "defender-pref";
+                default:
+                    return t.StateProbe;
+            }
+        }
+
         static string RunOut(string command, int timeoutSec)
         {
             string output;
@@ -3838,14 +3867,24 @@ namespace WinTune
                 try
                 {
                     StringBuilder sb = new StringBuilder();
+                    // Services 根键只开一次：原每服务一次完整 Reg.Read
+                    // （开基键+子键+枚举），数百服务数百次注册表打开。
+                    using (RegistryKey svcRoot = Registry.LocalMachine.OpenSubKey(
+                        @"SYSTEM\CurrentControlSet\Services", false))
                     foreach (ServiceController sc in ServiceController.GetServices())
                     {
                         using (sc)
                         {
                             string startMode = "Manual";
-                            string start = Reg.Read(new RegEntry("HKLM",
-                                @"SYSTEM\CurrentControlSet\Services\" + sc.ServiceName,
-                                "Start", "DWORD", null, null));
+                            string start = null;
+                            try
+                            {
+                                using (RegistryKey sk = svcRoot == null ? null
+                                    : svcRoot.OpenSubKey(sc.ServiceName, false))
+                                    if (sk != null)
+                                        start = Convert.ToString(sk.GetValue("Start"));
+                            }
+                            catch { }
                             if (start == "2") startMode = "Auto";
                             else if (start == "4") startMode = "Disabled";
                             else if (start == "0" || start == "1") startMode = "Boot";
