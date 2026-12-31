@@ -51,6 +51,43 @@ namespace WinTune
             @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata",
             @"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation",
             @"SOFTWARE\Policies\Microsoft\Windows Defender Security Center",
+            // 设备安装设置/生物识别/设备卫士/墨迹/主题/小组件/通知等
+            // 设置页组织提示来源（旧清单漏了 DeviceInstall 等）
+            @"SOFTWARE\Policies\Microsoft\Windows\DeviceInstall",
+            @"SOFTWARE\Policies\Microsoft\Windows\Biometrics",
+            @"SOFTWARE\Policies\Microsoft\Windows\DeviceGuard",
+            @"SOFTWARE\Policies\Microsoft\Windows\InkWorkspace",
+            @"SOFTWARE\Policies\Microsoft\Windows\TabletPC",
+            @"SOFTWARE\Policies\Microsoft\Windows\Themes",
+            @"SOFTWARE\Policies\Microsoft\Windows\Widgets",
+            @"SOFTWARE\Policies\Microsoft\Windows\Privacy",
+            @"SOFTWARE\Policies\Microsoft\Windows\Servicing",
+            @"SOFTWARE\Policies\Microsoft\Windows\SoftwareProtectionPlatform",
+            @"SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices",
+            @"SOFTWARE\Policies\Microsoft\Windows\Network Connections",
+            @"SOFTWARE\Policies\Microsoft\Windows\WcmSvc",
+            @"SOFTWARE\Policies\Microsoft\Windows\Wireless",
+            @"SOFTWARE\Policies\Microsoft\Windows\WWAN",
+            @"SOFTWARE\Policies\Microsoft\Windows\LanmanServer",
+            @"SOFTWARE\Policies\Microsoft\Windows\CredUI",
+            @"SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation",
+            @"SOFTWARE\Policies\Microsoft\Windows\Control Panel",
+            @"SOFTWARE\Policies\Microsoft\Windows\PushNotifications",
+            @"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications",
+            @"SOFTWARE\Policies\Microsoft\Windows\Group Policy",
+            @"SOFTWARE\Policies\Microsoft\Windows\Power",
+            @"SOFTWARE\Policies\Microsoft\Windows\SrpV2",
+            @"SOFTWARE\Policies\Microsoft\Windows\Safer",
+            @"SOFTWARE\Policies\Microsoft\Windows\IPSec",
+            @"SOFTWARE\Policies\Microsoft\Windows\Netlogon",
+            @"SOFTWARE\Policies\Microsoft\FVE",
+            @"SOFTWARE\Policies\Microsoft\PassportForWork",
+            @"SOFTWARE\Policies\Microsoft\TPM",
+            @"SOFTWARE\Policies\Microsoft\Power",
+            @"SOFTWARE\Policies\Microsoft\Cryptography",
+            @"SOFTWARE\Policies\Microsoft\SystemCertificates",
+            @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services",
+            @"SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore",
         };
         // 仅 HKLM 的额外策略根（32 位视图）。WindowsSelfHost 是预览体验/Insider
         // 通道设置而非组织策略, 不清理; 检测时单列明示。
@@ -61,6 +98,14 @@ namespace WinTune
             @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Personalization",
             @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\System",
             @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\DataCollection",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Windows Search",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Windows Defender",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\DeviceInstall",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\CloudContent",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\OneDrive",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\WindowsStore",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\DeliveryOptimization",
+            @"SOFTWARE\WOW6432Node\Policies\Microsoft\FindMyDevice",
         };
         // CurrentVersion\Policies 下只删限制类值、不整键删：
         // System 里有 EnableLUA/ConsentPromptBehaviorAdmin 等 UAC 默认值，
@@ -98,7 +143,9 @@ namespace WinTune
             "AllowOnlineTips", "DisableSearchBoxSuggestions", "DisableSearchHistory",
             "HideSCAMeetNow", "HideSCANetwork", "HideSCAPower", "HideSCAHealth",
             "HideSCAVolume", "HideClock", "HideWindowsStore", "NoWindowsStore",
-            "DisableWindowsConsumerFeatures", "DisableSoftLanding",
+            "DisableWindowsConsumerFeatures", "DisableSoftLanding", "ConfirmFileDelete",
+            "LockTaskbar", "NoPreviewPane", "NoDetailsPane", "NoReadingPane",
+            "ForceClassicControlPanel", "NoSMConfigurePrograms", "NoNetworkConnections",
         };
         static readonly string[] SystemPolicyValues = new string[]
         {
@@ -108,7 +155,8 @@ namespace WinTune
             "NoDevMgrPage", "NoFileSysPage", "NoVirtMemPage", "NoAdminPage",
             "NoHardwareTab", "NoUserNameInStartMenu", "NoLogoff", "NoClose",
             "LegalNoticeCaption", "LegalNoticeText", "DontDisplayLastUserName",
-            "ShutdownWithoutLogon", "NoAutoUpdate", "DisableCAD",
+            "ShutdownWithoutLogon", "NoAutoUpdate", "DisableCAD", "PasswordExpiryWarning",
+            "HideFastUserSwitching", "NoConnectedUser", "NoInternetOpenWith",
         };
         // 开始菜单相关（个性化>开始 页提示的直接来源），检测时单列一节
         static readonly string[] StartValues = new string[]
@@ -127,6 +175,14 @@ namespace WinTune
             "PauseQualityUpdatesStartTime", "PauseQualityUpdatesEndTime", "PauseFeatureUpdateStatus",
             "PauseQualityUpdateStatus", "BranchReadinessLevel", "TargetReleaseVersion",
             "TargetReleaseVersionInfo",
+        };
+        // CurrentVersion\Policies 下整子键清理的策略子键（Explorer/System
+        // 只删限制值保普通键，见上；DataCollection 里 AllowTelemetry
+        // 是已优化普通键，靠受保护清单保留，其余值才是残留）
+        static readonly string[] CvPolicySubKeys = new string[]
+        {
+            "ActiveDesktop", "DataCollection", "Network", "Printers",
+            "Programs", "Servicing", "Uninstall", "WindowsUpdate",
         };
         static readonly string[] EdgeRelRoots = new string[]
         {
@@ -216,7 +272,14 @@ namespace WinTune
         }
         static void EnsureCatalog()
         {
-            if (candByKey == null) Catalog.All();
+            // 候选表由 Program 过滤后 RegisterCatalog(可达项) 注册；
+            // 未注册时按无保护处理，不回退注册全目录（含死条目误保护）。
+            if (candByKey == null)
+            {
+                candByKey = new Dictionary<string, List<RegEntry>>(
+                    StringComparer.OrdinalIgnoreCase);
+                candPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            }
         }
         static string RawToString(object v)
         {
@@ -297,7 +360,12 @@ namespace WinTune
                 File.WriteAllLines(file, keys.ToArray(), Encoding.UTF8);
                 return file;
             }
-            catch { return null; }
+            catch (Exception ex)
+            {
+                // 保护清单写失败还继续清理会误删已优化项的值：中止。
+                throw new InvalidOperationException(
+                    "已优化项保护清单写入失败，已中止组织清理（未删除任何项）: " + ex.Message);
+            }
         }
 
         static string PsQuoteList(List<string> items)
@@ -337,7 +405,7 @@ namespace WinTune
                 + @"function Bak($k){try{if(-not(Test-Path $k -ea Stop)){return $true};"
                 + @"if(-not(Test-Path $global:b)){ni $global:b -Type Directory -Force -ea Stop >$null};"
                 + @"$rp=$k.Replace('Registry::HKEY_USERS\','HKU\').Replace('HKLM:\','HKLM\').Replace('HKCU:\','HKCU\');"
-                + @"$f=$global:b+'\'+($rp -replace '[^A-Za-z0-9]+','_')+'-'+[Math]::Abs($rp.GetHashCode())+'.reg';"
+                + @"$f=$global:b+'\'+($rp -replace '[^A-Za-z0-9]+','_')+'-'+$rp.GetHashCode().ToString().Replace('-','x')+'.reg';"
                 + @"$rout=& reg.exe export $rp $f /y 2>&1;if($LASTEXITCODE){throw ('reg export 失败 '+$LASTEXITCODE+' '+($rout -join ' ')+' 目标='+$f)};"
                 + @"$fi=gi $f -ea Stop;if($fi.Length -le 0){throw '备份为空'};"
                 + @"$head=@(gc $f -TotalCount 4 -ea Stop);"
@@ -450,10 +518,14 @@ namespace WinTune
                 + "DelKey ($a+'Explorer\\DisallowRun'); DelKey ($a+'Explorer\\RestrictRun') }; "
                 + "$n='" + string.Join(",", SystemPolicyValues) + "'.Split(','); "
                 + "foreach($a in $p){ if(Bak ($a+'System')){foreach($v in $n){DelVal ($a+'System') $v}} }; "
+                + "$n='" + string.Join(",", CvPolicySubKeys) + "'.Split(','); "
+                + "foreach($a in $p){foreach($x in $n){DelKey ($a+$x)}}; "
                 // Windows Update 暂停/策略残留在 UX Settings 里也会让更新页显示组织管理
                 + "$n='" + string.Join(",", UxSettingsValues) + "'.Split(','); "
                 + "if(Bak 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings')"
-                + "{foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' $v}}; ";
+                + "{foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' $v}}; "
+                + "if(Bak 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UpdatePolicy\\Settings')"
+                + "{foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UpdatePolicy\\Settings' $v}}; ";
             return PsCommand(script, forExecution ? WriteKeepFile() : null);
         }
 
@@ -488,14 +560,16 @@ namespace WinTune
             if (sid.Length > 0) enrollRoots.Add("Registry::HKEY_USERS\\" + sid + @"\Software\Microsoft\Enrollments");
             string script =
                 // 停 dmwappushservice 防清理中途重写登记键，按原状态恢复
-                "$svc=Get-Service dmwappushservice -ea 0; "
+                "$svc=Get-Service dmwappushservice -ea 0; $abort=$false; "
                 + "$wasRunning=$false; "
                 + "if($null -ne $svc){ try{ if($svc.Status -eq 'StartPending'){ $svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $svc.Refresh() } "
                 + "elseif($svc.Status -eq 'StopPending'){ $svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)); $svc.Refresh() }; "
                 + "$wasRunning=($svc.Status -eq 'Running'); "
                 + "if($wasRunning){ Stop-Service dmwappushservice -Force -ea Stop; "
                 + "$svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) } } "
-                + "catch{ $fails+=('停 dmwappushservice: '+$_) } }; "
+                + "catch{ $fails+=('停 dmwappushservice 失败，已中止 MDM 清理未删除: '+$_); $abort=$true } }; "
+                + "if($abort){ if($wasRunning){ try{ Start-Service dmwappushservice -ea 0 }catch{} }; "
+                + "Write-Output ('清理失败 '+$fails.Count+' 项:'); $fails|%{Write-Output $_}; exit 1 }; "
                 // DelSub：备份父键后按谓词删子键；DelVals：删键下全部值
                 + "function DelSub($k,$pred){ try{$e=Test-Path $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return}; "
                 + "if(-not $e){return}; if(-not(Bak $k)){return}; "
@@ -522,13 +596,14 @@ namespace WinTune
                 + "DelVals 'HKLM:\\SOFTWARE\\Microsoft\\PolicyManager\\current\\user'; "
                 // OMADM 登记账户（保留 Provisioning/SyncML 默认 URI 表）
                 + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\Provisioning\\OMADM\\Accounts' "
-                + "{param($s,$f) $true}; "
+                + "{param($s,$f) @((gi $f -ea 0).GetValueNames()).Count -gt 0 -or @((gi $f -ea 0).GetSubKeyNames()).Count -gt 0}; "
                 // DMClient 登记 GUID 子键（保留根与 Poll 等系统子键）
                 + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\DMClient' "
                 + "{param($s,$f) $s -match '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'}; "
                 // EnterpriseResourceManager 子键（保留根）
+                // ERM 只删登记 GUID 子键，Tracked 等系统子键是骨架不碰
                 + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\EnterpriseResourceManager' "
-                + "{param($s,$f) $true}; "
+                + "{param($s,$f) $s -match '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'}; "
                 // WorkplaceJoin 租户登记（保留根）
                 + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\WorkplaceJoin\\JoinInfo' "
                 + "{param($s,$f) $v=gp $f -ea 0; "
@@ -579,14 +654,20 @@ namespace WinTune
                 + "if((Get-FileHash -LiteralPath $df -Algorithm SHA256 -ErrorAction Stop).Hash -ne "
                 + "(Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA256 -ErrorAction Stop).Hash){ throw ('备份哈希不一致 '+$rel) } } } "
                 + "catch{ $ok=$false; $fails+=('备份失败或校验不完整,未删除 Registry.pol: '+$s+' : '+$_.Exception.Message) }; "
-                + "if($ok){ try{ $pols=@(Get-ChildItem $s -Recurse -Filter Registry.pol -Force -ErrorAction Stop) } "
-                + "catch{ $pols=@(); $fails+=('枚举 Registry.pol 失败: '+$s+' : '+$_.Exception.Message) }; "
+                + "if($ok){ try{ $pols=@(Get-ChildItem $s -Recurse -File -Force -ErrorAction Stop | "
+                + "Where-Object{ ($_.Name -eq 'Registry.pol' -and $_.Length -gt 8) -or "
+                + "($_.FullName -match '\\\\Preferences\\\\' -and $_.Extension -eq '.xml') -or "
+                + "($_.FullName -match '\\\\Scripts\\\\') }) } "
+                + "catch{ $pols=@(); $fails+=('枚举组策略残留文件失败: '+$s+' : '+$_.Exception.Message) }; "
                 + "foreach($pol in $pols){ try{ Remove-Item -LiteralPath $pol.FullName -Force -ErrorAction Stop; "
                 + "if(Test-Path -LiteralPath $pol.FullName -ErrorAction Stop){ $fails+=($pol.FullName+' : 删除后回读仍存在') } } "
                 + "catch{ $fails+=($pol.FullName+' : '+$_.Exception.Message) } }; "
-                + "try{ $leftPol=@(Get-ChildItem $s -Recurse -Filter Registry.pol -Force -ErrorAction Stop); "
-                + "if($leftPol.Count -gt 0){ $fails+=($s+' : 残留 Registry.pol '+$leftPol.Count+' 个') } } "
-                + "catch{ $fails+=($s+' : Registry.pol 残留回读失败 '+$_.Exception.Message) } } } }; "
+                + "try{ $leftPol=@(Get-ChildItem $s -Recurse -File -Force -ErrorAction Stop | "
+                + "Where-Object{ ($_.Name -eq 'Registry.pol' -and $_.Length -gt 8) -or "
+                + "($_.FullName -match '\\\\Preferences\\\\' -and $_.Extension -eq '.xml') -or "
+                + "($_.FullName -match '\\\\Scripts\\\\') }); "
+                + "if($leftPol.Count -gt 0){ $fails+=($s+' : 残留组策略文件 '+$leftPol.Count+' 个') } } "
+                + "catch{ $fails+=($s+' : 组策略文件残留回读失败 '+$_.Exception.Message) } } } }; "
                 + "if(Test-Path $g){ Write-Output ('组策略文件备份目录: '+$g) }; ";
             return PsCommand(script);
         }
@@ -771,6 +852,61 @@ namespace WinTune
             catch { return -1; }
             return n;
         }
+        // GUID 命名子键数（DMClient/EnterpriseResourceManager 登记）；
+        // Tracked 等系统骨架子键不计、清理也不删。
+        static int CountGuidSubKeys(string path)
+        {
+            int n = 0;
+            try
+            {
+                using (RegistryKey k = Reg.OpenKey("HKLM", path, false))
+                {
+                    if (k == null) return 0;
+                    foreach (string sub in k.GetSubKeyNames())
+                        if (System.Text.RegularExpressions.Regex.IsMatch(sub,
+                            "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"))
+                            n++;
+                }
+            }
+            catch { return -1; }
+            return n;
+        }
+        // OMADM 账户：有值/有子键的子键才算账户残留（空骨架不计）。
+        static int CountOmadmAccounts()
+        {
+            int n = 0;
+            try
+            {
+                using (RegistryKey k = Reg.OpenKey("HKLM",
+                    @"SOFTWARE\Microsoft\Provisioning\OMADM\Accounts", false))
+                {
+                    if (k == null) return 0;
+                    foreach (string sub in k.GetSubKeyNames())
+                        using (RegistryKey sk = k.OpenSubKey(sub, false))
+                        {
+                            if (sk == null) return -1;
+                            if (sk.GetValueNames().Length > 0
+                                || sk.GetSubKeyNames().Length > 0) n++;
+                        }
+                }
+            }
+            catch { return -1; }
+            return n;
+        }
+        // EnterpriseMgmt 计划任务文件数（清理注销任务，与计数同口径；
+        // 旧版只删不数，仅剩任务时状态假报已优化、自动跳过删不掉）。
+        static int CountEnterpriseMgmtTasks()
+        {
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    @"System32\Tasks\Microsoft\Windows\EnterpriseMgmt");
+                if (!Directory.Exists(dir)) return 0;
+                return Directory.GetFiles(dir, "*", SearchOption.AllDirectories).Length;
+            }
+            catch { return -1; }
+        }
         static List<CountLine> MdmBreakdown(List<string> enrollSummary)
         {
             List<CountLine> lines = new List<CountLine>();
@@ -788,9 +924,32 @@ namespace WinTune
             lines.Add(new CountLine(@"PolicyManager\current\user 策略值",
                 CountKeyValues("HKLM", @"SOFTWARE\Microsoft\PolicyManager\current\user", null)));
             lines.Add(new CountLine("WorkplaceJoin 租户登记", CountWorkplaceJoin()));
+            lines.Add(new CountLine("OMADM 登记账户", CountOmadmAccounts()));
+            lines.Add(new CountLine("DMClient 登记 GUID",
+                CountGuidSubKeys(@"SOFTWARE\Microsoft\DMClient")));
+            lines.Add(new CountLine("EnterpriseResourceManager 登记 GUID",
+                CountGuidSubKeys(@"SOFTWARE\Microsoft\EnterpriseResourceManager")));
+            lines.Add(new CountLine("EnterpriseMgmt 计划任务", CountEnterpriseMgmtTasks()));
             return lines;
         }
-        // null = 读取失败（未知），空表 = 确实没有 >8 字节的 Registry.pol。
+        // null = 读取失败（未知）。本地组策略残留文件：>8 字节的
+        // Registry.pol + Preferences\*.xml（组策略首选项，gpupdate
+        // 会按它重新应用注册表/任务/服务）+ Scripts 下脚本文件。
+        // 只删 Registry.pol 不删后两者，刷新后限制还会回来。
+        // 目录骨架保留，只删文件。
+        static bool IsGpoResidualFile(string f)
+        {
+            string name = Path.GetFileName(f);
+            if (string.Equals(name, "Registry.pol", StringComparison.OrdinalIgnoreCase))
+                return new FileInfo(f).Length > 8;
+            string norm = f.Replace('/', '\\');
+            if (norm.IndexOf(@"\Preferences\", StringComparison.OrdinalIgnoreCase) >= 0
+                && name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (norm.IndexOf(@"\Scripts\", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+            return false;
+        }
         static List<string> GpoPolFiles()
         {
             List<string> files = new List<string>();
@@ -802,10 +961,10 @@ namespace WinTune
                     Path.Combine(sysRoot, @"System32\GroupPolicyUsers") })
                 {
                     if (!Directory.Exists(dir)) continue;
-                    foreach (string f in Directory.GetFiles(dir, "Registry.pol",
+                    foreach (string f in Directory.GetFiles(dir, "*",
                         SearchOption.AllDirectories))
                     {
-                        if (new FileInfo(f).Length > 8) files.Add(f);
+                        if (IsGpoResidualFile(f)) files.Add(f);
                     }
                 }
             }
@@ -898,11 +1057,17 @@ namespace WinTune
                             n = AddCount(n, CountKeyValues(h.Kind,
                                 @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\" + sub,
                                 null));
+                        foreach (string sub in CvPolicySubKeys)
+                            n = AddCount(n, CountKeyValues(h.Kind,
+                                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\" + sub,
+                                null));
                     }
                     foreach (string rel in PolicyHklmRoots)
                         n = AddCount(n, CountKeyValues("HKLM", rel, null));
                     n = AddCount(n, CountListedValues("HKLM",
                         @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", UxSettingsValues));
+                    n = AddCount(n, CountListedValues("HKLM",
+                        @"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings", UxSettingsValues));
                 }
                 else if (kind == "edge")
                 {
@@ -1243,10 +1408,17 @@ namespace WinTune
                     string rel = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\" + sub;
                     ScanKey(sb, h.Kind, rel, h.Label + "\\" + rel, 5, ref omitted);
                 }
+                foreach (string sub in CvPolicySubKeys)
+                {
+                    string rel = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\" + sub;
+                    ScanKey(sb, h.Kind, rel, h.Label + "\\" + rel, 5, ref omitted);
+                }
             }
             foreach (string rel in PolicyHklmRoots)
                 ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
             ScanValues(sb, "HKLM", @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings",
+                UxSettingsValues, "HKLM");
+            ScanValues(sb, "HKLM", @"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings",
                 UxSettingsValues, "HKLM");
             if (omitted > 0) sb.AppendLine("  …另有 " + omitted + " 个值未列出");
             if (policyCount == 0) sb.AppendLine("  无（空骨架键不计）");
@@ -1299,7 +1471,7 @@ namespace WinTune
             sb.AppendLine();
 
             // 本地组策略文件（与状态检测同口径：>8 字节的 Registry.pol）
-            sb.AppendLine("[本地组策略文件 Registry.pol " + CountText(polCount) + " 个]");
+            sb.AppendLine("[本地组策略文件（Registry.pol/Preferences/Scripts） " + CountText(polCount) + " 个]");
             List<string> polFiles = GpoPolFiles();
             if (polFiles == null) scanReadFailed = true;
             foreach (string f in polFiles ?? new List<string>())

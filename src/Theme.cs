@@ -30,7 +30,6 @@ namespace WinTune
         public static Color Card { get { return Hex(Dark ? 0x0A2E26 : 0xF7FCF9); } }
         public static Color Border { get { return Hex(Dark ? 0x1E4A3E : 0xBFE6D6); } }
         public static Color Danger { get { return Hex(Dark ? 0xFF8A7A : 0xC0392B); } }
-        public static Color Warn { get { return Hex(Dark ? 0xF2C94C : 0xB7791F); } }
         // 浅色白字: 起点加深到 #177A5E(对白对比度约 4.9:1), 原 Mint500 仅约 2.3:1。
         public static Color PrimaryStart { get { return Dark ? Mint300 : Hex(0x177A5E); } }
         public static Color PrimaryEnd { get { return Dark ? Mint500 : Hex(0x0F5C4B); } }

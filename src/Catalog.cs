@@ -40,11 +40,7 @@ namespace WinTune
         // (netsh/registry/WMI current value -> 已优化/默认/自定义).
         // null = one-shot command, no detectable state （勾选执行）.
         public string StateProbe;
-        public bool LaptopOnly, DesktopOnly;
-        // Formerly: any key value optimized counted as 已优化. Now
-        // state requires EVERY entry optimized (partial = 自定义),
-        // matching Verify; field kept for catalog compatibility only.
-        public bool DetectAny;
+        public bool DesktopOnly;
         public List<RegEntry> Entries = new List<RegEntry>();
         // 配置描述与执行分离：TuneItem 只描述，执行走 Core.TuneService
         // Explicitly irreversible even though a partial restore exists
@@ -89,10 +85,6 @@ namespace WinTune
         { return new RegEntry(hive, path, name, "STRING", opt, def); }
         static RegEntry B(string hive, string path, string name, string optHex, string defHex)
         { return new RegEntry(hive, path, name, "BINARY", optHex, defHex); }
-        // optimized = delete value
-        static RegEntry Del(string hive, string path, string name, string kind, string def)
-        { return new RegEntry(hive, path, name, kind, null, def); }
-
         static TuneItem I(string id, string cat, string name, string desc, RiskLevel risk, OsScope os,
             EffectKind effect, string presets, params RegEntry[] entries)
         {
@@ -169,17 +161,12 @@ namespace WinTune
             return t;
         }
         static TuneItem Irr(TuneItem t) { t.ForceIrreversible = true; return t; }
-        static TuneItem Any(TuneItem t) { t.DetectAny = true; return t; }
         static TuneItem Probe(TuneItem t, string probe) { t.StateProbe = probe; return t; }
         static RegEntry Abs(RegEntry e) { e.AbsentOptimized = true; return e; }
         // Old policy residue: delete on optimize, never recreate on restore.
         static RegEntry DelPol(string hive, string path, string name)
         { RegEntry e = new RegEntry(hive, path, name, "DWORD", null, null);
           e.AbsentOptimized = true; e.CleanupOnly = true; return e; }
-        static RegEntry DelPolS(string hive, string path, string name)
-        { RegEntry e = new RegEntry(hive, path, name, "STRING", null, null);
-          e.AbsentOptimized = true; e.CleanupOnly = true; return e; }
-        static TuneItem Lap(TuneItem t) { t.LaptopOnly = true; return t; }
         static TuneItem Dsk(TuneItem t) { t.DesktopOnly = true; return t; }
 
         public static List<TuneItem> All()
@@ -246,7 +233,10 @@ namespace WinTune
 
             // ---------- 任务栏/开始/搜索 ----------
             L.Add(I("tb_align_left", "任务栏/开始/搜索", "任务栏图标靠左对齐", "Win11 任务栏恢复靠左。", OP, W11, EX, "", D("HKCU", ADV, "TaskbarAl", 0, 1)));
-            L.Add(I("tb_hide_widgets", "任务栏/开始/搜索", "隐藏小组件按钮", "隐藏任务栏小组件/资讯入口。", SF, W11, EX, "conservative,privacy", D("HKCU", ADV, "TaskbarDa", 0, 1)));
+            L.Add(I("tb_hide_widgets", "任务栏/开始/搜索", "隐藏小组件按钮", "隐藏任务栏小组件/资讯入口。写普通配置键并删除旧策略残留。", SF, W11, EX, "conservative,privacy",
+                D("HKCU", ADV, "TaskbarDa", 0, 1),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Dsh", "AllowNewsAndInterests")));
             L.Add(I("tb_hide_chat", "任务栏/开始/搜索", "隐藏聊天按钮", "隐藏任务栏 Teams 聊天图标。", SF, W11, EX, "conservative,privacy", D("HKCU", ADV, "TaskbarMn", 0, 1)));
             L.Add(I("tb_hide_news", "任务栏/开始/搜索", "关闭资讯和兴趣", "关闭 Win10 任务栏资讯和兴趣。", SF, W10, EX, "conservative,privacy",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Feeds", "ShellFeedsTaskbarViewMode", 2, 0)));
@@ -275,7 +265,7 @@ namespace WinTune
             // 只删了 DisableSearchBoxSuggestions 一项，残留清不掉。
             // 现普通键保持关闭（Bing/搜索要点/搜索历史），策略残留全删；
             // 残留存在时状态显示自定义，勾选优化即可清掉。
-            L.Add(Any(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议、搜索要点与搜索历史）。写普通配置键并删除旧策略残留，搜索权限页不再提示组织管理。", SF, A, EX, "conservative,privacy",
+            L.Add(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议、搜索要点与搜索历史）。写普通配置键并删除旧策略残留，搜索权限页不再提示组织管理。", SF, A, EX, "conservative,privacy",
                 DelPol("HKCU", POL_EXP, "DisableSearchBoxSuggestions"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
                 DelPol("HKCU", POL_EXP, "DisableSearchHistory"),
@@ -296,7 +286,7 @@ namespace WinTune
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1))));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1)));
             L.Add(I("alttab_no_edge", "任务栏/开始/搜索", "Alt+Tab 不显示 Edge 标签页", "Alt+Tab 只切换窗口，不混入浏览器标签。", OP, A, IM, "", D("HKCU", ADV, "MultiTaskingAltTabFilter", 3, 0)));
             L.Add(I("snap_no_assist", "任务栏/开始/搜索", "关闭贴靠辅助", "窗口贴边后不再弹出贴靠候选。", OP, A, IM, "", D("HKCU", ADV, "SnapAssist", 0, 1)));
             L.Add(I("no_aero_shake", "任务栏/开始/搜索", "关闭窗口摇晃最小化", "拖动窗口摇晃不再最小化其它窗口。", OP, A, IM, "gaming", D("HKCU", ADV, "DisallowShaking", 1, 0)));
@@ -308,8 +298,8 @@ namespace WinTune
                 S("HKCU", DESK + @"\WindowMetrics", "IconVerticalSpacing", "-1500", "-1125")));
             L.Add(I("desk_no_shortcut_suffix", "桌面/窗口/外观", "新建快捷方式不加「- 快捷方式」后缀", "新建快捷方式直接用原名。", OP, A, EX, "",
                 S("HKCU", EXP + @"\NamingTemplates", "ShortcutNameTemplate", "%s.lnk", null)));
-            L.Add(Any(I("ui_dark", "桌面/窗口/外观", "深色模式（系统+应用）", "系统界面和应用都切换深色。", OP, A, IM, "",
-                D("HKCU", PERSON, "AppsUseLightTheme", 0, 1), D("HKCU", PERSON, "SystemUsesLightTheme", 0, 1))));
+            L.Add(I("ui_dark", "桌面/窗口/外观", "深色模式（系统+应用）", "系统界面和应用都切换深色。", OP, A, IM, "",
+                D("HKCU", PERSON, "AppsUseLightTheme", 0, 1), D("HKCU", PERSON, "SystemUsesLightTheme", 0, 1)));
             L.Add(I("ui_no_transparency", "桌面/窗口/外观", "关闭透明效果", "关闭亚克力透明，低配机器更流畅。", OP, A, IM, "gaming", D("HKCU", PERSON, "EnableTransparency", 0, 1)));
             L.Add(I("ui_color_prevalence", "桌面/窗口/外观", "强调色用于任务栏和标题栏", "任务栏、开始菜单、窗口标题栏使用强调色。", OP, A, IM, "",
                 D("HKCU", PERSON, "ColorPrevalence", 1, 0),
@@ -323,8 +313,8 @@ namespace WinTune
                 S("HKCU", DESK + @"\WindowMetrics", "ScrollHeight", "-375", "-255")));
             L.Add(I("ui_hover_time", "桌面/窗口/外观", "鼠标悬停延迟调低", "悬停触发时间 400ms 降到 100ms。", OP, A, LO, "gaming", S("HKCU", MOUSE, "MouseHoverTime", "100", "400")));
             L.Add(I("ui_wallpaper_quality", "桌面/窗口/外观", "壁纸 JPEG 质量设为最高", "设置壁纸时不再压缩到 85% 质量。", OP, A, LO, "", D("HKCU", DESK, "JPEGImportQuality", 100, null)));
-            L.Add(Any(I("ui_cleartype", "桌面/窗口/外观", "启用 ClearType 字体平滑", "开启字体平滑与 ClearType 渲染。系统默认即开启，本项用于修复被改掉的值；还原时删除显式值、恢复系统默认。", SF, A, LO, "conservative",
-                Abs(S("HKCU", DESK, "FontSmoothing", "2", null)), Abs(D("HKCU", DESK, "FontSmoothingType", 2, null)))));
+            L.Add(I("ui_cleartype", "桌面/窗口/外观", "启用 ClearType 字体平滑", "开启字体平滑与 ClearType 渲染。系统默认即开启，本项用于修复被改掉的值；还原时删除显式值、恢复系统默认。", SF, A, LO, "conservative",
+                Abs(S("HKCU", DESK, "FontSmoothing", "2", null)), Abs(D("HKCU", DESK, "FontSmoothingType", 2, null))));
             // ---------- 鼠标/键盘/输入 ----------
             L.Add(I("mouse_no_accel", "鼠标/键盘/输入", "关闭鼠标加速", "关闭「提高指针精确度」，指针移动与手部 1:1，游戏必备。", OP, A, IM, "gaming",
                 S("HKCU", MOUSE, "MouseSpeed", "0", "1"),
@@ -412,9 +402,9 @@ namespace WinTune
             L.Add(I("game_no_dvr", "响应/游戏/电源", "关闭游戏录制后台（Game DVR）", "关闭后台录制，减少游戏帧率损耗。", OP, A, IM, "gaming",
                 D("HKCU", @"System\GameConfigStore", "GameDVR_Enabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0, 1)));
-            L.Add(Any(I("game_mode_on", "响应/游戏/电源", "开启游戏模式", "游戏时系统优先保障游戏资源。系统默认开启，本项用于修复被关闭的值；还原时删除显式值、恢复系统默认。", OP, A, IM, "gaming",
+            L.Add(I("game_mode_on", "响应/游戏/电源", "开启游戏模式", "游戏时系统优先保障游戏资源。系统默认开启，本项用于修复被关闭的值；还原时删除显式值、恢复系统默认。", OP, A, IM, "gaming",
                 Abs(D("HKCU", @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1, null)),
-                Abs(D("HKCU", @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1, null)))));
+                Abs(D("HKCU", @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1, null))));
             L.Add(I("game_no_bar_panel", "响应/游戏/电源", "关闭 Game Bar 启动提示", "游戏启动不再弹 Game Bar 提示面板。", OP, A, IM, "gaming",
                 D("HKCU", @"Software\Microsoft\GameBar", "ShowStartupPanel", 0, 1)));
             L.Add(I("game_no_fso", "响应/游戏/电源", "全局关闭全屏优化", "所有游戏默认禁用全屏优化（个别游戏异常时可还原）。", CA, A, IM, "",
@@ -550,7 +540,6 @@ namespace WinTune
                 { "net_dns_114", "dns:114" },
                 { "net_congestion_cubic", "net_congestion:cubic" },
                 { "net_congestion_bbr", "net_congestion:bbr" },
-                { "net_proxy_off", "proxy_off" },
                 // 安全管理 / 安全更新
                 { "sec_firewall_on", "firewall:on" },
                 { "sec_firewall_off", "firewall:off" },
@@ -561,25 +550,15 @@ namespace WinTune
                 // 系统优化
                 { "sys_no_restore_point", "restore_point_off" },
                 { "sys_no_homegroup", "homegroup_off" },
-                { "sys_no_troubleshoot_svc", "troubleshoot_svc_off" },
                 { "sys_no_reserved_storage", "reserved_storage_off" },
                 { "sys_remove_onedrive", "onedrive_removed" },
                 { "power_no_hibernate", "hibernate_off" },
                 // 服务优化中「默认启动类型即优化值、只停服务」的命令项
-                { "svc_bits_manual", "svc_stop:BITS" },
-                { "svc_wuauserv_manual", "svc_stop:wuauserv" },
-                { "svc_wdi_manual", "svc_stop:WdiServiceHost" },
-                { "svc_ssh_agent_manual", "svc_stop:ssh-agent" },
-                { "svc_touch_keyboard_manual", "svc_stop:TabletInputService" },
                 // 共享修复
+                { "lan_guest_account", "guest_on" },
                 { "lan_profile_private", "lan_profile_private" },
                 { "lan_fw_discovery", "fwgroup:discovery" },
                 { "lan_fw_sharing", "fwgroup:sharing" },
-                { "lan_svc_server", "svc_auto:LanmanServer" },
-                { "lan_svc_workstation", "svc_auto:LanmanWorkstation" },
-                { "lan_svc_nla", "svc_auto:NlaSvc" },
-                { "lan_svc_dnscache", "svc_auto:Dnscache" },
-                { "lan_svc_spooler", "svc_auto:Spooler" },
                 { "lan_smb2", "smb2_on" },
                 { "lan_smb1", "feature:SMB1Protocol:on" },
                 // 磁盘优化
@@ -598,7 +577,13 @@ namespace WinTune
                     && probes.TryGetValue(t.Id, out probe))
                     t.StateProbe = probe;
             }
-            OrgPolicy.RegisterCatalog(L);
+            // 家庭组服务 Win10 1803(17134) 起已移除：更高版本标不适用，
+            // 不再恒失败。MaxBuild 机制在此实际使用。
+            foreach (TuneItem t in L)
+                if (t.Id == "sys_no_homegroup") t.MaxBuild = 17133;
+            // 注意：不在此 RegisterCatalog。目录含用户清单裁剪掉的
+            // 不可达条目（保留作清单库），组织清理保护只能注册
+            // Program 过滤后的可达项，否则死条目会误保护策略值。
             return L;
 
         }

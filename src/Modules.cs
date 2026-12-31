@@ -24,7 +24,6 @@ namespace WinTune
         static TuneItem CmdT(TuneItem t, string cmd, string restore, int timeoutSec)
         { t.Command = cmd; t.CommandRestore = restore; t.CommandTimeout = timeoutSec; return t; }
         static TuneItem Irr(TuneItem t) { t.ForceIrreversible = true; return t; }
-        static TuneItem Any(TuneItem t) { t.DetectAny = true; return t; }
         static RegEntry Abs(RegEntry e) { e.AbsentOptimized = true; return e; }
         // Old policy residue: delete on optimize, never recreate on restore.
         static RegEntry DelPol(string hive, string path, string name)
@@ -74,8 +73,8 @@ namespace WinTune
                 ? "Set-DnsClientServerAddress -InterfaceIndex $x.InterfaceIndex -ResetServerAddresses -ErrorAction Stop"
                 : "Set-DnsClientServerAddress -InterfaceIndex $x.InterfaceIndex -ServerAddresses (" + servers + ") -ErrorAction Stop";
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
-                + "$fail=@(); $list=@(Get-DnsClient | Where-Object {$_.InterfaceAlias -notmatch 'Loopback'}); "
-                + "if($list.Count -eq 0){ Write-Output '未找到可设置 DNS 的网卡'; exit 1 }; "
+                + "$fail=@(); $up=@(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up'} | ForEach-Object {$_.InterfaceIndex}); $list=@(Get-DnsClient | Where-Object {$_.InterfaceAlias -notmatch 'Loopback' -and $up -contains $_.InterfaceIndex}); "
+                + "if($list.Count -eq 0){ Write-Output '未找到已连接的可设置 DNS 的网卡'; exit 1 }; "
                 + "foreach($x in $list){ try{ " + set + "; Write-Output ($x.InterfaceAlias+': DNS 已设置') }"
                 + "catch{ $fail+=($x.InterfaceAlias+': '+$_.Exception.Message) } }; "
                 + "try{ Clear-DnsClientCache -ErrorAction Stop }catch{ Write-Output ('清 DNS 缓存失败: '+$_.Exception.Message) }; "
@@ -377,6 +376,7 @@ namespace WinTune
                     risk, OsScope.All, EffectKind.Immediate, presets);
                 t.Command = SvcWaitCmd(svc, "stop");
                 t.CommandRestore = SvcWaitCmd(svc, "start");
+                t.StateProbe = "svc_stop:" + svc;
                 return t;
             }
             // 启动类型经 sc config 改，不直写 Services 键（受保护
@@ -554,9 +554,9 @@ namespace WinTune
                 S("HKCU", @"Software\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\{E5323777-F976-4F5B-9B55-B94699C46E44}", "Value", "Deny", "Allow")));
             L.Add(I(PRI, "pri_microphone", "摄像头麦克风", "关闭应用麦克风权限", "所有应用默认不能用麦克风。语音通话前需手动打开。", CA, A, IM, "",
                 S("HKCU", @"Software\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\{2EEF81BE-33FA-4800-9670-1CD474972C3F}", "Value", "Deny", "Allow")));
-            L.Add(I(PRI, "pri_notifications_app", "通知", "关闭应用通知记录", "通知中心不保留应用通知历史。", OP, A, IM, "privacy",
+            L.Add(I(PRI, "pri_notifications_app", "通知", "关闭应用通知", "关闭全部应用通知横幅，通知中心也不再记录。还原时恢复默认开启。", OP, A, IM, "privacy",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled", 0, 1)));
-            L.Add(I(PRI, "pri_tailored", "广告跟踪", "关闭个性化体验与提示", "关闭基于诊断数据的定制提示与推荐。", SF, A, IM, "privacy,conservative",
+            L.Add(I(PRI, "pri_tailored", "广告跟踪", "关闭个性化体验与提示", "关闭基于诊断数据的定制提示与推荐（含「关闭诊断数据个性化体验」同一开关，二选一，不要重复勾选）。", SF, A, IM, "privacy,conservative",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Privacy", "TailoredExperiencesWithDiagnosticDataEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338393Enabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353694Enabled", 0, 1),
@@ -737,7 +737,7 @@ namespace WinTune
                 HomegroupCmd(true), HomegroupCmd(false)));
             L.Add(I(SYS, "sys_win11_classic_menu", "右键菜单", "Win11 恢复经典右键菜单", "右键直接显示完整菜单，不用再点显示更多选项。", OP, W11, EX, "",
                 S("HKCU", @"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32", "", "", null)));
-            L.Add(I(SYS, "sys_skip_ie_first_run", "应用", "跳过 IE 首次运行向导", "IE 不再弹首次运行设置向导。写普通配置键并删除旧策略残留。", SF, A, IM, "",
+            L.Add(I(SYS, "sys_skip_ie_first_run", "应用", "跳过 IE 首次运行向导", "IE 不再弹首次运行设置向导（Win10，Win11 IE 已退役不适用）。写普通配置键并删除旧策略残留。", SF, W10, IM, "",
                 D("HKCU", @"Software\Microsoft\Internet Explorer\Main", "DisableFirstRunCustomize", 1, 0),
                 D("HKCU", @"Software\Microsoft\Internet Explorer\Main", "RunOnceHasShown", 1, 0),
                 D("HKCU", @"Software\Microsoft\Internet Explorer\Main", "RunOnceComplete", 1, 0),
@@ -768,21 +768,21 @@ namespace WinTune
             L.Add(I(SECU, "sec_smartscreen_off", "应用防护", "关闭 SmartScreen 应用筛选器", "运行未知应用不再弹 SmartScreen 拦截。写普通配置键并删除旧策略残留，不再触发组织管理提示。还原时恢复提示。", CA, A, IM, "",
                 S("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer", "SmartScreenEnabled", "Off", "Prompt"),
                 DelPolS("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen")));
-            L.Add(Any(I(SECU, "sec_no_auto_driver", "更新", "禁止系统自动安装驱动", "新设备不再自动联网搜驱动（SearchOrderConfig=0），设备元数据/制造商应用不再联网下载（设备安装设置普通配置键）。手动装驱动不受影响；新硬件需自己装驱动。还原时恢复默认。写普通配置键并删除旧策略残留，设备安装设置不再提示组织管理。注：Windows 更新质量更新里排除驱动只能策略实现，本项不含，更新仍可能推送驱动。", OP, A, RB, "",
+            L.Add(I(SECU, "sec_no_auto_driver", "更新", "禁止系统自动安装驱动", "新设备不再自动联网搜驱动（SearchOrderConfig=0），设备元数据/制造商应用不再联网下载（设备安装设置普通配置键）。手动装驱动不受影响；新硬件需自己装驱动。还原时恢复默认。写普通配置键并删除旧策略残留，设备安装设置不再提示组织管理。注：Windows 更新质量更新里排除驱动只能策略实现，本项不含，更新仍可能推送驱动。", OP, A, RB, "",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", 0, 1),
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata", "PreventDeviceMetadataFromNetwork", 1, 0),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork"),
-                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig"))));
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig")));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
             // 顺序为策略键 -> Edge -> MDM -> 本地组策略文件，完成后注销/重启生效。
-            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含开始菜单/更新策略）", "删除 HKLM/HKCU 的 Policies 策略键（Explorer、Personalization、CloudContent、WindowsUpdate、DataCollection、System、Defender、OneDrive 等，含 WOW6432Node），并删 CurrentVersion\\Policies\\Explorer/System 里的限制值（如 HideRecentlyAddedApps、NoStartMenuMFUprogramsList，保留 UAC 默认值）。WinTune 已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含开始菜单/更新策略）", "删除 HKLM/HKCU 的 Policies 策略键（Explorer、Personalization、CloudContent、WindowsUpdate、DataCollection、System、Defender、OneDrive 等，含 WOW6432Node），并删 CurrentVersion\\Policies\\Explorer/System 里的限制值（如 HideRecentlyAddedApps、NoStartMenuMFUprogramsList，保留 UAC 默认值）。WinTune 已优化项自己写的普通键/策略值自动跳过保留，备份失败的键不删。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.PolicyCleanCommand(), null, 600));
             L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理 Edge 浏览器策略注册表项", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.EdgeCleanCommand(), null, 300));
-            L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理 MDM 与组织登记残留", "只删登记/策略子键：有效 MDM 登记（ProviderID/UPN）、PolicyManager\\current 策略（保留 providers/default 骨架与 knobs）、OMADM 账户、DMClient 登记 GUID、EnterpriseResourceManager 子键、WorkplaceJoin 租户与 EnterpriseMgmt 计划任务，绝不整键删系统骨架根（整键删会让 Windows 设置闪退）。删除前先备份，删不掉的取所有权重试并逐项回读，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理 MDM 与组织登记残留", "只删登记/策略子键：有效 MDM 登记（ProviderID/UPN）、PolicyManager\\current 策略（保留 providers/default 骨架与 knobs）、OMADM 账户、DMClient 登记 GUID、EnterpriseResourceManager 登记 GUID、WorkplaceJoin 租户与 EnterpriseMgmt 计划任务，绝不整键删系统骨架根（整键删会让 Windows 设置闪退）。删除前先备份，删不掉的取所有权重试并逐项回读，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.MdmCleanCommand(), null, 900));
-            L.Add(CmdT(I(ORG, "org_clean_local_gpo", "组策略", "清理本地组策略文件（Registry.pol）", "先把 GroupPolicy/GroupPolicyUsers 整目录备份到系统盘 WinTune-GPO-Backup-日期，再删其中 Registry.pol（保留 Group Policy 历史/状态键，整键删会让组策略/设置异常）。只删注册表不删此文件，刷新组策略会把限制重新应用。不可逆（可从备份目录手动拷回）。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_local_gpo", "组策略", "清理本地组策略文件（Registry.pol 等）", "先把 GroupPolicy/GroupPolicyUsers 整目录备份到系统盘 WinTune-GPO-Backup-日期并逐文件校验哈希，再删 Registry.pol、Preferences 首选项 XML 与 Scripts 脚本文件（保留目录骨架与 Group Policy 历史/状态键，整键删会让组策略/设置异常）。只删注册表不删这些文件，刷新组策略会把限制重新应用。备份失败中止不删。不可逆（可从备份目录手动拷回）。", CA, A, LO, ""),
                 OrgPolicy.LocalGpoCleanCommand(), null, 300));
 
 
@@ -806,17 +806,17 @@ namespace WinTune
                 S("HKCU", @"Software\Classes\Directory\Background\shell\openCmdHere", "", "在此处打开命令窗口", null),
                 S("HKCU", @"Software\Classes\Directory\Background\shell\openCmdHere", "Icon", "cmd.exe", null),
                 S("HKCU", @"Software\Classes\Directory\Background\shell\openCmdHere\command", "", "cmd.exe /s /k pushd \"%V\"", null)));
-            L.Add(Any(I(SYS, "sys_small_taskbar_icons", "任务栏", "使用小任务栏图标", "任务栏图标变小，高度变窄。", OP, A, EX, "",
+            L.Add(I(SYS, "sys_small_taskbar_icons", "任务栏", "使用小任务栏图标", "任务栏图标变小，高度变窄。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSmallIcons", 1, 0),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSi", 0, 1))));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSi", 0, 1)));
             L.Add(I(SYS, "sys_no_transparency", "视觉效果", "关闭透明效果", "关闭窗口与任务栏的亚克力透明效果（辅助功能>视觉效果同名开关），低配机器更流畅。还原时恢复默认开启。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0, 1),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "DisableAcrylicBackgroundOnLogon")));
             L.Add(I(SYS, "sys_always_scrollbars", "视觉效果", "始终显示滚动条", "滚动条始终显示，不再自动隐藏（辅助功能>视觉效果同名开关）。还原时恢复默认自动隐藏，注销后完全生效。", SF, A, LO, "",
                 D("HKCU", @"Control Panel\Accessibility", "DynamicScrollbars", 0, 1)));
-            L.Add(Any(I(SYS, "sys_no_animation", "视觉效果", "关闭动画效果", "关闭窗口最小化/最大化动画与任务栏动画（辅助功能>视觉效果同名开关），响应更干脆。还原时恢复默认开启，注销后完全生效。", OP, A, LO, "gaming",
+            L.Add(I(SYS, "sys_no_animation", "视觉效果", "关闭动画效果", "关闭窗口最小化/最大化动画与任务栏动画（辅助功能>视觉效果同名开关），响应更干脆。还原时恢复默认开启，注销后完全生效。", OP, A, LO, "gaming",
                 S("HKCU", @"Control Panel\Desktop\WindowMetrics", "MinAnimate", "0", "1"),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAnimations", 0, 1))));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAnimations", 0, 1)));
             L.Add(I(SYS, "sys_open_maximized", "视觉效果", "以最大化方式打开应用", "新打开的应用窗口自动最大化（Win11 辅助功能>视觉效果同名开关，新版本系统才有此功能，旧版本写入无效果）。还原时恢复默认按上次大小打开。", OP, W11, IM, "",
                 D("HKCU", @"Software\Microsoft\Accessibility", "MaximizeWindowsByDefault", 1, 0)));
             L.Add(I(SYS, "sys_notify_duration", "通知", "通知关闭时间延长到 10 秒", "通知横幅停留时间从默认 5 秒延长到 10 秒（辅助功能>视觉效果「在此时间后关闭通知」），不容易错过。还原时恢复默认 5 秒。", OP, A, IM, "",
@@ -827,7 +827,7 @@ namespace WinTune
                 D("HKLM", @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "EnableFirstLogonAnimation", 0, 1)));
             L.Add(I(SYS, "sys_hide_task_view", "任务栏", "隐藏 Windows 10 任务视图按钮", "任务栏不再显示任务视图按钮。", OP, W10, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", 0, 1)));
-            L.Add(I(SYS, "sys_hide_security_center_icon", "任务栏", "关闭任务栏安全中心图标", "禁用安全中心托盘启动项（设置>应用>启动同款普通配置），下次登录不再显示盾牌图标，安全中心本身仍运行。还原时删除禁用标记恢复显示。并删除旧策略残留。", OP, A, EX, "",
+            L.Add(I(SYS, "sys_hide_security_center_icon", "任务栏", "关闭任务栏安全中心图标", "禁用安全中心托盘启动项（设置>应用>启动同款普通配置），下次登录不再显示盾牌图标，安全中心本身仍运行。还原时删除禁用标记恢复显示。并删除旧策略残留。", OP, A, LO, "",
                 new RegEntry("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", "SecurityHealth", "BINARY", "030000000000000000000000", null),
                 DelPol("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HideSCAHealth")));
             L.Add(CmdT(I(SYS, "sys_no_reserved_storage", "磁盘", "隐藏 Windows 10 系统保留空间", "关闭系统保留存储，释放约 7GB 空间。", OP, W10, IM, ""),
@@ -855,7 +855,7 @@ namespace WinTune
             // 同 Catalog 搜索关闭联网结果：搜索要点/搜索历史等旧策略
             // 残留（EnableDynamicContentInWSB/DisableSearchHistory 等）
             // 存在就触发搜索权限页组织管理提示，须全删，普通键保持关闭。
-            L.Add(Any(I(SYS, "sys_no_search_ad", "搜索", "关闭搜索框广告", "关闭搜索框建议与 Bing 联网结果、搜索要点与搜索历史，Win10/Win11 通用。还原时恢复默认。写普通配置键并删除旧策略残留，搜索权限页不再提示组织管理。", SF, A, EX, "conservative",
+            L.Add(I(SYS, "sys_no_search_ad", "搜索", "关闭搜索框广告", "关闭搜索框建议与 Bing 联网结果、搜索要点与搜索历史，Win10/Win11 通用。还原时恢复默认。写普通配置键并删除旧策略残留，搜索权限页不再提示组织管理。", SF, A, EX, "conservative",
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchHistory"),
@@ -876,13 +876,13 @@ namespace WinTune
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1),
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1))));
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1)));
             L.Add(Probe(Cmd(I(SYS, "sys_no_search_index", "磁盘", "禁用索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。还原时恢复自动并启动。与磁盘优化「关闭磁盘索引服务」为同一设置，二选一。", OP, A, IM, ""),
                 SvcOptCmd("WSearch", 4, "stop"), SvcOptCmd("WSearch", 2, "start")), "svc_opt:WSearch:4:2"));
 
             // ================= 磁盘优化 =================
             // 勾选=优化、点应用才执行；命令项无恢复命令的为不可逆，说明里标注。
-            L.Add(Probe(Cmd(I(DISK, "disk_no_index", "索引与服务", "关闭磁盘索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。与「Windows Search 改为手动」互斥，二选一。还原时恢复自动并启动。", OP, A, IM, ""),
+            L.Add(Probe(Cmd(I(DISK, "disk_no_index", "索引与服务", "关闭磁盘索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。与系统优化「禁用索引服务」为同一设置，二选一。还原时恢复自动并启动。", OP, A, IM, ""),
                 SvcOptCmd("WSearch", 4, "stop"), SvcOptCmd("WSearch", 2, "start")), "svc_opt:WSearch:4:2"));
             L.Add(I(DISK, "disk_no_8dot3", "文件系统", "关闭 8.3 短文件名创建", "新建文件不再生成 8.3 短文件名，减少目录项开销；老软件可能依赖短文件名。只影响新建文件，已有短文件名不删除。重启生效，还原时恢复默认（按卷）。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisable8dot3NameCreation", 1, 2)));
@@ -890,7 +890,7 @@ namespace WinTune
             // 与 fsutil behavior set disablelastaccess 3/2 等效），这样未改过的机器状态显示为默认。
             L.Add(I(DISK, "disk_no_last_access", "文件系统", "关闭最后访问时间更新", "NTFS 不再更新文件最后访问时间，减少元数据写入，SSD 友好；依赖访问时间的备份软件注意。重启生效，还原时恢复系统托管启用。", OP, A, RB, "",
                 new RegEntry("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableLastAccessUpdate", "DWORD", "2147483651", "2147483650")));
-            L.Add(Cmd(I(DISK, "disk_no_defrag_schedule", "优化执行", "关闭磁盘碎片整理计划", "禁用计划碎片整理任务。SSD 建议关（TRIM 仍可手动优化）；机械硬盘建议保留计划。还原时重新启用计划。", OP, A, IM, ""),
+            L.Add(Cmd(I(DISK, "disk_no_defrag_schedule", "优化执行", "关闭磁盘碎片整理计划", "禁用计划碎片整理任务。SSD 建议关（TRIM 仍可手动优化）；机械硬盘建议保留计划。还原时重新启用计划。与系统优化同名项为同一设置，二选一。", OP, A, IM, ""),
                 "schtasks.exe /change /tn \"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\" /disable",
                 "schtasks.exe /change /tn \"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag\" /enable"));
             L.Add(Cmd(I(DISK, "disk_trim_on", "优化执行", "启用 SSD TRIM", "fsutil 开启 NTFS 删除通知（TRIM），SSD 回收已删数据块、保持写入速度。已开启时重复执行无害。不可逆：本工具不提供关闭入口，还原时不会关闭 TRIM。", SF, A, IM, ""),

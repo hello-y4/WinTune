@@ -245,7 +245,9 @@ namespace WinTune
                 // 8/9/10/11/12/14/18/21/30/31/32 = portable/laptop/tablet types
                 int[] laptopTypes = new int[] { 8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32 };
                 bool laptopChassis = Array.IndexOf(laptopTypes, chassis) >= 0;
-                s.IsLaptop = laptopChassis || hasBattery;
+                bool desktopChassis = Array.IndexOf(new int[] { 3, 4, 5, 6, 7, 15, 16, 35 }, chassis) >= 0;
+            // UPS 也出现在 Win32_Battery：台式机箱不被电池翻案成笔记本
+            s.IsLaptop = laptopChassis || (hasBattery && !desktopChassis);
                 s.MachineKnown = chassis != 0 || hasBattery;
             }
             catch { }
@@ -337,7 +339,6 @@ namespace WinTune
             return null;
         }
 
-        static string lastDeleteDiag;
         public static bool SubKeyGone(string hive, string parentPath, string keyName)
         {
             try
@@ -359,8 +360,11 @@ namespace WinTune
             diag = "";
             try
             {
-                using (RegistryKey parent = OpenKey(hive, parentPath, true))
+                using (RegistryKey parent = OpenExisting(hive, parentPath))
+                {
+                    if (parent == null) return true; // 父键不存在=已删，不反建残留
                     parent.DeleteSubKeyTree(keyName, false);
+                }
                 if (SubKeyGone(hive, parentPath, keyName)) return true;
                 diag = "first delete no-op";
             }
@@ -372,8 +376,8 @@ namespace WinTune
                 string ownErr = OwnTree(baseKey, FullPath(hive, parentPath + "\\" + keyName), 0);
                 string ownParentErr = OwnTree(baseKey, FullPath(hive, parentPath), 8);
                 diag += " own=" + (ownErr ?? "ok") + " parent=" + (ownParentErr ?? "ok");
-                using (RegistryKey parent = OpenKey(hive, parentPath, true))
-                    parent.DeleteSubKeyTree(keyName, false);
+                using (RegistryKey parent = OpenExisting(hive, parentPath))
+                    if (parent != null) parent.DeleteSubKeyTree(keyName, false);
             }
             catch (Exception ex) { diag += " second=" + ex.GetType().Name + ": " + ex.Message; }
             return SubKeyGone(hive, parentPath, keyName);
@@ -402,11 +406,16 @@ namespace WinTune
                 + "if($d -lt 8){foreach($x in $subs){OwnRec $h ($r+'\\'+$x) ($d+1)}}}catch{}}\n");
             foreach (string[] t in targets)
             {
-                string full = (t[0] == "HKLM" ? "Registry::HKEY_LOCAL_MACHINE\\"
-                    : "Registry::HKEY_CURRENT_USER\\") + t[1] + "\\" + t[2];
+                // SYSTEM 下 HKCU 是 SYSTEM 的 profile，必须拼桌面用户 SID
+                string userSid = Sys != null && !string.IsNullOrEmpty(Sys.UserSid)
+                    ? Sys.UserSid : "";
+                string full = t[0] == "HKLM"
+                    ? "Registry::HKEY_LOCAL_MACHINE\\" + t[1] + "\\" + t[2]
+                    : "Registry::HKEY_USERS\\" + userSid + "\\" + t[1] + "\\" + t[2];
                 sb.Append("OwnRec ([Microsoft.Win32.Registry]::")
-                  .Append(t[0] == "HKLM" ? "LocalMachine" : "CurrentUser")
-                  .Append(") '").Append((t[1] + "\\" + t[2]).Replace("'", "''")).Append("' 0\n");
+                  .Append(t[0] == "HKLM" ? "LocalMachine" : "Users")
+                  .Append(") '").Append(((t[0] == "HKLM" ? "" : userSid + "\\")
+                      + t[1] + "\\" + t[2]).Replace("'", "''")).Append("' 0\n");
                 sb.Append("Remove-Item -LiteralPath '")
                   .Append(full.Replace("'", "''"))
                   .Append("' -Recurse -Force -ea SilentlyContinue\n");
@@ -439,36 +448,33 @@ namespace WinTune
             catch (Exception ex) { diag += " " + ex.GetType().Name + ": " + ex.Message; }
             try { File.Delete(sp); File.Delete(rp); } catch { }
             Logger.Log("SYSTEM 批量删除 " + targets.Count + " 项 " + diag);
-            lastDeleteDiag = diag;
             return diag;
         }
-        public static void DeleteSubKeyTreeForce(string hive, string parentPath, string keyName)
-        {
-            string diag;
-            if (TryDeleteSubKeyTreeForce(hive, parentPath, keyName, out diag)) return;
-            string sysDiag = DeleteSubKeyTreesViaSystem(new List<string[]> {
-                new string[] { hive, parentPath, keyName } });
-            if (!SubKeyGone(hive, parentPath, keyName))
-                throw new Exception("删后仍存在 " + diag + " " + sysDiag);
-        }
-
         public static void DeleteValueForce(string hive, string parentPath, string valueName)
         {
             try
             {
-                using (RegistryKey parent = OpenKey(hive, parentPath, true))
+                using (RegistryKey parent = OpenExisting(hive, parentPath))
+                {
+                    if (parent == null) return;
                     parent.DeleteValue(valueName, false);
+                }
             }
             catch
             {
                 EnableTakeOwnership();
                 RegistryKey baseKey = BaseKey(hive);
                 OwnTree(baseKey, FullPath(hive, parentPath), 0);
-                using (RegistryKey parent = OpenKey(hive, parentPath, true))
-                    parent.DeleteValue(valueName, false);
+                using (RegistryKey parent = OpenExisting(hive, parentPath))
+                    if (parent != null) parent.DeleteValue(valueName, false);
             }
         }
 
+        // 只打开已存在的键（可写），不存在返回 null；删除路径专用
+        public static RegistryKey OpenExisting(string hive, string path)
+        {
+            return BaseKey(hive).OpenSubKey(FullPath(hive, path), true);
+        }
         public static RegistryKey OpenKey(string hive, string path, bool writable)
         {
             RegistryKey baseKey = BaseKey(hive);
@@ -652,7 +658,6 @@ namespace WinTune
             if (t.Os == OsScope.Win11 && !Sys.IsWin11) { reason = "仅 Windows 11"; return false; }
             if (t.MinBuild > 0 && Sys.Build < t.MinBuild) { reason = "需内部版本 " + t.MinBuild + "+"; return false; }
             if (t.MaxBuild > 0 && Sys.Build > t.MaxBuild) { reason = "内部版本过高"; return false; }
-            if (t.LaptopOnly && Sys.MachineKnown && !Sys.IsLaptop) { reason = "仅笔记本"; return false; }
             if (t.DesktopOnly && Sys.MachineKnown && Sys.IsLaptop) { reason = "仅台式机"; return false; }
             return true;
         }
@@ -698,8 +703,7 @@ namespace WinTune
                     if (e.CleanupOnly) { /* residue absent: neutral */ }
                     else if (e.Optimized == null && e.Default != null) opt++;
                     else if (e.AbsentOptimized) opt++;
-                    else if (sameOptDef) def++; // 缺失未必=该值（如服务 Start 缺失=手动），不算到位；缺失即优化的条目标了 AbsentOptimized 走上一分支
-                    else def++;
+                    else def++; // 缺失未必=优化值，不算到位
                     continue;
                 }
                 if (Eq(cur, e.Optimized, e.Kind))
@@ -904,7 +908,7 @@ namespace WinTune
                         if (exists) throw new Exception("回读仍存在（应已删除）");
                     }
                     else if (!exists
-                        || !string.Equals(nowValue, r.Original, StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(nowValue, r.Original, StringComparison.Ordinal)
                         || !string.Equals(nowKind, r.Kind, StringComparison.OrdinalIgnoreCase))
                         throw new Exception("回读不一致（当前 "
                             + (exists ? nowValue + "/" + nowKind : "<不存在>")
@@ -936,7 +940,9 @@ namespace WinTune
         {
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("{");
-            sb.AppendLine("  \"name\": \"" + name.Replace("\"", "'") + "\",");
+            string escName = (name ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"")
+                .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
+            sb.AppendLine("  \"name\": \"" + escName + "\",");
             sb.AppendLine("  \"tool\": \"WinTune\", \"version\": 1,");
             sb.Append("  \"items\": [");
             for (int i = 0; i < ids.Count; i++)
@@ -1028,9 +1034,12 @@ namespace WinTune
             {
                 string v = S(d, "Name");
                 long cores = L(d, "NumberOfCores"), threads = L(d, "NumberOfLogicalProcessors"), mhz = L(d, "MaxClockSpeed");
-                if (cores > 0) v += "（" + cores + " 核 / " + threads + " 线程";
-                if (mhz > 0) v += "，" + (mhz / 1000.0).ToString("0.00") + " GHz";
-                if (cores > 0) v += "）";
+                List<string> cpuParts = new List<string>();
+                if (cores > 0) cpuParts.Add(cores + " 核");
+                if (threads > 0) cpuParts.Add(threads + " 线程");
+                if (mhz > 0) cpuParts.Add((mhz / 1000.0).ToString("0.00") + " GHz");
+                if (cpuParts.Count > 0)
+                    v += "（" + string.Join(" / ", cpuParts.ToArray()) + "）";
                 add("处理器 CPU", v);
             }
             long memTotal = 0; int memCount = 0; long memSpeed = 0;
@@ -1057,11 +1066,24 @@ namespace WinTune
                 if (m.Length > 0) add("主板", m);
             }
             foreach (Dictionary<string, object> d in Query("SELECT SMBIOSBIOSVersion, ReleaseDate FROM Win32_BIOS"))
-                add("BIOS", S(d, "SMBIOSBIOSVersion") + "（" + WmiDate(S(d, "ReleaseDate")) + "）");
+            {
+                string bios = S(d, "SMBIOSBIOSVersion"), biosDate = WmiDate(S(d, "ReleaseDate"));
+                if (bios.Length > 0) add("BIOS", bios + (biosDate.Length > 0 ? "（" + biosDate + "）" : ""));
+            }
             foreach (Dictionary<string, object> d in Query("SELECT Model, Size, InterfaceType FROM Win32_DiskDrive"))
-                add("硬盘", S(d, "Model") + "（" + GB(L(d, "Size")) + "，" + S(d, "InterfaceType") + "）");
+            {
+                string model = S(d, "Model"); if (model.Length == 0) continue;
+                List<string> dp = new List<string>();
+                if (L(d, "Size") > 0) dp.Add(GB(L(d, "Size")));
+                if (S(d, "InterfaceType").Length > 0) dp.Add(S(d, "InterfaceType"));
+                add("硬盘", model + (dp.Count > 0 ? "（" + string.Join("，", dp.ToArray()) + "）" : ""));
+            }
             foreach (Dictionary<string, object> d in Query("SELECT DeviceID, Size, FreeSpace, FileSystem FROM Win32_LogicalDisk WHERE DriveType=3"))
-                add("分区 " + S(d, "DeviceID"), "共 " + GB(L(d, "Size")) + "，可用 " + GB(L(d, "FreeSpace")) + "（" + S(d, "FileSystem") + "）");
+            {
+                if (S(d, "DeviceID").Length == 0 || L(d, "Size") <= 0) continue;
+                add("分区 " + S(d, "DeviceID"), "共 " + GB(L(d, "Size")) + "，可用 " + GB(L(d, "FreeSpace"))
+                    + (S(d, "FileSystem").Length > 0 ? "（" + S(d, "FileSystem") + "）" : ""));
+            }
             foreach (Dictionary<string, object> d in Query("SELECT Description, IPAddress, MACAddress FROM Win32_NetworkAdapterConfiguration WHERE IPEnabled=TRUE"))
             {
                 string ip = "";
@@ -1121,7 +1143,7 @@ namespace WinTune
 
         // runs via cmd.exe /c with UTF-8 console, returns exit code
         public static int Run(string command, out string output) { return Run(command, out output, 120); }
-        static bool IsDism(string command)
+        public static bool IsDism(string command)
         {
             return System.Text.RegularExpressions.Regex.IsMatch(command ?? "",
                 @"(^|[&|]\s*)dism(\.exe)?\b",
@@ -1140,7 +1162,15 @@ namespace WinTune
                     @"^\s*powershell(?:\.exe)?(?:\s+(?<flags>.*?))?\s+-Command\s+""(?<script>.*)""\s*$",
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase
                     | System.Text.RegularExpressions.RegexOptions.Singleline);
-            if (!m.Success) return command;
+            if (!m.Success)
+            {
+                // 超 cmd 上限又拆不了：原样执行只会报「命令行太长」
+                // 甚至截断后误执行，fail-closed 直接报错不执行。
+                if (command.Length > 8000)
+                    throw new InvalidOperationException(
+                        "命令过长（" + command.Length + " 字符）且无法改走临时脚本，已中止未执行");
+                return command;
+            }
             string flags = m.Groups["flags"].Value.Trim();
             string script = m.Groups["script"].Value;
             if (script.Trim().Length == 0) return command;
@@ -1166,9 +1196,10 @@ namespace WinTune
             }
             catch (Exception ex)
             {
-                Logger.Log("写临时脚本失败，仍按原命令执行: " + ex.Message);
-                tempScript = null;
-                return command;
+                // 写不出临时脚本还按原长命令执行必被 cmd 截断/拒绝，
+                // 清理类命令截断更危险：中止未执行，如实报错。
+                throw new InvalidOperationException(
+                    "命令过长改走临时脚本失败，已中止未执行: " + ex.Message);
             }
         }
 
@@ -1273,13 +1304,13 @@ namespace WinTune
         static bool IsScStart(string command)
         {
             return System.Text.RegularExpressions.Regex.IsMatch(command ?? "",
-                @"(^|[&|]\s*)sc(\.exe)?\s+start\b",
+                @"^\s*sc(\.exe)?\s+start\s+[^&|;]+$",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
         static bool IsScStop(string command)
         {
             return System.Text.RegularExpressions.Regex.IsMatch(command ?? "",
-                @"(^|[&|]\s*)sc(\.exe)?\s+stop\b",
+                @"^\s*sc(\.exe)?\s+stop\s+[^&|;]+$",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
 
@@ -1357,10 +1388,21 @@ namespace WinTune
             // conclusion at end
             sb.AppendLine();
             sb.AppendLine("=== 诊断结论 ===");
-            if (profileOut.IndexOf("Public") >= 0)
+            int pubCount = 0, privCount = 0;
+            foreach (string pl in profileOut.Split('\n'))
+            {
+                if (pl.IndexOf("NetworkCategory") < 0) continue;
+                if (pl.IndexOf("Public") >= 0) pubCount++;
+                else if (pl.IndexOf("Private") >= 0) privCount++;
+            }
+            if (pubCount > 0 && privCount == 0)
                 sb.AppendLine("✗ 当前网络是【公用】：发现与共享会被关闭，这是最常见原因。点「一键修复」改为专用网络。");
-            else if (profileOut.IndexOf("Private") >= 0)
+            else if (privCount > 0 && pubCount == 0)
                 sb.AppendLine("✓ 当前网络是【专用】，正常。");
+            else if (pubCount > 0)
+                sb.AppendLine("△ 网络类别混合（专用 " + privCount + " 个、公用 " + pubCount + " 个，含虚拟网卡/VPN 时正常）：共享走的那张网卡须为专用。");
+            else
+                sb.AppendLine("△ 网络类别读不到（未知），见上方配置文件输出。");
             if (stopped.Count > 0)
                 sb.AppendLine("△ 未运行的共享服务：" + string.Join(", ", stopped.ToArray()) + "（一键修复会设为自动并启动）");
             else
@@ -1373,25 +1415,6 @@ namespace WinTune
                 if (s.Length > 4 && s[1] == ' ' && s.IndexOf(":\\") > 0 && s.IndexOf("$") < 0)
                     sb.AppendLine("△ 整盘共享：" + s + "（切专用网络后局域网可访问，确认共享权限）");
             }
-            return sb.ToString();
-        }
-
-        static string FilterFw(string output)
-        {
-            StringBuilder sb = new StringBuilder();
-            int shown = 0;
-            foreach (string line in output.Split('\n'))
-            {
-                string s = line.Trim();
-                if (s.IndexOf("规则名称") >= 0 || s.IndexOf("Rule Name") >= 0
-                    || s.IndexOf("已启用") >= 0 || s.IndexOf("Enabled") >= 0
-                    || s.IndexOf("配置文件") >= 0 || s.IndexOf("Profiles") >= 0)
-                {
-                    sb.AppendLine(s);
-                    if (++shown >= 12) break;
-                }
-            }
-            if (shown == 0) sb.AppendLine(output.Length > 400 ? output.Substring(0, 400) : output);
             return sb.ToString();
         }
 
@@ -1795,12 +1818,6 @@ namespace WinTune
                 "https://lon.speedtest.clouvider.net/backend/empty.php"),
         };
 
-        // 兼容旧调用：自动就近 + 单线。
-        public static string SpeedTest()
-        {
-            return SpeedTest(0, 1);
-        }
-
         // 外网测速：可选节点（地区）+ 单线/多线（1/4/8 线程）。
         // 每方向限时 10 秒采样（跳过首秒爬升），另设总流量上限，
         // 千兆宽带一次约耗几百 MB 流量。
@@ -1990,7 +2007,7 @@ namespace WinTune
         // 并行传输采样：workers 在 deadline 前持续传输，主线程在第 1 秒
         // 记基线，速率 = (总量-基线)/(总时长-1)，避开 TCP 爬升段；
         // 传输提前结束（流量上限）且总时长不足 2 秒时用全程平均。
-        static string RunTransfer(int threads, int seconds, long capBytes,
+        static string RunTransfer(int threads, int seconds,
             Action<TransferCounter, DateTime> worker,
             out double mbps, out string detail)
         {
@@ -2010,7 +2027,14 @@ namespace WinTune
                 pool[i].Start();
             }
             long baseBytes = 0; double baseSec = 0;
-            System.Threading.Thread.Sleep(1000);
+            while (sw.Elapsed.TotalSeconds < 1)
+            {
+                bool alive0 = false;
+                foreach (System.Threading.Thread t in pool)
+                    if (t.IsAlive) alive0 = true;
+                if (!alive0) break;
+                System.Threading.Thread.Sleep(20);
+            }
             bool anyAlive = false;
             foreach (System.Threading.Thread t in pool)
                 if (t.IsAlive) anyAlive = true;
@@ -2019,8 +2043,13 @@ namespace WinTune
                 baseBytes = System.Threading.Interlocked.Read(ref counter.Bytes);
                 baseSec = sw.Elapsed.TotalSeconds;
             }
+            DateTime joinDeadline = DateTime.Now.AddSeconds(seconds + 20);
             foreach (System.Threading.Thread t in pool)
-                t.Join((seconds + 20) * 1000);
+            {
+                int remain = (int)(joinDeadline - DateTime.Now).TotalMilliseconds;
+                if (remain <= 0 || !t.Join(remain))
+                    counter.AddError("传输线程超时未结束，结果可能不完整");
+            }
             sw.Stop();
             long total = System.Threading.Interlocked.Read(ref counter.Bytes);
             double elapsed = sw.Elapsed.TotalSeconds;
@@ -2044,7 +2073,7 @@ namespace WinTune
             if (ServicePointManager.DefaultConnectionLimit < threads + 2)
                 ServicePointManager.DefaultConnectionLimit = threads + 2;
             long cap = 500L * 1024 * 1024;
-            return RunTransfer(threads, 10, cap, delegate(TransferCounter counter, DateTime deadline)
+            return RunTransfer(threads, 10, delegate(TransferCounter counter, DateTime deadline)
             {
                 byte[] buf = new byte[65536];
                 while (DateTime.Now < deadline
@@ -2091,7 +2120,7 @@ namespace WinTune
             long cap = 250L * 1024 * 1024;
             byte[] payload = new byte[256 * 1024];
             new Random(12345).NextBytes(payload); // 不可压缩，避免中间压缩虚高
-            return RunTransfer(threads, 10, cap, delegate(TransferCounter counter, DateTime deadline)
+            return RunTransfer(threads, 10, delegate(TransferCounter counter, DateTime deadline)
             {
                 while (DateTime.Now < deadline
                     && System.Threading.Interlocked.Read(ref counter.Bytes) < cap)
@@ -2312,10 +2341,9 @@ namespace WinTune
         static string LanTransfer(string host, int port, byte mode, int threads,
             out double mbps, out string detail)
         {
-            long cap = 4L * 1024 * 1024 * 1024;
             byte[] payload = new byte[256 * 1024];
             new Random(54321).NextBytes(payload);
-            return RunTransfer(threads, 8, cap,
+            return RunTransfer(threads, 8,
                 delegate(TransferCounter counter, DateTime deadline)
             {
                 using (TcpClient client = new TcpClient())
@@ -2366,8 +2394,9 @@ namespace WinTune
         static System.Threading.Thread acceptThread;
         static System.Threading.Timer autoStop;
         static int clients;
+        static readonly object Gate = new object();
+        static readonly List<TcpClient> Active = new List<TcpClient>();
         public static string LastClient = "";
-        public static long TotalBytes;
 
         public static bool IsRunning { get { return listener != null; } }
 
@@ -2381,28 +2410,37 @@ namespace WinTune
 
         public static string Start()
         {
-            if (IsRunning) return StatusText();
-            try
+            lock (Gate)
             {
-                listener = new TcpListener(IPAddress.Any, NetDiag.LanServerPort);
-                listener.Start();
+                if (IsRunning) return StatusText();
+                TcpListener l = new TcpListener(IPAddress.Any, NetDiag.LanServerPort);
+                try { l.Start(); }
+                catch (Exception ex)
+                {
+                    return "开启失败：" + ex.Message
+                        + "（端口可能被占用，或防火墙拦截）";
+                }
+                listener = l;
+                acceptThread = new System.Threading.Thread(AcceptLoop);
+                acceptThread.IsBackground = true;
+                acceptThread.Start();
+                // 自动关只关自己这一代 listener，不误杀手动重开的新服务
+                TcpListener mine = l;
+                autoStop = new System.Threading.Timer(delegate
+                {
+                    lock (Gate) { if (listener == mine) StopLocked(); }
+                }, null, 30 * 60 * 1000, System.Threading.Timeout.Infinite);
+                Logger.Log("内网测速服务端已开启，端口 " + NetDiag.LanServerPort);
+                return StatusText() + "。另一台电脑填本机 IP 测速；首次开启请在防火墙提示里允许。";
             }
-            catch (Exception ex)
-            {
-                listener = null;
-                return "开启失败：" + ex.Message
-                    + "（端口可能被占用，或防火墙拦截）";
-            }
-            acceptThread = new System.Threading.Thread(AcceptLoop);
-            acceptThread.IsBackground = true;
-            acceptThread.Start();
-            autoStop = new System.Threading.Timer(delegate { Stop(); },
-                null, 30 * 60 * 1000, System.Threading.Timeout.Infinite);
-            Logger.Log("内网测速服务端已开启，端口 " + NetDiag.LanServerPort);
-            return StatusText() + "。另一台电脑填本机 IP 测速；首次开启请在防火墙提示里允许。";
         }
 
         public static string Stop()
+        {
+            lock (Gate) { StopLocked(); }
+            return StatusText();
+        }
+        static void StopLocked()
         {
             TcpListener l = listener;
             listener = null;
@@ -2410,9 +2448,12 @@ namespace WinTune
             if (l != null)
             {
                 try { l.Stop(); } catch { }
+                // 断现有连接：只停 listener 时 D 模式还会继续发满 20 秒
+                TcpClient[] act;
+                lock (Active) { act = Active.ToArray(); Active.Clear(); }
+                foreach (TcpClient c in act) try { c.Close(); } catch { }
                 Logger.Log("内网测速服务端已关闭");
             }
-            return StatusText();
         }
 
         static void AcceptLoop()
@@ -2429,6 +2470,7 @@ namespace WinTune
                     try { client.Close(); } catch { }
                     continue;
                 }
+                lock (Active) Active.Add(client);
                 TcpClient accepted = client; // 闭包捕获副本，防下一轮 Accept 覆盖
                 System.Threading.Thread t = new System.Threading.Thread(
                     (System.Threading.ThreadStart)delegate { Handle(accepted); });
@@ -2476,12 +2518,12 @@ namespace WinTune
                     else return;
                     LastClient = remote + "（" + (mode == 'D' ? "下载" : "上传")
                         + " " + (bytes / 1048576) + " MB）";
-                    System.Threading.Interlocked.Add(ref TotalBytes, bytes);
                 }
             }
             catch { }
             finally
             {
+                lock (Active) Active.Remove(client);
                 System.Threading.Interlocked.Decrement(ref clients);
                 try { client.Close(); } catch { }
             }
@@ -2570,7 +2612,7 @@ namespace WinTune
                 case "net_autotuning": case "net_ecn": case "net_rss":
                 case "net_rsc_off": case "net_congestion": case "net_ipv6_off":
                 case "feature": case "firewall": case "fwgroup":
-                case "guest_off": case "lockout": case "bitlocker_decrypt":
+                case "guest_off": case "guest_on": case "lockout": case "bitlocker_decrypt":
                 case "defrag_schedule_off": case "trim_on":
                 case "lan_profile_private": case "svc_auto": case "svc_stop": case "svc_opt":
                 case "restore_point_off": case "homegroup_off": case "troubleshoot_svc_off":
@@ -2644,7 +2686,8 @@ namespace WinTune
                 case "feature": return FeatureState(p[1], p[2] == "on");
                 case "firewall": return FirewallState(p[1] == "on");
                 case "fwgroup": return FwGroupState(p[1]);
-                case "guest_off": return GuestState();
+                case "guest_off": return GuestState(false);
+                case "guest_on": return GuestState(true);
                 case "lockout": return LockoutState();
                 case "bitlocker_decrypt": return BitlockerState();
                 case "boot_autochk_off":
@@ -2741,9 +2784,16 @@ namespace WinTune
             string output = Cached(key, 30, delegate
             { return RunOut("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + script + "\"", 30); });
             if (string.IsNullOrEmpty(output)) return null;
-            if (output.IndexOf("STATE=opt") >= 0) return "已优化";
-            if (output.IndexOf("STATE=def") >= 0) return "默认";
-            if (output.IndexOf("STATE=custom") >= 0) return "自定义";
+            // 按行锚定且只认唯一 STATE 行：PS 报错回显脚本行时
+            // 脚本字面量 'STATE=opt' 不能被误判已优化。
+            System.Text.RegularExpressions.MatchCollection ms =
+                System.Text.RegularExpressions.Regex.Matches(output,
+                    @"(?m)^STATE=(opt|def|custom|unknown)\s*$");
+            if (ms.Count != 1) return null;
+            string v = ms[0].Groups[1].Value;
+            if (v == "opt") return "已优化";
+            if (v == "def") return "默认";
+            if (v == "custom") return "自定义";
             return null;
         }
         static string MpProbeScript(string kind)
@@ -2783,7 +2833,9 @@ namespace WinTune
             string profiles = kind == "background"
                 ? "@(Join-Path $ud 'Local State')"
                 : "@(Get-ChildItem -LiteralPath $ud -Directory -ErrorAction SilentlyContinue | Where-Object {$_.Name -eq 'Default' -or $_.Name -like 'Profile*'} | ForEach-Object { Join-Path $_.FullName 'Preferences' } | Where-Object { Test-Path -LiteralPath $_ })";
-            return "try{ $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; "
+            string sid = Reg.Sys != null && !string.IsNullOrEmpty(Reg.Sys.UserSid)
+                ? Reg.Sys.UserSid : "";
+            return "try{ $sid='" + sid + "'; "
                 + "if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; "
                 + "$prof=(Get-ItemProperty -LiteralPath (\"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\\"+$sid) -ErrorAction Stop).ProfileImagePath; "
                 + "$ud=Join-Path $prof 'AppData\\Local\\Microsoft\\Edge\\User Data'; "
@@ -2853,8 +2905,8 @@ namespace WinTune
                 case "find_my_device": return "LocationSyncEnabled=" + Show(RegVal(@"SOFTWARE\Microsoft\MdmCommon\SettingValues", "LocationSyncEnabled")) + "（不存在=1 开启），AllowFindMyDevice 策略残留=" + Show(RegVal(@"SOFTWARE\Policies\Microsoft\FindMyDevice", "AllowFindMyDevice")) + "（存在即触发组织管理提示，优化时删除）";
                 case "org_policy": return OrgDetail("残留组策略值 ", "policy", "个（空骨架键不计）");
                 case "org_edge": return OrgDetail("残留 Edge 策略值 ", "edge", "个（空骨架键不计）");
-                case "org_mdm": return OrgDetail("残留 MDM 有效登记/策略 ", "mdm", "处（系统骨架/默认值不计）");
-                case "org_gpo": return OrgDetail("Registry.pol 文件 ", "gpo", "个");
+                case "org_mdm": return OrgDetail("残留 MDM 登记/策略/任务 ", "mdm", "处（系统骨架/默认值不计）");
+                case "org_gpo": return OrgDetail("组策略残留文件 ", "gpo", "个（Registry.pol/Preferences/Scripts）");
                 case "restore_point_off": return RestorePointDetail();
                 case "homegroup_off": return "家庭组服务状态 = " + Show(ServicesStartState(
                     new string[] { "HomeGroupListener", "HomeGroupProvider" }, 4))
@@ -3024,7 +3076,7 @@ namespace WinTune
                 }
             }
             finally { foreach (RegistryKey k in ifs) k.Close(); }
-            int disabled = 0, dhcp = 0, enabled = 0, total = 0;
+            int disabled = 0, dhcp = 0, enabled = 0, other = 0, total = 0;
             using (RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,
                 Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Registry32))
             using (RegistryKey root = baseKey.OpenSubKey(
@@ -3048,11 +3100,13 @@ namespace WinTune
                         total++;
                         if (v == 2) disabled++;
                         else if (v == 1) enabled++;
-                        else dhcp++; // 0 或缺失 = DHCP 默认
+                        else if (v == null || v == 0) dhcp++;
+                        else other++; // 非 0/1/2/缺失 = 未知值，自定义
                     }
                 }
             }
             if (total == 0) return null;
+            if (other > 0) return "自定义";
             if (disabled == total) return "已优化";
             if (disabled == 0 && enabled == 0) return "默认";
             if (disabled == 0) return "默认"; // 全部显式启用：未优化
@@ -3122,6 +3176,7 @@ namespace WinTune
 
         static string DnsState(string preset)
         {
+            if (preset != "ali" && preset != "114") return null;
             string[] target = preset == "ali"
                 ? new string[] { "223.5.5.5", "223.6.6.6" }
                 : new string[] { "114.114.114.114", "114.114.115.115" };
@@ -3179,8 +3234,12 @@ namespace WinTune
                     foreach (ManagementObject mo in searcher.Get())
                     {
                         int state = Convert.ToInt32(mo["InstallState"]);
-                        // 1=Enabled 2=Disabled 3=Absent
-                        return state == 1 ? "enabled" : (state == 2 ? "disabled" : "absent");
+                        // 1=Enabled 2=Disabled 3=Absent；4=Unknown/pending
+                        // 等一律未知，不能当 absent 假报已关闭。
+                        if (state == 1) return "enabled";
+                        if (state == 2) return "disabled";
+                        if (state == 3) return "absent";
+                        return null;
                     }
                 }
                 return null;
@@ -3415,7 +3474,7 @@ namespace WinTune
             return fg == 1 ? "已优化" : "默认";
         }
 
-        static string GuestState()
+        static string GuestState(bool wantEnabled)
         {
             string v = Cached("guest", 30, delegate
             {
@@ -3432,7 +3491,8 @@ namespace WinTune
                 return null;
             });
             if (v == null) return null;
-            return v == "disabled" ? "已优化" : "默认";
+            bool enabled = v == "enabled";
+            return enabled == wantEnabled ? "已优化" : "默认";
         }
         static string LockoutState()
         {
@@ -3517,7 +3577,10 @@ namespace WinTune
             string exe2 = Path.Combine(Environment.GetFolderPath(
                 Environment.SpecialFolder.ProgramFiles), @"Microsoft OneDrive\OneDrive.exe");
             bool installed = File.Exists(exe1) || File.Exists(exe2);
-            if (policy == "1" && !installed) return "已优化";
+            // 优化命令删除 DisableFileSyncNGSC 策略键、不写策略：
+            // 已优化 = 未安装且无策略残留（旧探针要求 policy==1，
+            // 卸载成功后恒自定义、回读必失败）。
+            if (!installed && policy != "1") return "已优化";
             if (policy != "1" && installed) return "默认";
             return "自定义";
         }
@@ -3778,14 +3841,6 @@ namespace WinTune
     }
 
     // ===== Core 服务层：UI 不直接执行系统修改，统一经此 =====
-    public interface ITuneOperation
-    {
-        string Detect(TuneItem t);
-        void Apply(TuneItem t, bool restoreToDefault);
-        bool Verify(TuneItem t, bool restoreToDefault, out string detail);
-        int Rollback(TuneItem t, List<BackupRecord> records); // 返回失败数
-    }
-
     public static class TuneService
     {
         // 执行前统一检查：系统版本/权限/策略接管/依赖，返回问题清单（空=通过）
@@ -3813,8 +3868,6 @@ namespace WinTune
             if (t.Irreversible) issues.Add("不可逆操作：无可靠恢复方式，执行后不能回滚");
             return issues;
         }
-
-        public static string Detect(TuneItem t) { return Reg.State(t); }
 
         // DISM 3010 = 成功待重启：功能状态要重启后才变，Verify 跳过
         // 回读（否则探针读到旧状态判失败并跑逆命令回滚刚装的功能）。
@@ -4101,13 +4154,17 @@ namespace WinTune
                     snap.ExactRestore = LanProfileRestoreCommand();
                 else if (probe.StartsWith("firewall:"))
                     snap.ExactRestore = FirewallRestoreCommand();
-                else if (probe.StartsWith("net_"))
+                else if (probe.StartsWith("net_autotuning") || probe.StartsWith("net_ecn")
+                    || probe.StartsWith("net_rss") || probe.StartsWith("net_rsc_off")
+                    || probe.StartsWith("net_congestion"))
                     snap.ExactRestore = NetshRestoreCommand(probe);
-                else if (probe == "guest_off")
+                else if (probe == "guest_off" || probe == "guest_on")
                     snap.ExactRestore = snap.ProbeState == "默认"
-                        ? "net.exe user guest /active:yes"
+                        ? (probe == "guest_off" ? "net.exe user guest /active:yes"
+                            : "net.exe user guest /active:no")
                         : (snap.ProbeState == "已优化"
-                            ? "net.exe user guest /active:no" : null);
+                            ? (probe == "guest_off" ? "net.exe user guest /active:no"
+                                : "net.exe user guest /active:yes") : null);
                 else if (probe == "lockout")
                     snap.ExactRestore = LockoutRestoreCommand();
             }
@@ -4123,7 +4180,7 @@ namespace WinTune
             CmdState.Invalidate();
             if (!string.IsNullOrEmpty(output))
                 Logger.Log("命令输出 [" + t.Name + "] " + output.Replace("\r", " ").Replace("\n", " | "));
-            if (code == 3010 && cmd.IndexOf("dism", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (code == 3010 && Runner.IsDism(cmd))
             {
                 DismRebootItems.Add(t.Id);
                 Logger.Log("DISM 成功，需重启生效 [" + t.Name + "]");
@@ -4238,18 +4295,49 @@ namespace WinTune
                 // OneDrive 还原只解除禁止安装策略、不自动装回：
                 // 回读「自定义」（策略已删、程序未装）是预期部分
                 // 还原，旧逻辑判失败回滚。
-                if (t.Id == "sys_remove_onedrive" && probed != "已优化")
-                { detail = "已解除禁止安装策略（OneDrive 未自动装回，需手动重装）" + suffix; return true; }
+                if (t.Id == "sys_remove_onedrive")
+                {
+                    // 只认禁止策略值确实已删；policy=1 且程序在的
+                    // 「自定义」是还原没生效，不能放行。
+                    string pol = CmdState.RegVal(
+                        @"SOFTWARE\Policies\Microsoft\Windows\OneDrive",
+                        "DisableFileSyncNGSC");
+                    if (pol == null)
+                    { detail = "已解除禁止安装策略（OneDrive 未自动装回，需手动重装）" + suffix; return true; }
+                    detail = "禁止安装策略 DisableFileSyncNGSC 仍存在（=" + pol + "），还原未生效" + suffix;
+                    return false;
+                }
                 // 豁免只接受回读为「默认」或「已优化」（上述预期内
                 // 状态）；回读「自定义」说明只改了一半/没改到位，
                 // 旧逻辑无条件豁免，DNS/拥塞/服务还原失败也报通过。
-                if (probed == "默认"
-                    || (probed == "已优化" && (sameCmd
-                        || t.StateProbe.StartsWith("svc_auto:")
-                        || t.StateProbe.StartsWith("svc_stop:")
-                        || t.StateProbe.StartsWith("net_congestion")
-                        || t.StateProbe.StartsWith("dns:"))))
+                if (probed == "默认")
                 { detail = "回读校验通过" + suffix; return true; }
+                if (probed == "已优化" && t.StateProbe.StartsWith("svc_stop:"))
+                {
+                    // 服务停着可能是空闲自停，但启动类型必须已恢复
+                    // （非禁用），否则还原命令根本没生效。
+                    string svcName = t.StateProbe.Split(':')[1];
+                    string startVal = CmdState.RegVal(
+                        @"SYSTEM\CurrentControlSet\Services\" + svcName, "Start");
+                    if (startVal != null && startVal.Trim() == "4")
+                    {
+                        detail = "服务 " + svcName + " 启动类型仍为禁用（Start=4），还原未生效" + suffix;
+                        return false;
+                    }
+                    detail = "回读校验通过（服务已停但启动类型已恢复）" + suffix;
+                    return true;
+                }
+                if (probed == "已优化" && (sameCmd
+                        || t.StateProbe.StartsWith("svc_auto:")
+                        || t.StateProbe.StartsWith("net_congestion")
+                        || t.StateProbe.StartsWith("dns:")))
+                {
+                    detail = (t.StateProbe.StartsWith("dns:")
+                            || t.StateProbe.StartsWith("net_congestion"))
+                        ? "回读为已优化（系统默认/DHCP 与优化值相同，无法区分已还原与未生效）" + suffix
+                        : "回读校验通过" + suffix;
+                    return true;
+                }
                 detail = "回读状态为「" + probed + "」，与预期不符" + suffix;
                 return false;
             }
@@ -4344,8 +4432,7 @@ namespace WinTune
                         int code = Runner.Run(restoreCmd, out output,
                             t.CommandTimeout > 0 ? t.CommandTimeout : 120);
                         CmdState.Invalidate();
-                        bool dismOk = code == 3010 && restoreCmd.IndexOf("dism",
-                            StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool dismOk = code == 3010 && Runner.IsDism(restoreCmd);
                         if (code != 0 && !dismOk)
                             throw new Exception("快照恢复命令退出码 " + code
                                 + " " + output);
@@ -4360,16 +4447,6 @@ namespace WinTune
                             : "命令状态已由「" + snap.ProbeState + "」变为「"
                                 + (current ?? "未知") + "」且无精确快照/逆命令可恢复");
                     }
-                    // 回读与快照比对（DISM 待重启除外）
-                    if (snap.ProbeState != null
-                        && !DismRebootItems.Contains(t.Id))
-                    {
-                        string after = null;
-                        try { after = CmdState.State(t); } catch { }
-                        if (after != snap.ProbeState)
-                            throw new Exception("回滚后状态「" + (after ?? "未知")
-                                + "」与快照「" + snap.ProbeState + "」不一致");
-                    }
                 }
                 catch (Exception ex)
                 {
@@ -4380,6 +4457,20 @@ namespace WinTune
             List<BackupRecord> mine = new List<BackupRecord>();
             foreach (BackupRecord r in records) if (r.ItemId == t.Id) mine.Add(r);
             fail += Backup.Restore(mine);
+            // 注册表也恢复后再回读与快照比对（混合项探针含注册表状态，
+            // 先读会误判；DISM 待重启除外）
+            if (snap != null && snap.HasCommand && snap.ProbeState != null
+                && !DismRebootItems.Contains(t.Id))
+            {
+                string after = null;
+                try { after = CmdState.State(t); } catch { }
+                if (after != snap.ProbeState)
+                {
+                    fail++;
+                    Logger.Log("回滚后状态「" + (after ?? "未知")
+                        + "」与快照「" + snap.ProbeState + "」不一致 " + t.Name);
+                }
+            }
             if (fail == 0) Snapshots.Remove(t.Id);
             return fail;
         }
