@@ -177,7 +177,7 @@ namespace WinTune
                 "sys_no_shortcut_suffix", "sys_no_shortcut_arrow", "exp_ext", "sys_no_search_index",
                 "sys_no_troubleshoot_svc", "sys_sysmain_delayed", "sys_no_item_checkbox", "sys_cmd_context_menu", "sys_small_taskbar_icons", "sys_no_transparency", "sys_always_scrollbars", "sys_no_animation", "sys_open_maximized", "sys_notify_duration", "sys_ime_default_english", "sys_no_first_logon_anim", "sys_hide_task_view", "sys_hide_security_center_icon", "tb_hide_news", "tb_hide_widgets", "sys_no_reserved_storage", "sys_remove_onedrive", "sys_mergeide", "sys_no_crash_reboot", "sys_usb_power_off_remove", "sys_no_boot_autochk" };
             string[] secOnly = new string[] {
-                "svc_bitlocker_off", "sec_firewall_off", "sec_defender_off", "sec_wu_service_off", "sec_no_auto_driver" };
+                "svc_bitlocker_off", "sec_firewall_off", "sec_defender_off", "sec_wu_service_off", "sec_no_auto_driver", "sec_hide_all_notifications" };
             HashSet<string> sysOnlySet = new HashSet<string>(sysOnly);
             HashSet<string> secOnlySet = new HashSet<string>(secOnly);
             Dictionary<string, int> sysRank = new Dictionary<string, int>();

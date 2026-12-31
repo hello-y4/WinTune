@@ -829,6 +829,18 @@ namespace WinTune
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig")));
+            // 组策略「隐藏所有通知」对应普通键：安全中心通知镜像键
+            // （非 Policies）+ 通知发送方开关（设置>系统>通知同款），
+            // 不写 Policies 不触发组织提示；旧策略残留一并删除，
+            // 否则组策略页仍显示已启用、设置页提示组织管理。
+            L.Add(I(SECU, "sec_hide_all_notifications", "安全相关", "隐藏所有通知", "隐藏 Windows 安全中心全部通知（病毒/防火墙/账户保护等），保护本身仍运行，只是本地用户看不到通知。写普通配置键（安全中心通知键+通知发送方开关，设置>系统>通知同款）并删除旧策略残留，不触发组织管理提示。还原时恢复显示通知。", OP, A, IM, "",
+                D("HKLM", @"SOFTWARE\Microsoft\Windows Defender Security Center\Notifications", "DisableNotifications", 1, 0),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.Defender.SecurityCenter", "Enabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.SecurityAndMaintenance", "Enabled", 0, 1),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Notifications", "DisableNotifications"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Notifications", "DisableEnhancedNotifications"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows Defender Security Center\Notifications", "DisableNotifications"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows Defender Security Center\Notifications", "DisableEnhancedNotifications")));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
             // 顺序为策略键（含本地组策略文件）-> Edge -> MDM，完成后注销/重启生效。
             L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略组织", "删除 Policies 策略键（Microsoft 与其它厂商，含 WOW6432Node 与 CurrentVersion\\Policies 镜像）与本地组策略文件（Registry.pol 等），解除组织管理；已优化项自己写的策略值自动跳过保留。管理员删不掉的残留（如 Printers\\DriverRanking）自动攒批用 SYSTEM 计划任务兜底删除并回读验证，空骨架键算成功。受影响页：任务栏/开始菜单、搜索、应用（高级应用设置）、传递优化、查找我的设备、设备安装、Windows 更新、个性化、隐私等。不可逆，还原时不恢复。", CA, A, LO, ""),
