@@ -764,7 +764,8 @@ namespace WinTune
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", 0, 1),
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata", "PreventDeviceMetadataFromNetwork", 1, 0),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate"),
-                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork"))));
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig"))));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
             // 顺序为策略键 -> Edge -> MDM -> 本地组策略文件，完成后注销/重启生效。
             L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含开始菜单/更新策略）", "删除 HKLM/HKCU 的 Policies 策略键（Explorer、Personalization、CloudContent、WindowsUpdate、DataCollection、System、Defender、OneDrive 等，含 WOW6432Node），并删 CurrentVersion\\Policies\\Explorer/System 里的限制值（如 HideRecentlyAddedApps、NoStartMenuMFUprogramsList，保留 UAC 默认值）。WinTune 已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),

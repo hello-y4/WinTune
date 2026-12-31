@@ -47,6 +47,10 @@ namespace WinTune
             @"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
             @"SOFTWARE\Policies\Microsoft\Windows NT\Printers",
             @"SOFTWARE\Policies\Microsoft\Office",
+            @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching",
+            @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata",
+            @"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation",
+            @"SOFTWARE\Policies\Microsoft\Windows Defender Security Center",
         };
         // 仅 HKLM 的额外策略根（32 位视图）。WindowsSelfHost 是预览体验/Insider
         // 通道设置而非组织策略, 不清理; 检测时单列明示。
