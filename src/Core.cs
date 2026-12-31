@@ -2559,7 +2559,7 @@ namespace WinTune
                 case "guest_off": case "lockout": case "bitlocker_decrypt":
                 case "defrag_schedule_off": case "trim_on":
                 case "lan_profile_private": case "svc_auto": case "svc_stop": case "svc_opt":
-                case "restore_point_off": case "homegroup_off":
+                case "restore_point_off": case "homegroup_off": case "troubleshoot_svc_off":
                 case "org_policy": case "org_edge": case "org_mdm": case "org_gpo":
                     return true;
                 default:
@@ -2643,7 +2643,9 @@ namespace WinTune
                 case "restore_point_off": return RestorePointState();
                 case "homegroup_off":
                     return ServicesStartState(new string[] { "HomeGroupListener", "HomeGroupProvider" }, 4);
-                case "cmd_context_menu": return CmdContextMenuState();
+                case "troubleshoot_svc_off":
+                    return ServicesStartState(new string[] {
+                        "DPS", "WdiServiceHost", "WdiSystemHost" }, 4);
                 case "reserved_storage_off":
                     {
                         string v = Reg.Read(new RegEntry("HKLM",
@@ -3378,27 +3380,6 @@ namespace WinTune
                 + "，卷影副本=" + (shadows < 0 ? "读不到（未知）" : shadows + " 个")
                 + "（两者同时到位才算已优化，与清理命令同口径）";
         }
-        static string CmdContextMenuState()
-        {
-            string[] roots = new string[] { @"Directory\shell\cmd", @"Directory\Background\shell\cmd" };
-            int opt = 0, def = 0;
-            foreach (string root in roots)
-            {
-                using (RegistryKey k = Registry.ClassesRoot.OpenSubKey(root, false))
-                {
-                    if (k == null) { def++; continue; }
-                    bool hasExtended = false;
-                    foreach (string n in k.GetValueNames())
-                        if (string.Equals(n, "Extended", StringComparison.OrdinalIgnoreCase)) hasExtended = true;
-                    int? hide = DwordOf(k, "HideBasedOnVelocityId");
-                    if (!hasExtended && hide == 0) opt++;
-                    else if (hasExtended) def++;
-                }
-            }
-            if (opt == roots.Length) return "已优化";
-            if (def == roots.Length) return "默认";
-            return "自定义";
-        }
         static string OneDriveState()
         {
             string policy = Reg.Read(new RegEntry("HKLM",
@@ -3978,6 +3959,9 @@ namespace WinTune
                     || probe.StartsWith("svc_opt:"))
                     snap.ExactRestore = ServiceRestoreCommand(
                         new string[] { probe.Split(':')[1] });
+                else if (probe == "troubleshoot_svc_off")
+                    snap.ExactRestore = ServiceRestoreCommand(new string[] {
+                        "DPS", "WdiServiceHost", "WdiSystemHost" });
                 else if (probe == "homegroup_off")
                     snap.ExactRestore = ServiceRestoreCommand(new string[] {
                         "HomeGroupListener", "HomeGroupProvider" });

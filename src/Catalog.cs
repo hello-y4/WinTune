@@ -525,7 +525,7 @@ namespace WinTune
                 // 系统优化
                 { "sys_no_restore_point", "restore_point_off" },
                 { "sys_no_homegroup", "homegroup_off" },
-                { "sys_cmd_context_menu", "cmd_context_menu" },
+                { "sys_no_troubleshoot_svc", "troubleshoot_svc_off" },
                 { "sys_no_reserved_storage", "reserved_storage_off" },
                 { "sys_remove_onedrive", "onedrive_removed" },
                 { "power_no_hibernate", "hibernate_off" },

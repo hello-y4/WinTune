@@ -260,6 +260,77 @@ namespace WinTune
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
         }
 
+        // 服务启动类型经 SCM 改（sc config），不直写 Services\<svc>\Start：
+        // DPS/WdiServiceHost/WdiSystemHost 等诊断服务键 ACL 受保护，
+        // 管理员直写注册表被拒（xi 2026-12-31 日志失败回滚），
+        // sc config 走服务控制管理器可改。改后回读 Start，并按需
+        // 停/启等终态回读，任一失败 exit 1 如实报告。
+        // startType: 2 auto / 3 demand / 4 disabled；action: start/stop/none。
+        static string SvcOptCmd(string svc, int startType, string action)
+        {
+            string mode = startType == 2 ? "auto" : (startType == 4 ? "disabled" : "demand");
+            string ps = "$fail=@(); "
+                + "$s=Get-Service -Name '" + svc + "' -ErrorAction SilentlyContinue; "
+                + "if(-not $s){ Write-Output ('" + svc + " 服务不存在，无法确认'); exit 1 }; "
+                + "& sc.exe config " + svc + " start= " + mode + " | Out-Null; "
+                + "if($LASTEXITCODE -ne 0){ $fail+=('" + svc + " 改启动类型退出码 '+$LASTEXITCODE) }; "
+                + "$v=(Get-ItemProperty -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\" + svc
+                + "' -Name Start -ErrorAction SilentlyContinue).Start; "
+                + "if($v -ne " + startType + "){ $fail+=('" + svc + " Start 回读='+$v+' 应为 " + startType + "') }; ";
+            if (action == "stop")
+                ps += "try{ $s.Refresh(); if($s.Status -ne 'Stopped'){ "
+                    + "Stop-Service -Name '" + svc + "' -Force -ErrorAction Stop; "
+                    + "$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) }; $s.Refresh(); "
+                    + "Write-Output ('" + svc + " 状态='+$s.Status); "
+                    + "if($s.Status -ne 'Stopped'){ $fail+=('" + svc + " 回读未停止: '+$s.Status) } } "
+                    + "catch{ $fail+=('停 " + svc + ": '+$_.Exception.Message) }; ";
+            else if (action == "start")
+                ps += "try{ $s.Refresh(); if($s.Status -ne 'Running'){ "
+                    + "Start-Service -Name '" + svc + "' -ErrorAction Stop; "
+                    + "$s.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)) }; $s.Refresh(); "
+                    + "Write-Output ('" + svc + " 状态='+$s.Status); "
+                    + "if($s.Status -ne 'Running'){ $fail+=('" + svc + " 回读未运行: '+$s.Status) } } "
+                    + "catch{ $fail+=('启 " + svc + ": '+$_.Exception.Message) }; ";
+            ps += "if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0";
+            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
+        }
+
+        // 疑难解答三服务一并禁用/还原：逐个 sc config + 回读 Start，
+        // 禁用时逐个停等终态，还原时 DPS 改自动并启动、Wdi 两项
+        // 改手动。旧版直写三键 Start 全被 ACL 拒绝且回滚也失败。
+        static string TroubleshootSvcCmd(bool disable)
+        {
+            string specs = disable
+                ? "'DPS|disabled|4','WdiServiceHost|disabled|4','WdiSystemHost|disabled|4'"
+                : "'DPS|auto|2','WdiServiceHost|demand|3','WdiSystemHost|demand|3'";
+            string ps = "$fail=@(); foreach($spec in @(" + specs + ")){ "
+                + "$a=$spec.Split('|'); $n=$a[0]; "
+                + "$s=Get-Service -Name $n -ErrorAction SilentlyContinue; "
+                + "if(-not $s){ $fail+=($n+' 服务不存在，无法确认'); continue }; "
+                + "& sc.exe config $n start= $a[1] | Out-Null; "
+                + "if($LASTEXITCODE -ne 0){ $fail+=($n+' 改启动类型退出码 '+$LASTEXITCODE) }; "
+                + "$v=(Get-ItemProperty -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\'+$n) "
+                + "-Name Start -ErrorAction SilentlyContinue).Start; "
+                + "if([string]$v -ne $a[2]){ $fail+=($n+' Start 回读='+$v+' 应为 '+$a[2]) } }; ";
+            if (disable)
+                ps += "foreach($n in @('WdiSystemHost','WdiServiceHost','DPS')){ "
+                    + "try{ $s=Get-Service -Name $n -ErrorAction Stop; $s.Refresh(); "
+                    + "if($s.Status -ne 'Stopped'){ Stop-Service -Name $n -Force -ErrorAction Stop; "
+                    + "$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) }; $s.Refresh(); "
+                    + "Write-Output ($n+' 状态='+$s.Status); "
+                    + "if($s.Status -ne 'Stopped'){ $fail+=($n+' 回读未停止: '+$s.Status) } } "
+                    + "catch{ $fail+=('停 '+$n+': '+$_.Exception.Message) } }; ";
+            else
+                ps += "try{ $s=Get-Service -Name 'DPS' -ErrorAction Stop; $s.Refresh(); "
+                    + "if($s.Status -ne 'Running'){ Start-Service -Name 'DPS' -ErrorAction Stop; "
+                    + "$s.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)) }; $s.Refresh(); "
+                    + "Write-Output ('DPS 状态='+$s.Status); "
+                    + "if($s.Status -ne 'Running'){ $fail+=('DPS 回读未运行: '+$s.Status) } } "
+                    + "catch{ $fail+=('启 DPS: '+$_.Exception.Message) }; ";
+            ps += "if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0";
+            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
+        }
+
         // 还原点命令与探针统一口径：Disable-ComputerRestore +
         // DisableSR=1 回读 + vssadmin 删除全部卷影副本 + 回读确认
         // 无卷影副本残留，逐项退出码/失败收集。
@@ -284,39 +355,6 @@ namespace WinTune
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
         }
 
-        // 右键命令提示符：逐键 reg add/delete 查退出码，删值前先查
-        // 存在（不存在不算失败、存在删不掉算失败），最后回读两键
-        // HideBasedOnVelocityId/Extended 与目标一致。旧版 & exit /b 0
-        // 把 reg delete 的失败全吞。
-        static string CmdContextMenuCmd(bool show)
-        {
-            string ps = "$fail=@(); foreach($k in @('HKCR\\Directory\\shell\\cmd',"
-                + "'HKCR\\Directory\\Background\\shell\\cmd')){ "
-                + "$rk='Registry::HKEY_CLASSES_ROOT\\'+$k.Substring(5); ";
-            if (show)
-                ps += "& reg.exe add $k /v HideBasedOnVelocityId /t REG_DWORD /d 0 /f | Out-Null; "
-                    + "if($LASTEXITCODE -ne 0){ $fail+=($k+' 写 HideBasedOnVelocityId 退出码 '+$LASTEXITCODE) }; "
-                    + "try{ $names=@((Get-Item -LiteralPath $rk -ErrorAction Stop).GetValueNames()); "
-                    + "if($names -contains 'Extended'){ Remove-ItemProperty -LiteralPath $rk -Name Extended -Force -ErrorAction Stop }; "
-                    + "$names=@((Get-Item -LiteralPath $rk -ErrorAction Stop).GetValueNames()); "
-                    + "$hide=(Get-ItemProperty -LiteralPath $rk -Name HideBasedOnVelocityId -ErrorAction Stop).HideBasedOnVelocityId; "
-                    + "if($hide -ne 0){ $fail+=($k+' HideBasedOnVelocityId 回读='+$hide+' 应为 0') }; "
-                    + "if($names -contains 'Extended'){ $fail+=($k+' Extended 删除后回读仍存在') } } "
-                    + "catch{ $fail+=($k+': '+$_.Exception.Message) } }; ";
-            else
-                // 空字符串值用注册表 cmdlet 写（PS 传 '' 给原生 exe 会被丢弃）
-                ps += "try{ New-ItemProperty -LiteralPath $rk -Name Extended -Value '' -PropertyType String -Force -ErrorAction Stop | Out-Null } "
-                    + "catch{ $fail+=($k+' 写 Extended: '+$_.Exception.Message) }; "
-                    + "try{ $names=@((Get-Item -LiteralPath $rk -ErrorAction Stop).GetValueNames()); "
-                    + "if($names -contains 'HideBasedOnVelocityId'){ Remove-ItemProperty -LiteralPath $rk -Name HideBasedOnVelocityId -Force -ErrorAction Stop }; "
-                    + "$names=@((Get-Item -LiteralPath $rk -ErrorAction Stop).GetValueNames()); "
-                    + "if($names -notcontains 'Extended'){ $fail+=($k+' Extended 回读不存在') }; "
-                    + "if($names -contains 'HideBasedOnVelocityId'){ $fail+=($k+' HideBasedOnVelocityId 删除后回读仍存在') } } "
-                    + "catch{ $fail+=($k+': '+$_.Exception.Message) } }; ";
-            ps += "if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0";
-            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
-        }
-
         // service start type: 2 auto, 3 manual, 4 disabled
         static TuneItem SvcOpt(string id, string cat, string name, string desc, string svc,
             int optStart, int defStart, RiskLevel risk, string presets)
@@ -334,18 +372,15 @@ namespace WinTune
                 t.CommandRestore = SvcWaitCmd(svc, "start");
                 return t;
             }
-            t = I("服务优化", id, cat, name, desc, risk, OsScope.All, EffectKind.Immediate, presets,
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\" + svc, "Start", optStart, defStart));
-            t.Command = SvcWaitCmd(svc, "stop");
-            // 启动类型+运行状态双回读：只看注册表 Start 会把
-            // 「改了启动类型但服务没停掉」误报已优化。
+            // 启动类型经 sc config 改，不直写 Services 键（受保护
+            // 服务直写被拒）；命令内回读 Start+运行状态双确认。
+            t = I("服务优化", id, cat, name, desc, risk, OsScope.All, EffectKind.Immediate, presets);
+            t.Command = SvcOptCmd(svc, optStart, optStart == 2 ? "start" : "stop");
             t.StateProbe = "svc_opt:" + svc + ":" + optStart + ":" + defStart;
             // Restore must exist or the item counts as irreversible:
-            // auto-default services restart, manual-default get start type
-            // re-asserted via sc config (entry restore writes it too).
-            t.CommandRestore = defStart == 2
-                ? SvcWaitCmd(svc, "start")
-                : SvcWaitCmd(svc, "config-demand");
+            // auto-default services restart, manual-default only get
+            // start type re-asserted via sc config.
+            t.CommandRestore = SvcOptCmd(svc, defStart, defStart == 2 ? "start" : "none");
             return t;
         }
 
@@ -700,9 +735,8 @@ namespace WinTune
             L.Add(I(SECU, "sec_defender_off", "Defender", "关闭 Windows Defender", "通过策略关闭 Defender 实时防护，安全性降低。Win11 可能被篡改保护拦截。", CA, A, RB, "",
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware", 1, 0),
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring", 1, 0)));
-            L.Add(Cmd(I(SECU, "sec_wu_service_off", "更新", "禁用 Windows 自动更新服务", "禁用 wuauserv 服务并立即停止，系统不再自动更新。注意及时手动打补丁。", CA, A, IM, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 4, 3)),
-                SvcWaitCmd("wuauserv", "stop"), SvcWaitCmd("wuauserv", "config-demand")));
+            L.Add(Probe(Cmd(I(SECU, "sec_wu_service_off", "更新", "禁用 Windows 自动更新服务", "禁用 wuauserv 服务并立即停止，系统不再自动更新。注意及时手动打补丁。", CA, A, IM, ""),
+                SvcOptCmd("wuauserv", 4, "stop"), SvcOptCmd("wuauserv", 3, "none")), "svc_opt:wuauserv:4:3"));
             L.Add(I(SECU, "sec_smartscreen_off", "应用防护", "关闭 SmartScreen 应用筛选器", "运行未知应用不再弹 SmartScreen 拦截。", CA, A, IM, "",
                 S("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen", "0", "1")));
             L.Add(Any(I(SECU, "sec_no_auto_driver", "更新", "禁止系统自动安装驱动", "Windows 更新不再自动下载安装驱动（ExcludeWUDriversInQualityUpdate），新设备不再自动联网搜驱动（SearchOrderConfig=0），设备元数据不再联网获取。手动装驱动不受影响；新硬件需自己装驱动。还原时恢复默认。含策略键，设置页可能提示组织管理。", OP, A, RB, "",
@@ -723,19 +757,24 @@ namespace WinTune
 
             L.Add(I(SYS, "sys_no_uac_shield", "桌面", "去除 UAC 小盾牌", "图标不再显示 UAC 盾牌覆盖标记。", OP, A, EX, "",
                 S("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons", "77", "%SystemRoot%\\System32\\shell32.dll,50", null)));
-            L.Add(Cmd(I(SYS, "sys_no_troubleshoot_svc", "服务", "禁用疑难解答和系统诊断服务", "禁用诊断策略服务与诊断系统主机并立即停止。", OP, A, IM, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\DPS", "Start", 4, 2),
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\WdiServiceHost", "Start", 4, 3),
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\WdiSystemHost", "Start", 4, 3)),
-                SvcWaitCmd("DPS", "stop") + " & " + SvcWaitCmd("WdiServiceHost", "stop")
-                    + " & " + SvcWaitCmd("WdiSystemHost", "stop"),
-                SvcWaitCmd("DPS", "start")));
+            L.Add(Probe(Cmd(I(SYS, "sys_no_troubleshoot_svc", "服务", "禁用疑难解答和系统诊断服务", "经服务控制管理器禁用诊断策略服务与诊断系统主机并立即停止（服务键受保护不直写注册表）。还原时 DPS 恢复自动并启动、诊断主机恢复手动。", OP, A, IM, ""),
+                TroubleshootSvcCmd(true), TroubleshootSvcCmd(false)), "troubleshoot_svc_off"));
 
 
             L.Add(I(SYS, "sys_no_item_checkbox", "资源管理器", "移除所选项复选框", "文件前不再显示勾选框。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "AutoCheckSelect", 0, 1)));
-            L.Add(Cmd(I(SYS, "sys_cmd_context_menu", "右键菜单", "显示右键命令提示符图标", "文件夹右键直接显示「在此处打开命令窗口」，不用按 Shift。逐键回读验证。", OP, A, EX, ""),
-                CmdContextMenuCmd(true), CmdContextMenuCmd(false)));
+            // 系统 cmd 右键项在 HKLM\...\Directory\shell\cmd，ACL
+            // 受 TrustedInstaller 保护，管理员直写被拒（xi 日志）。
+            // 改当前用户独立 verb（openCmdHere），不碰系统项；
+            // Shift+右键时与系统项同名重复显示，属已知取舍。
+            // 还原删除本项写入的值（空键残留不显示菜单）。
+            L.Add(I(SYS, "sys_cmd_context_menu", "右键菜单", "显示右键命令提示符图标", "文件夹右键直接显示「在此处打开命令窗口」，不用按 Shift。写入当前用户右键项（系统项受保护无法直写），Shift+右键会与系统项重复显示。还原时删除该右键项。", OP, A, EX, "",
+                S("HKCU", @"Software\Classes\Directory\shell\openCmdHere", "", "在此处打开命令窗口", null),
+                S("HKCU", @"Software\Classes\Directory\shell\openCmdHere", "Icon", "cmd.exe", null),
+                S("HKCU", @"Software\Classes\Directory\shell\openCmdHere\command", "", "cmd.exe /s /k pushd \"%V\"", null),
+                S("HKCU", @"Software\Classes\Directory\Background\shell\openCmdHere", "", "在此处打开命令窗口", null),
+                S("HKCU", @"Software\Classes\Directory\Background\shell\openCmdHere", "Icon", "cmd.exe", null),
+                S("HKCU", @"Software\Classes\Directory\Background\shell\openCmdHere\command", "", "cmd.exe /s /k pushd \"%V\"", null)));
             L.Add(Any(I(SYS, "sys_small_taskbar_icons", "任务栏", "使用小任务栏图标", "任务栏图标变小，高度变窄。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSmallIcons", 1, 0),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarSi", 0, 1))));
@@ -793,15 +832,13 @@ namespace WinTune
                 D("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", 1, null),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1))));
-            L.Add(Probe(Cmd(I(SYS, "sys_no_search_index", "磁盘", "禁用索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。还原时恢复自动并启动。与磁盘优化「关闭磁盘索引服务」为同一设置，二选一。", OP, A, IM, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\WSearch", "Start", 4, 2)),
-                SvcWaitCmd("WSearch", "stop"), SvcWaitCmd("WSearch", "start")), "svc_opt:WSearch:4:2"));
+            L.Add(Probe(Cmd(I(SYS, "sys_no_search_index", "磁盘", "禁用索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。还原时恢复自动并启动。与磁盘优化「关闭磁盘索引服务」为同一设置，二选一。", OP, A, IM, ""),
+                SvcOptCmd("WSearch", 4, "stop"), SvcOptCmd("WSearch", 2, "start")), "svc_opt:WSearch:4:2"));
 
             // ================= 磁盘优化 =================
             // 勾选=优化、点应用才执行；命令项无恢复命令的为不可逆，说明里标注。
-            L.Add(Probe(Cmd(I(DISK, "disk_no_index", "索引与服务", "关闭磁盘索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。与「Windows Search 改为手动」互斥，二选一。还原时恢复自动并启动。", OP, A, IM, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\WSearch", "Start", 4, 2)),
-                SvcWaitCmd("WSearch", "stop"), SvcWaitCmd("WSearch", "start")), "svc_opt:WSearch:4:2"));
+            L.Add(Probe(Cmd(I(DISK, "disk_no_index", "索引与服务", "关闭磁盘索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。与「Windows Search 改为手动」互斥，二选一。还原时恢复自动并启动。", OP, A, IM, ""),
+                SvcOptCmd("WSearch", 4, "stop"), SvcOptCmd("WSearch", 2, "start")), "svc_opt:WSearch:4:2"));
             L.Add(I(DISK, "disk_no_8dot3", "文件系统", "关闭 8.3 短文件名创建", "新建文件不再生成 8.3 短文件名，减少目录项开销；老软件可能依赖短文件名。只影响新建文件，已有短文件名不删除。重启生效，还原时恢复默认（按卷）。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisable8dot3NameCreation", 1, 2)));
             // 最后访问时间：0x80000003=系统托管禁用，0x80000002=系统托管启用（Win10 1803+/Win11，
