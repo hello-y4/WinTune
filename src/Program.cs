@@ -396,6 +396,10 @@ namespace WinTune
             // 仍被全局 busy 挡住，不会与旧采集并发。
             // bulkClearedIds 不随切页清空：点「取消」切走再回来，
             // 已优化项不应自动重新勾选。
+            // pending 不跨页带入：切页即清待优化队列，底部五键
+            // 只对当前窗口生效（组织页点优化绝不执行系统优化页
+            // 之前勾选残留的项）。
+            if (module != currentModule) pendingChecks.Clear();
             currentModule = module;
             list = null; searchBox = null;
             detailLabel = null; countLabel = null; progress = null;
@@ -1816,20 +1820,32 @@ namespace WinTune
             return true;
         }
 
-        // 待应用数只算当前窗口（本模块，或全局搜索命中）里真正会
-        // 执行的变更：其它页面残留的 pending、无变更勾选、不适用项
-        // 都不计数（残留 pending 切回该页仍保留，不丢失）。
+        // 当前窗口勾选项：只认当前列表里实际勾着的行（全局搜索时
+        // 列表即搜索结果，可跨模块；非搜索时再按模块兜底过滤）。
+        // 优化/还原/待应用计数都以此为准，跨页 pending 残留、
+        // 被搜索过滤隐藏的勾选一律不带入执行。
+        List<TuneItem> CurrentWindowCheckedItems()
+        {
+            List<TuneItem> items = new List<TuneItem>();
+            if (list == null || list.IsDisposed) return items;
+            bool globalSearch = GlobalSearchActive();
+            HashSet<string> seen = new HashSet<string>();
+            foreach (ListViewItem li in list.Items)
+            {
+                TuneItem t = li.Tag as TuneItem;
+                if (t == null || !li.Checked) continue;
+                if (!globalSearch && t.Module != currentModule) continue;
+                if (seen.Add(t.Id)) items.Add(t);
+            }
+            return items;
+        }
+
+        // 待应用数只算当前窗口勾选里真正会执行的变更。
         int PendingCountForCurrentWindow()
         {
             int n = 0;
-            foreach (KeyValuePair<string, bool> kv in pendingChecks)
+            foreach (TuneItem t in CurrentWindowCheckedItems())
             {
-                TuneItem t;
-                if (!byId.TryGetValue(kv.Key, out t)) continue;
-                if (t.Module != currentModule
-                    && !(GlobalSearchActive() && SearchMatches(t, searchBox.Text.Trim())))
-                    continue;
-                if (!kv.Value) continue;
                 string reason;
                 if (!Reg.Applicable(t, out reason)) continue;
                 if (IsNoOpCheck(t, true)) continue;
@@ -2010,9 +2026,16 @@ namespace WinTune
         void CheckRecommended()
         {
             if (list == null || list.IsDisposed) return;
+            // 只清当前窗口内的残留，其它页 pending 不动（切页已清）。
+            HashSet<string> visibleIds = new HashSet<string>();
+            foreach (ListViewItem li0 in list.Items)
+            {
+                TuneItem t0 = li0.Tag as TuneItem;
+                if (t0 != null) visibleIds.Add(t0.Id);
+            }
             List<string> stale = new List<string>();
             foreach (KeyValuePair<string, bool> kv in pendingChecks)
-                if (!kv.Value) stale.Add(kv.Key);
+                if (!kv.Value && visibleIds.Contains(kv.Key)) stale.Add(kv.Key);
             foreach (string k in stale) pendingChecks.Remove(k);
             int n = 0, cleared = 0;
             HashSet<string> recIds = new HashSet<string>();
@@ -2118,10 +2141,8 @@ namespace WinTune
             if (list == null || list.IsDisposed) return;
             List<TuneItem> items = new List<TuneItem>();
             int checkedCount = 0, skipped = 0;
-            foreach (ListViewItem li in list.Items)
+            foreach (TuneItem t in CurrentWindowCheckedItems())
             {
-                TuneItem t = li.Tag as TuneItem;
-                if (t == null || !li.Checked) continue;
                 string reason;
                 if (!Reg.Applicable(t, out reason)) continue;
                 checkedCount++;
@@ -2183,15 +2204,11 @@ namespace WinTune
             List<TuneItem> toRestore = new List<TuneItem>();
             int preSkipped = 0; // 已知已优化，自动跳过不重复执行
             List<string> doneKeys = new List<string>();
-            foreach (KeyValuePair<string, bool> kv in pendingChecks)
+            // 只执行当前窗口实际勾选的项：跨页 pending 残留、
+            // 搜索过滤隐藏项都不带入（全局搜索列表本身可跨模块）。
+            foreach (TuneItem t in CurrentWindowCheckedItems())
             {
-                TuneItem t;
-                if (!byId.TryGetValue(kv.Key, out t)) continue;
-                // normally only current window; global search results may span modules
-                if (t.Module != currentModule
-                    && !(GlobalSearchActive() && SearchMatches(t, searchBox.Text.Trim()))) continue;
-                doneKeys.Add(kv.Key);
-                if (!kv.Value) continue; // 未勾选不还原，应用只执行勾选项
+                doneKeys.Add(t.Id);
                 if (t.Entries.Count == 0 && t.StateProbe == null)
                 {
                     toOptimize.Add(t); // 一次性动作：勾选 = 执行
