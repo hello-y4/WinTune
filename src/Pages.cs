@@ -6013,11 +6013,12 @@ namespace WinTune
                 Label status = MakeLabel("读取中…", 24, 0, 10, false);
                 status.AutoSize = false; status.Height = 22;
                 f.Controls.Add(status);
-                Button snapshot = MakeButton("保存快照", 0, 0);
+                // 初始位置先放右下，避免布局前在左上角被标题遮挡闪现
+                Button snapshot = MakeButton("保存快照", 420, 520);
                 snapshot.Visible = kind == "安装监视";
-                Button action = MakeButton(actionText, 0, 0);
+                Button action = MakeButton(actionText, 582, 520);
                 action.BackColor = Color.FromArgb(200, 60, 0); action.ForeColor = Color.White;
-                Button close = MakeButton("关闭", 0, 0);
+                Button close = MakeButton("关闭", 744, 520);
                 close.DialogResult = DialogResult.Cancel;
                 f.Controls.Add(snapshot); f.Controls.Add(action); f.Controls.Add(close);
                 f.CancelButton = close;
@@ -6406,7 +6407,8 @@ namespace WinTune
                 };
                 MintTheme.Apply(f);
                 layout();
-                f.Shown += delegate { doLoad(); };
+                // DPI 缩放后 ClientSize 才定，Shown 时再布局一次确保按钮靠右
+                f.Shown += delegate { layout(); doLoad(); };
                 f.ShowDialog(this);
             }
         }
