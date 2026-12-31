@@ -373,6 +373,9 @@ namespace WinTune
             if (sid.Length > 0)
                 roots.Add(@"Registry::HKEY_USERS\" + sid + @"\SOFTWARE\Policies\Microsoft");
             roots.Add(@"HKLM:\SOFTWARE\WOW6432Node\Policies\Microsoft");
+            roots.Add(@"HKCU:\Software\WOW6432Node\Policies\Microsoft");
+            if (sid.Length > 0)
+                roots.Add(@"Registry::HKEY_USERS\" + sid + @"\Software\WOW6432Node\Policies\Microsoft");
             List<string> cvRoots = new List<string>();
             foreach (string h in hives)
                 cvRoots.Add(h + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies");
@@ -393,6 +396,18 @@ namespace WinTune
                 + "if($x -eq 'Edge' -or $x -eq 'EdgeUpdate'){continue};"
                 + "DelKey ($k+'\\'+$x)}}; "
                 + "$r=@(" + PsQuoteList(roots) + "); foreach($k in $r){CleanTree $k}; "
+                // Policies 下非 Microsoft 厂商根同样触发组织提示，旧版只清
+                // Microsoft 整树漏掉（如第三方策略残留），逐厂商根删除；
+                // 根下直属值一并删。Microsoft 根已由 CleanTree 处理。
+                + "function CleanVendors($k){try{if(-not(Test-Path $k -ea Stop)){return};"
+                + "$i=gi $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return};"
+                + "foreach($v in @($i.GetValueNames())){DelVal $k $v};"
+                + "foreach($x in @($i.GetSubKeyNames())){if($x -eq 'Microsoft'){continue};"
+                + "DelKey ($k+'\\'+$x)}}; "
+                + "$vr=@('HKLM:\\SOFTWARE\\Policies','HKCU:\\Software\\Policies',"
+                + "'HKLM:\\SOFTWARE\\WOW6432Node\\Policies','HKCU:\\Software\\WOW6432Node\\Policies'"
+                + (sid.Length > 0 ? ",'Registry::HKEY_USERS\\" + sid + "\\Software\\Policies','Registry::HKEY_USERS\\" + sid + "\\Software\\WOW6432Node\\Policies'" : "")
+                + "); foreach($k in $vr){CleanVendors $k}; "
                 // CurrentVersion\\Policies 整树逐值清理（CleanKey 递归，
                 // DelVal 内跳过 $cvkeep 普通值与受保护值，空子键顺带删）
                 + "$r=@(" + PsQuoteList(cvRoots) + "); foreach($k in $r){"
@@ -928,9 +943,20 @@ namespace WinTune
                             @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies",
                             (string[])null));
                     }
-                    n = AddCount(n, CountKeyValues("HKLM",
-                        @"SOFTWARE\WOW6432Node\Policies\Microsoft",
-                        PolicyTreeExcludeTop));
+                    // Policies 非 Microsoft 厂商根 + HKCU WOW 镜像：
+                    // 同样触发设置页组织提示，旧版检测/清理都漏（搜索页
+                    // 提示残留时检测只剩 Printers 的可能来源之一）。
+                    foreach (HiveRef h in PolicyHives())
+                    {
+                        n = AddCount(n, CountKeyValues(h.Kind,
+                            @"SOFTWARE\Policies", new string[] { "Microsoft" }));
+                        n = AddCount(n, CountKeyValues(h.Kind,
+                            @"Software\WOW6432Node\Policies\Microsoft",
+                            PolicyTreeExcludeTop));
+                        n = AddCount(n, CountKeyValues(h.Kind,
+                            @"Software\WOW6432Node\Policies",
+                            new string[] { "Microsoft" }));
+                    }
                     n = AddCount(n, CountListedValues("HKLM",
                         @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", UxSettingsValues));
                     n = AddCount(n, CountListedValues("HKLM",
@@ -1300,9 +1326,18 @@ namespace WinTune
                     h.Label + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies",
                     20, ref omitted);
             }
-            ScanKey(sb, "HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft",
-                @"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft", 20, ref omitted,
-                PolicyTreeExcludeTop);
+            foreach (HiveRef h in PolicyHives())
+            {
+                ScanKey(sb, h.Kind, @"SOFTWARE\Policies",
+                    h.Label + @"\SOFTWARE\Policies（非Microsoft厂商）", 20, ref omitted,
+                    new string[] { "Microsoft" });
+                ScanKey(sb, h.Kind, @"Software\WOW6432Node\Policies\Microsoft",
+                    h.Label + @"\Software\WOW6432Node\Policies\Microsoft", 20, ref omitted,
+                    PolicyTreeExcludeTop);
+                ScanKey(sb, h.Kind, @"Software\WOW6432Node\Policies",
+                    h.Label + @"\Software\WOW6432Node\Policies（非Microsoft厂商）", 20, ref omitted,
+                    new string[] { "Microsoft" });
+            }
             ScanValues(sb, "HKLM", @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings",
                 UxSettingsValues, "HKLM");
             ScanValues(sb, "HKLM", @"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings",
@@ -1373,6 +1408,44 @@ namespace WinTune
             }
             if (polCount == 0) sb.AppendLine("  无（或为空/仅文件头）");
             else if (polCount < 0) sb.AppendLine("  读取失败，未知（不算无文件）");
+            sb.AppendLine();
+
+            // 搜索页专项：隐私和安全性>搜索 的组织提示除策略值外，
+            // 还可能来自 WSearch 索引服务被禁用/手动（索引状态未运行，
+            // 本工具「禁用索引服务」优化即如此）——组织清理不会擅自
+            // 恢复服务，须还原该项恢复自动。普通键值一并列出对照。
+            sb.AppendLine("[搜索页专项（隐私和安全性>搜索）]");
+            int wsearchStart = -1;
+            try
+            {
+                using (RegistryKey k = Reg.OpenKey("HKLM",
+                    @"SYSTEM\CurrentControlSet\Services\WSearch", false))
+                {
+                    if (k != null && k.GetValue("Start") != null)
+                        wsearchStart = Convert.ToInt32(k.GetValue("Start"));
+                }
+            }
+            catch { scanReadFailed = true; }
+            sb.AppendLine("  WSearch 索引服务启动类型: " + (wsearchStart == 2 ? "自动"
+                : wsearchStart == 3 ? "手动（索引可能未运行）"
+                : wsearchStart == 4 ? "禁用（索引未运行；多为本工具「禁用索引服务」优化，搜索页可能因此显示组织管理/灰显，还原该项恢复自动后消失，组织清理不会改服务）"
+                : "未知（" + wsearchStart + "）"));
+            string[][] searchVals = new string[][] {
+                new string[] { @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled" },
+                new string[] { @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled" },
+                new string[] { @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled" },
+                new string[] { @"Software\Microsoft\Windows\CurrentVersion\Search", "SearchboxTaskbarMode" },
+            };
+            foreach (string[] sv in searchVals)
+            {
+                object v = null;
+                try { using (RegistryKey k = Reg.OpenKey("HKCU", sv[0], false))
+                    { if (k != null) v = k.GetValue(sv[1]); } }
+                catch { scanReadFailed = true; }
+                sb.AppendLine("  HKCU\\" + sv[0] + "  " + sv[1] + " = "
+                    + (v == null ? "(未设置，默认)" : FormatValue(v)) + "（普通键，非组织策略）");
+            }
+            sb.AppendLine("  任务栏搜索/开始菜单/搜索要点等受影响页与本页同源：策略残留清掉后注销再看。");
             sb.AppendLine();
 
             sb.AppendLine("[结论]");

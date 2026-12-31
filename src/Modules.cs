@@ -422,7 +422,7 @@ namespace WinTune
             L.Add(SvcOpt("svc_remoteaccess", "远程相关", "禁用路由和远程访问服务", "不用 VPN 服务器/路由功能可禁用。", "RemoteAccess", 4, 3, OP, "privacy"));
             L.Add(SvcOpt("svc_printnotify", "打印相关", "禁用打印机通知服务", "不用打印机可禁用，打印相关弹窗消失。", "PrintNotify", 4, 3, OP, ""));
             L.Add(SvcOpt("svc_spooler_off", "打印相关", "禁用打印后台处理服务", "完全不用打印机/虚拟打印机时禁用，省资源。需要打印时勿关。", "Spooler", 4, 2, CA, ""));
-            L.Add(SvcOpt("svc_wsearch_manual", "性能相关", "Windows Search 改为手动", "文件索引改为按需启动，减少后台磁盘占用，搜索变慢。与磁盘优化「关闭磁盘索引服务」（禁用）互斥，二选一。", "WSearch", 3, 2, OP, "gaming"));
+            L.Add(SvcOpt("svc_wsearch_manual", "性能相关", "Windows Search 改为手动", "文件索引改为按需启动，减少后台磁盘占用，搜索变慢；搜索页索引状态可能显示未运行。与磁盘优化「关闭磁盘索引服务」（禁用）互斥，二选一。", "WSearch", 3, 2, OP, "gaming"));
             L.Add(SvcOpt("svc_bits_manual", "更新相关", "立即停止 BITS 后台传输", "更新下载按需启动，减少后台占用。", "BITS", 3, 3, OP, ""));
             L.Add(SvcOpt("svc_dosvc_manual", "更新相关", "传递优化服务改为手动", "减少更新分发占用的带宽与后台活动。", "DoSvc", 3, 2, OP, "gaming"));
             L.Add(SvcOpt("svc_wuauserv_manual", "更新相关", "立即停止 Windows Update 服务", "更新不再自动后台运行，需手动检查更新。注意及时打补丁。", "wuauserv", 3, 3, CA, ""));
@@ -512,7 +512,7 @@ namespace WinTune
                 Abs(D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Internet Settings", "ProxyEnable", 0, 0))), "proxy_off"));
 
             // ================= 隐私控制 =================
-            L.Add(I(PRI, "pri_telemetry", "遥测诊断", "遥测级别降到最低", "写设置开关本身的普通配置键设为必需诊断数据（家庭/专业版最低级），并删除旧策略残留，诊断页不再提示组织管理。企业版安全级只能策略实现，本项不含。还原时删除显式值恢复默认。", OP, A, RB, "privacy",
+            L.Add(I(PRI, "pri_telemetry", "遥测诊断", "遥测级别降到最低", "写设置开关本身的普通配置键设为必需诊断数据（家庭/专业版最低级），并删除旧策略残留，诊断页不再提示组织管理。企业版安全级只能策略实现，本项不含。AllowTelemetry=1 在诊断页开关本身位置，残留检测跳过保留；诊断页若仍提示组织管理，还原此项。还原时删除显式值恢复默认。", OP, A, RB, "privacy",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection", "AllowTelemetry", 1, null),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry")));
             L.Add(I(PRI, "pri_ad_id", "广告跟踪", "关闭广告 ID", "应用不能再用广告 ID 跟踪你。", SF, A, IM, "privacy,conservative",
@@ -784,11 +784,11 @@ namespace WinTune
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig")));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
             // 顺序为策略键（含本地组策略文件）-> Edge -> MDM，完成后注销/重启生效。
-            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略组织", "删除 Policies\\Microsoft 策略键与本地组策略文件（Registry.pol 等，含 WOW6432Node），解除组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略组织", "删除 Policies 策略键（Microsoft 与其它厂商，含 WOW6432Node）与本地组策略文件（Registry.pol 等），解除组织管理；已优化项自己写的策略值自动跳过保留。受影响页：任务栏/开始菜单、搜索、应用（高级应用设置）、传递优化、查找我的设备、设备安装、Windows 更新、个性化、隐私等。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.PolicyCleanCommand(), null, 600));
-            L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理Edge组织", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理Edge组织", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理；已优化项自己写的策略值自动跳过保留。受影响页：Edge 设置页组织提示。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.EdgeCleanCommand(), null, 300));
-            L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理MDM组织", "只删登记/策略子键：有效 MDM 登记（ProviderID/UPN）、PolicyManager\\current 策略（保留 providers/default 骨架与 knobs）、OMADM 账户、DMClient 登记 GUID、EnterpriseResourceManager 登记 GUID、WorkplaceJoin 租户与 EnterpriseMgmt 计划任务，绝不整键删系统骨架根（整键删会让 Windows 设置闪退）。不备份直接删，删不掉的取所有权重试并逐项回读，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理MDM组织", "只删登记/策略子键：有效 MDM 登记（ProviderID/UPN）、PolicyManager\\current 策略（保留 providers/default 骨架与 knobs）、OMADM 账户、DMClient 登记 GUID、EnterpriseResourceManager 登记 GUID、WorkplaceJoin 租户与 EnterpriseMgmt 计划任务，绝不整键删系统骨架根（整键删会让 Windows 设置闪退）。不备份直接删，删不掉的取所有权重试并逐项回读，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。受影响页：任务栏/开始菜单、搜索、应用、更新、隐私等各设置页组织提示。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.MdmCleanCommand(), null, 900));
 
 
@@ -883,12 +883,12 @@ namespace WinTune
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1)));
-            L.Add(Probe(Cmd(I(SYS, "sys_no_search_index", "磁盘", "禁用索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。还原时恢复自动并启动。与磁盘优化「关闭磁盘索引服务」为同一设置，二选一。", OP, A, IM, ""),
+            L.Add(Probe(Cmd(I(SYS, "sys_no_search_index", "磁盘", "禁用索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢，隐私和安全性>搜索页索引状态显示未运行、可能显示组织管理提示（组织清理不会恢复服务）。还原时恢复自动并启动，提示随之消失。与磁盘优化「关闭磁盘索引服务」为同一设置，二选一。", OP, A, IM, ""),
                 SvcOptCmd("WSearch", 4, "stop"), SvcOptCmd("WSearch", 2, "start")), "svc_opt:WSearch:4:2"));
 
             // ================= 磁盘优化 =================
             // 勾选=优化、点应用才执行；命令项无恢复命令的为不可逆，说明里标注。
-            L.Add(Probe(Cmd(I(DISK, "disk_no_index", "索引与服务", "关闭磁盘索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢。与系统优化「禁用索引服务」为同一设置，二选一。还原时恢复自动并启动。", OP, A, IM, ""),
+            L.Add(Probe(Cmd(I(DISK, "disk_no_index", "索引与服务", "关闭磁盘索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢，隐私和安全性>搜索页索引状态显示未运行、可能显示组织管理提示（组织清理不会恢复服务）。与系统优化「禁用索引服务」为同一设置，二选一。还原时恢复自动并启动，提示随之消失。", OP, A, IM, ""),
                 SvcOptCmd("WSearch", 4, "stop"), SvcOptCmd("WSearch", 2, "start")), "svc_opt:WSearch:4:2"));
             L.Add(I(DISK, "disk_no_8dot3", "文件系统", "关闭 8.3 短文件名创建", "新建文件不再生成 8.3 短文件名，减少目录项开销；老软件可能依赖短文件名。只影响新建文件，已有短文件名不删除。重启生效，还原时恢复默认（按卷）。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisable8dot3NameCreation", 1, 2)));
