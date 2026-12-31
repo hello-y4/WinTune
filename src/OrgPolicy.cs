@@ -382,8 +382,8 @@ namespace WinTune
 
         // powershell -Command "..." 形式经 cmd 执行：内层只用单引号，不出现双引号。
         // 公共前置：$fails 收集失败（不再全吞）；DelKey/DelVal 键或值不存在算成功；
-        // 删除前 reg export 备份到系统盘时间戳目录，备份失败则不删并记失败；
-        // 结尾有失败输出清单并 exit 1，全部成功 exit 0。
+        // 不做任何备份（不生成 WinTune-Policy-Backup / WinTune-GPO-Backup
+        // 目录），直接删除；结尾有失败输出清单并 exit 1，全部成功 exit 0。
         static string PsCommand(string script) { return PsCommand(script, null); }
         static string PsCommand(string script, string keepFile)
         {
@@ -398,23 +398,7 @@ namespace WinTune
                         + "ri '" + keepFile + "' -Force -ea 0};");
             string pre =
                 "$ErrorActionPreference='Continue';$fails=@();" + keepLoad
-                + "$b=$env:SystemDrive+'\\WinTune-Policy-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss-fff)+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8);"
                 + @"function Fail($m){$global:fails+=$m};"
-                // 备份校验完整性：reg export 退出码 0 不够，文件须存在、
-                // 非空、首行是 .reg 头且含键段、SHA256 写进清单，任一
-                // 不过视为备份失败、不删除原键。读失败也不算键不存在。
-                + @"function Bak($k){try{if(-not(Test-Path $k -ea Stop)){return $true};"
-                + @"if(-not(Test-Path $global:b)){ni $global:b -Type Directory -Force -ea Stop >$null};"
-                + @"$rp=$k.Replace('Registry::HKEY_USERS\','HKU\').Replace('HKLM:\','HKLM\').Replace('HKCU:\','HKCU\');"
-                + @"$f=$global:b+'\'+($rp -replace '[^A-Za-z0-9]+','_')+'-'+$rp.GetHashCode().ToString().Replace('-','x')+'.reg';"
-                + @"$rout=& reg.exe export $rp $f /y 2>&1;if($LASTEXITCODE){throw ('reg export 失败 '+$LASTEXITCODE+' '+($rout -join ' ')+' 目标='+$f)};"
-                + @"$fi=gi $f -ea Stop;if($fi.Length -le 0){throw '备份为空'};"
-                + @"$head=@(gc $f -TotalCount 4 -ea Stop);"
-                + @"if($head.Count -eq 0 -or $head[0] -notmatch 'Windows Registry Editor Version|REGEDIT4'){throw '备份头不正确'};"
-                + @"if(-not($head -match '^\[')){throw '备份无键段'};"
-                + @"$sha=(Get-FileHash $f -Algorithm SHA256 -ea Stop).Hash;"
-                + @"ac ($global:b+'\backup-manifest.txt') ($sha+' '+$fi.Name+' '+$rp) -Encoding UTF8 -ea Stop;return $true}"
-                + @"catch{Fail('备份失败未删 '+$k+':'+$_);return $false}};"
                 // 取所有权+授予管理员完全控制（PolicyManager/Enrollments 等键归
                 // SYSTEM 所有，管理员直接删会被 ACL 拒绝）。递归有预算上限，
                 // 大树（如 PolicyManager 2 万值）靠 MDM 的 SYSTEM 任务兜底。
@@ -455,7 +439,7 @@ namespace WinTune
                 + @"return ($i.GetValueNames().Count -eq 0 -and $i.GetSubKeyNames().Count -eq 0)}catch{return $false}};"
                 + @"function DelKey($k){try{$e=Test-Path $k -ea Stop}"
                 + @"catch{Fail('读失败未删 '+$k+':'+$_);return};"
-                + @"if(-not $e){return};if(-not(Bak $k)){return};"
+                + @"if(-not $e){return};"
                 + @"if(HasKeep $k){CleanKey $k;return};"
                 + @"$err='';try{ri $k -Recurse -Force -ea Stop}catch{$err=''+$_;"
                 + @"OwnKey $k;try{ri $k -Recurse -Force -ea Stop;$err=''}catch{$err=''+$_;"
@@ -464,7 +448,7 @@ namespace WinTune
                 + @"try{if(Test-Path $k -ea Stop){if(KeyEmpty $k){return};"
                 + @"Fail($k+':删后仍存在 '+$err)}}"
                 + @"catch{Fail($k+':删后回读失败 '+$_)}};"
-                // DelVal 的备份由调用方整键 Bak 先行（见 PolicyCleanCommand）。
+                // DelVal 直接删值，不备份。
                 + @"function Names($k){@((gi $k -ea Stop).GetValueNames())};"
                 + @"function DelVal($k,$n){if($keep.ContainsKey(($k+'|'+$n).ToLower())){return};"
                 + @"try{if(-not(Test-Path $k -ea Stop)){return};"
@@ -474,10 +458,8 @@ namespace WinTune
                 + @"catch{Fail($k+'\'+$n+':'+$_)}};";
             string post =
                 "if($fails.Count){Write-Output ('清理失败 '+$fails.Count+' 项:');"
-                + "$fails|%{Write-Output $_};"
-                + "if(Test-Path $b){Write-Output ('备份目录: '+$b)};exit 1};"
-                + "if(Test-Path $b){Write-Output ('清理完成,备份目录: '+$b)}"
-                + "else{Write-Output '清理完成(无可删项)'};exit 0";
+                + "$fails|%{Write-Output $_};exit 1};"
+                + "Write-Output '清理完成';exit 0";
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
                 + pre + script + post + "\"";
         }
@@ -524,19 +506,16 @@ namespace WinTune
                 + "$r=@(" + PsQuoteList(wow) + "); foreach($k in $r){DelKey $k}; "
                 + "$p=@(" + PsQuoteList(cvPrefixes) + "); "
                 + "$n='" + string.Join(",", ExplorerPolicyValues) + "'.Split(','); "
-                // 删值前先整键备份 Explorer（含 DisallowRun/RestrictRun 子键），备份失败跳过该键
-                + "foreach($a in $p){ if(Bak ($a+'Explorer')){foreach($v in $n){DelVal ($a+'Explorer') $v}}; "
+                + "foreach($a in $p){ foreach($v in $n){DelVal ($a+'Explorer') $v}; "
                 + "DelKey ($a+'Explorer\\DisallowRun'); DelKey ($a+'Explorer\\RestrictRun') }; "
                 + "$n='" + string.Join(",", SystemPolicyValues) + "'.Split(','); "
-                + "foreach($a in $p){ if(Bak ($a+'System')){foreach($v in $n){DelVal ($a+'System') $v}} }; "
+                + "foreach($a in $p){ foreach($v in $n){DelVal ($a+'System') $v} }; "
                 + "$n='" + string.Join(",", CvPolicySubKeys) + "'.Split(','); "
                 + "foreach($a in $p){foreach($x in $n){DelKey ($a+$x)}}; "
                 // Windows Update 暂停/策略残留在 UX Settings 里也会让更新页显示组织管理
                 + "$n='" + string.Join(",", UxSettingsValues) + "'.Split(','); "
-                + "if(Bak 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings')"
-                + "{foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' $v}}; "
-                + "if(Bak 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UpdatePolicy\\Settings')"
-                + "{foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UpdatePolicy\\Settings' $v}}; ";
+                + "foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' $v}; "
+                + "foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UpdatePolicy\\Settings' $v}; ";
             return PsCommand(script, forExecution ? WriteKeepFile() : null);
         }
 
@@ -562,7 +541,7 @@ namespace WinTune
             // 清理范围与残留计数口径对齐：有效登记（ProviderID/UPN）、
             // PolicyManager\current 策略（保留 knobs 电源默认值）、
             // WorkplaceJoin 租户，外加 OMADM 账户/DMClient 登记 GUID/
-            // EnterpriseResourceManager 子键。删前整键备份，删不掉取
+            // EnterpriseResourceManager 子键。不备份直接删，删不掉取
             // 所有权重试，仍残留如实记失败，不再用 SYSTEM 任务整根删。
             List<string> enrollRoots = new List<string>();
             enrollRoots.Add(@"HKLM:\SOFTWARE\Microsoft\Enrollments");
@@ -581,9 +560,9 @@ namespace WinTune
                 + "catch{ $fails+=('停 dmwappushservice 失败，已中止 MDM 清理未删除: '+$_); $abort=$true } }; "
                 + "if($abort){ if($wasRunning){ try{ Start-Service dmwappushservice -ea 0 }catch{} }; "
                 + "Write-Output ('清理失败 '+$fails.Count+' 项:'); $fails|%{Write-Output $_}; exit 1 }; "
-                // DelSub：备份父键后按谓词删子键；DelVals：删键下全部值
+                // DelSub：按谓词删子键；DelVals：删键下全部值（均不备份）
                 + "function DelSub($k,$pred){ try{$e=Test-Path $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return}; "
-                + "if(-not $e){return}; if(-not(Bak $k)){return}; "
+                + "if(-not $e){return}; "
                 + "foreach($s in @((gi $k -ea Stop).GetSubKeyNames())){ $full=$k+'\\'+$s; $do=$false; "
                 + "try{$do=[bool](& $pred $s $full)}catch{$do=$false}; if($do){ "
                 + "try{ri $full -Recurse -Force -ea Stop}catch{OwnKey $full; "
@@ -591,7 +570,7 @@ namespace WinTune
                 + "try{if(Test-Path $full -ea Stop){Fail($full+':删后仍存在')}}"
                 + "catch{Fail($full+':删后回读失败 '+$_)} } } }; "
                 + "function DelVals($k){ try{$e=Test-Path $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return}; "
-                + "if(-not $e){return}; if(-not(Bak $k)){return}; "
+                + "if(-not $e){return}; "
                 + "foreach($v in @((gi $k -ea Stop).GetValueNames())){DelVal $k $v} }; "
                 // 有效 MDM 登记子键（保留 EnrollmentState/Type 骨架）
                 + "$r=@(" + PsQuoteList(enrollRoots) + "); "
@@ -624,16 +603,12 @@ namespace WinTune
                 + "$svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $svc.Refresh(); "
                 + "if($svc.Status -ne 'Running'){ $fails+=('dmwappushservice 回读未运行: '+$svc.Status) } } "
                 + "catch{ $fails+=('启 dmwappushservice: '+$_) } }; "
-                // EnterpriseMgmt 任务：导出 XML 并校验非空含 <Task，
+                // EnterpriseMgmt 任务：直接注销（不导出 XML 备份），
                 // 注销后回读确认任务已消失；枚举失败不算无任务。
                 + "$t=@(); try{ $t=@(Get-ScheduledTask -TaskPath '\\Microsoft\\Windows\\EnterpriseMgmt\\*' -ea Stop) } "
                 + "catch{ if($_ -notmatch 'No MSFT_ScheduledTask|找不到|not found'){ "
                 + "$fails+=('枚举 EnterpriseMgmt 任务失败: '+$_) } }; "
-                + "foreach($x in $t){ try{ if(-not (Test-Path $b)){New-Item -ItemType Directory -Force $b -ea Stop >$null}; "
-                + "$xf=Join-Path $b (('task-'+$x.TaskName) -replace '[^A-Za-z0-9]+','_' + '.xml'); "
-                + "Export-ScheduledTask -InputObject $x -ea Stop | Set-Content $xf -Encoding Unicode -ea Stop; "
-                + "$xml=Get-Content $xf -Raw -ea Stop; "
-                + "if([string]::IsNullOrWhiteSpace($xml) -or $xml -notmatch '<Task'){ throw '任务 XML 校验失败未注销' }; "
+                + "foreach($x in $t){ try{ "
                 + "Unregister-ScheduledTask -InputObject $x -Confirm:$false -ea Stop; "
                 + "$still=Get-ScheduledTask -TaskPath $x.TaskPath -TaskName $x.TaskName -ea 0; "
                 + "if($null -ne $still){ $fails+=('任务 '+$x.TaskPath+$x.TaskName+' 注销后仍存在') } } "
@@ -641,7 +616,7 @@ namespace WinTune
             return PsCommand(script);
         }
 
-        // 本地组策略文件：只删 Registry.pol（先整目录备份），gpupdate 后不再重新应用。
+        // 本地组策略文件：直接删 Registry.pol 等残留（不备份），gpupdate 后不再重新应用。
         // 同时清组策略历史/状态缓存。域下发的策略不在此文件里，删了也会被重新下发。
         public static string LocalGpoCleanCommand()
         {
@@ -649,23 +624,10 @@ namespace WinTune
             // 整键删会让组策略/设置状态异常；删 Registry.pol 已足够，
             // gpupdate 后状态由系统自行重建。
             string script =
-                "$g=Join-Path $env:SystemDrive ('WinTune-GPO-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss-fff)+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8)); "
-                + "$src=@(($env:SystemRoot+'\\System32\\GroupPolicy'),($env:SystemRoot+'\\System32\\GroupPolicyUsers')); "
+                "$src=@(($env:SystemRoot+'\\System32\\GroupPolicy'),($env:SystemRoot+'\\System32\\GroupPolicyUsers')); "
                 + "foreach($s in $src){ try{ $srcExists=Test-Path $s -ErrorAction Stop } "
                 + "catch{ $fails+=('读取失败,未删除 Registry.pol: '+$s+' : '+$_.Exception.Message); continue }; "
-                + "if($srcExists){ $ok=$true; $dst=Join-Path $g (Split-Path $s -Leaf); "
-                + "try{ if(-not (Test-Path $g)){New-Item -ItemType Directory -Force $g -ErrorAction Stop | Out-Null}; "
-                + "Copy-Item $s $dst -Recurse -Force -ErrorAction Stop; "
-                // 备份校验完整性：逐文件比对相对路径/大小/SHA256，
-                // 源文件在备份中缺失或不一致就不删 Registry.pol。
-                + "$srcFiles=@(Get-ChildItem $s -Recurse -File -Force -ErrorAction Stop); "
-                + "foreach($sf in $srcFiles){ $rel=$sf.FullName.Substring($s.Length); "
-                + "$df=$dst+$rel; if(-not (Test-Path -LiteralPath $df)){ throw ('备份缺文件 '+$rel) }; "
-                + "if((Get-Item -LiteralPath $df -ErrorAction Stop).Length -ne $sf.Length){ throw ('备份大小不一致 '+$rel) }; "
-                + "if((Get-FileHash -LiteralPath $df -Algorithm SHA256 -ErrorAction Stop).Hash -ne "
-                + "(Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA256 -ErrorAction Stop).Hash){ throw ('备份哈希不一致 '+$rel) } } } "
-                + "catch{ $ok=$false; $fails+=('备份失败或校验不完整,未删除 Registry.pol: '+$s+' : '+$_.Exception.Message) }; "
-                + "if($ok){ try{ $pols=@(Get-ChildItem $s -Recurse -File -Force -ErrorAction Stop | "
+                + "if($srcExists){ try{ $pols=@(Get-ChildItem $s -Recurse -File -Force -ErrorAction Stop | "
                 + "Where-Object{ ($_.Name -eq 'Registry.pol' -and $_.Length -gt 8) -or "
                 + "($_.FullName -match '\\\\Preferences\\\\' -and $_.Extension -eq '.xml') -or "
                 + "($_.FullName -match '\\\\Scripts\\\\') }) } "
@@ -678,8 +640,7 @@ namespace WinTune
                 + "($_.FullName -match '\\\\Preferences\\\\' -and $_.Extension -eq '.xml') -or "
                 + "($_.FullName -match '\\\\Scripts\\\\') }); "
                 + "if($leftPol.Count -gt 0){ $fails+=($s+' : 残留组策略文件 '+$leftPol.Count+' 个') } } "
-                + "catch{ $fails+=($s+' : 组策略文件残留回读失败 '+$_.Exception.Message) } } } }; "
-                + "if(Test-Path $g){ Write-Output ('组策略文件备份目录: '+$g) }; ";
+                + "catch{ $fails+=($s+' : 组策略文件残留回读失败 '+$_.Exception.Message) } } }; ";
             return PsCommand(script);
         }
 
