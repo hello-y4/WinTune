@@ -13,163 +13,36 @@ namespace WinTune
     // Registry.pol（删注册表后 gpupdate 会按它重新应用）、WOW6432Node 等。
     public static class OrgPolicy
     {
-        // 整键删除的策略根（HKLM/HKCU 各一份，相对路径）
-        static readonly string[] PolicyRelRoots = new string[]
+        // 策略树整树清理：SOFTWARE\Policies\Microsoft 下全部子键
+        // （Edge/EdgeUpdate 除外，归「清理 Edge 策略」项），含 WOW6432Node
+        // 镜像。旧版逐根列清单（Explorer/Search/Appx/Printers…），漏列的根
+        // （如新版 Windows 新增的策略根）检测不到也删不掉，设置页组织提示
+        // 一直残留（2026-12-31 搜索页/高级应用设置实测：检测只剩 Printers
+        // 1 个值，两页提示仍在）。整树口径与检测/计数共用，见
+        // ResidualCountFresh 与 Scan；已优化项自己写的值靠保护清单保留。
+        static readonly string[] PolicyTreeExcludeTop = new string[] { "Edge", "EdgeUpdate" };
+        // CurrentVersion\Policies 整树清理时保留的普通系统值（本地安全策略/
+        // UAC 本身的配置位置，删了会重置 UAC 等设置，不属组织残留）：
+        // 键为小写「相对路径|值名」，相对 CurrentVersion\Policies。
+        static readonly string[] CvKeepValues = new string[]
         {
-            @"SOFTWARE\Policies\Microsoft\Windows\Explorer",
-            @"SOFTWARE\Policies\Microsoft\Windows\Personalization",
-            @"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
-            @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
-            @"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
-            @"SOFTWARE\Policies\Microsoft\Windows\System",
-            @"SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo",
-            @"SOFTWARE\Policies\Microsoft\Windows\AppCompat",
-            @"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy",
-            @"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
-            @"SOFTWARE\Policies\Microsoft\Windows\Search",
-            @"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
-            @"SOFTWARE\Policies\Microsoft\Windows\GameDVR",
-            @"SOFTWARE\Policies\Microsoft\Windows\OneDrive",
-            @"SOFTWARE\Policies\Microsoft\Windows\WindowsStore",
-            @"SOFTWARE\Policies\Microsoft\Windows\Windows Defender",
-            @"SOFTWARE\Policies\Microsoft\Windows\WindowsFirewall",
-            @"SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot",
-            @"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
-            @"SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors",
-            @"SOFTWARE\Policies\Microsoft\Windows\Camera",
-            @"SOFTWARE\Policies\Microsoft\Windows\Speech",
-            @"SOFTWARE\Policies\Microsoft\Windows\TextInput",
-            @"SOFTWARE\Policies\Microsoft\Windows\WorkplaceJoin",
-            @"SOFTWARE\Policies\Microsoft\FindMyDevice",
-            @"SOFTWARE\Policies\Microsoft\Dsh",
-            @"SOFTWARE\Policies\Microsoft\SQMClient",
-            @"SOFTWARE\Policies\Microsoft\Internet Explorer",
-            @"SOFTWARE\Policies\Microsoft\Windows\Psched",
-            @"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
-            @"SOFTWARE\Policies\Microsoft\Windows NT\Printers",
-            @"SOFTWARE\Policies\Microsoft\Office",
-            @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching",
-            @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata",
-            @"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation",
-            @"SOFTWARE\Policies\Microsoft\Windows Defender Security Center",
-            // 设备安装设置/生物识别/设备卫士/墨迹/主题/小组件/通知等
-            // 设置页组织提示来源（旧清单漏了 DeviceInstall 等）
-            @"SOFTWARE\Policies\Microsoft\Windows\DeviceInstall",
-            @"SOFTWARE\Policies\Microsoft\Windows\Biometrics",
-            @"SOFTWARE\Policies\Microsoft\Windows\DeviceGuard",
-            @"SOFTWARE\Policies\Microsoft\Windows\InkWorkspace",
-            @"SOFTWARE\Policies\Microsoft\Windows\TabletPC",
-            @"SOFTWARE\Policies\Microsoft\Windows\Themes",
-            @"SOFTWARE\Policies\Microsoft\Windows\Widgets",
-            @"SOFTWARE\Policies\Microsoft\Windows\Privacy",
-            @"SOFTWARE\Policies\Microsoft\Windows\Servicing",
-            @"SOFTWARE\Policies\Microsoft\Windows\SoftwareProtectionPlatform",
-            @"SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices",
-            @"SOFTWARE\Policies\Microsoft\Windows\Network Connections",
-            @"SOFTWARE\Policies\Microsoft\Windows\WcmSvc",
-            @"SOFTWARE\Policies\Microsoft\Windows\Wireless",
-            @"SOFTWARE\Policies\Microsoft\Windows\WWAN",
-            @"SOFTWARE\Policies\Microsoft\Windows\LanmanServer",
-            @"SOFTWARE\Policies\Microsoft\Windows\CredUI",
-            @"SOFTWARE\Policies\Microsoft\Windows\CredentialsDelegation",
-            @"SOFTWARE\Policies\Microsoft\Windows\Control Panel",
-            @"SOFTWARE\Policies\Microsoft\Windows\PushNotifications",
-            @"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications",
-            @"SOFTWARE\Policies\Microsoft\Windows\Group Policy",
-            @"SOFTWARE\Policies\Microsoft\Windows\Power",
-            @"SOFTWARE\Policies\Microsoft\Windows\SrpV2",
-            @"SOFTWARE\Policies\Microsoft\Windows\Safer",
-            @"SOFTWARE\Policies\Microsoft\Windows\IPSec",
-            @"SOFTWARE\Policies\Microsoft\Windows\Netlogon",
-            @"SOFTWARE\Policies\Microsoft\FVE",
-            @"SOFTWARE\Policies\Microsoft\PassportForWork",
-            @"SOFTWARE\Policies\Microsoft\TPM",
-            @"SOFTWARE\Policies\Microsoft\Power",
-            @"SOFTWARE\Policies\Microsoft\Cryptography",
-            @"SOFTWARE\Policies\Microsoft\SystemCertificates",
-            @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services",
-            @"SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore",
-            // 应用>高级应用设置组织提示来源：Appx（旁加载/开发人员模式/
-            // 非管理员安装限制）、AppInstaller（应用安装程序开关）、
-            // Defender\SmartScreen 的 ConfigureAppInstallControl
-            // （选择获取应用的位置）。此前清单漏了 Appx/AppInstaller，
-            // 组织清理删不到，提示一直残留。
-            @"SOFTWARE\Policies\Microsoft\Windows\Appx",
-            @"SOFTWARE\Policies\Microsoft\Windows\AppInstaller",
-            @"SOFTWARE\Policies\Microsoft\Windows Defender\SmartScreen",
+            @"system|enablelua", @"system|consentpromptbehavioradmin",
+            @"system|consentpromptbehavioruser", @"system|filteradministratortoken",
+            @"system|promptonsecuredesktop", @"system|validateadmincodesignatures",
+            @"system|enablevirtualization", @"system|enableinstallerdetection",
+            @"system|enablesecureuiapaths", @"system|enableuiadesktoptoggle",
+            @"system|scforceoption", @"explorer|confirmfiledelete",
         };
-        // 仅 HKLM 的额外策略根（32 位视图）。WindowsSelfHost 是预览体验/Insider
-        // 通道设置而非组织策略, 不清理; 检测时单列明示。
-        static readonly string[] PolicyHklmRoots = new string[]
+        static bool IsCvKeep(string path, string name)
         {
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Explorer",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\WindowsUpdate",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Personalization",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\System",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\DataCollection",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Windows Search",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Windows Defender",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\DeviceInstall",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\CloudContent",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\OneDrive",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\WindowsStore",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\DeliveryOptimization",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\FindMyDevice",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Appx",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\AppInstaller",
-            @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows Defender\SmartScreen",
-        };
-        // CurrentVersion\Policies 下只删限制类值、不整键删：
-        // System 里有 EnableLUA/ConsentPromptBehaviorAdmin 等 UAC 默认值，
-        // Explorer 里有 ConfirmFileDelete 等正常设置，整键删会误伤。
-        static readonly string[] ExplorerPolicyValues = new string[]
-        {
-            "HideRecentlyAddedApps", "NoStartMenuMFUprogramsList", "NoStartMenuMorePrograms",
-            "NoStartMenuPinnedList", "NoStartMenuMyGames", "NoStartMenuMyMusic",
-            "NoStartMenuMyPics", "NoStartMenuNetworkConnections", "NoStartMenuDocuments",
-            "NoStartMenuHelp", "NoStartMenuRun", "NoStartMenuSearch", "NoStartMenuEjectPC",
-            "NoChangeStartMenu", "NoRecentDocsHistory", "NoRecentDocsMenu", "NoFavoritesMenu",
-            "NoLogOff", "NoClose", "NoFind", "NoRun", "NoSetFolders", "NoSetTaskbar",
-            "NoTrayItemsDisplay", "NoTrayContextMenu", "NoViewContextMenu", "NoDesktop",
-            "NoWinKeys", "LockedStartLayout", "StartLayoutFile", "ConfigureStartPins",
-            "HidePeopleBar", "DisableNotificationCenter", "NoToolbarsOnTaskbar",
-            "NoMovingBands", "NoCloseDragDropBands", "TaskbarNoDragToolbar",
-            "NoBandCustomize", "NoSMBalloonTip", "NoSMHelp", "NoSMMyDocs", "NoSMMyPictures",
-            "NoStartMenuMyVideos", "NoStartMenuAllPrograms", "NoStartMenuSubFolders",
-            "NoStartMenuClock", "NoStartMenuNotify", "NoStartMenuLogOff", "NoStartMenuShutdown",
-            "NoStartMenuLock", "NoStartMenuUndockPC", "NoStartMenuSwitchUser",
-            "NoStartMenuSleep", "NoStartMenuHibernate", "NoStartMenuRestart",
-            "NoStartMenuChangePassword", "NoStartMenuSignOut", "NoStartMenuRestartApps",
-            "NoDriveTypeAutoRun", "NoAutorun", "NoAutoplayfornonVolume",
-            "NoFolderOptions", "NoFileMenu", "NoNewMenu", "NoViewOnDrive", "NoDrives",
-            "NoControlPanel", "NoPrinterTabs", "NoAddPrinter", "NoDeletePrinter",
-            "NoPropertiesMyComputer", "NoPropertiesRecycleBin", "NoPropertiesMyDocuments",
-            "NoRecycleFiles", "NoRecentDocsNetHood", "NoNetHood", "NoEntireNetwork",
-            "NoWorkgroupContents", "NoComputersNearMe", "NoManageMyComputerVerb",
-            "NoUserNameInStartMenu", "NoCommonGroups", "NoActiveDesktop",
-            "NoActiveDesktopChanges", "NoHTMLWallPaper", "NoChangingWallPaper",
-            "NoDispBackgroundPage", "NoDispAppearancePage", "NoDispScrSavPage",
-            "NoDispSettingsPage", "NoThemesTab", "NoVisualStyleChoice", "NoColorChoice",
-            "NoSizeChoice", "NoFontChoice", "NoSaveSettings", "NoTaskGrouping",
-            "NoThumbnailCache", "DisableThumbnails", "DisableThumbnailCache",
-            "AllowOnlineTips", "DisableSearchBoxSuggestions", "DisableSearchHistory",
-            "HideSCAMeetNow", "HideSCANetwork", "HideSCAPower", "HideSCAHealth",
-            "HideSCAVolume", "HideClock", "HideWindowsStore", "NoWindowsStore",
-            "DisableWindowsConsumerFeatures", "DisableSoftLanding", "ConfirmFileDelete",
-            "LockTaskbar", "NoPreviewPane", "NoDetailsPane", "NoReadingPane",
-            "ForceClassicControlPanel", "NoSMConfigurePrograms", "NoNetworkConnections",
-        };
-        static readonly string[] SystemPolicyValues = new string[]
-        {
-            "DisableTaskMgr", "DisableRegistryTools", "DisableLockWorkstation",
-            "DisableChangePassword", "NoDispCPL", "NoProfilePage", "NoFileSharingControl",
-            "NoNetSetup", "NoNetSetupIDPage", "NoNetSetupSecurityPage", "NoConfigPage",
-            "NoDevMgrPage", "NoFileSysPage", "NoVirtMemPage", "NoAdminPage",
-            "NoHardwareTab", "NoUserNameInStartMenu", "NoLogoff", "NoClose",
-            "LegalNoticeCaption", "LegalNoticeText", "DontDisplayLastUserName",
-            "ShutdownWithoutLogon", "NoAutoUpdate", "DisableCAD", "PasswordExpiryWarning",
-            "HideFastUserSwitching", "NoConnectedUser", "NoInternetOpenWith",
-        };
+            const string marker = @"\currentversion\policies\";
+            string low = path.ToLowerInvariant();
+            int i = low.IndexOf(marker);
+            if (i < 0) return false;
+            string rel = low.Substring(i + marker.Length) + "|" + (name ?? "").ToLowerInvariant();
+            foreach (string kv in CvKeepValues) if (rel == kv) return true;
+            return false;
+        }
         // 开始菜单相关（个性化>开始 页提示的直接来源），检测时单列一节
         static readonly string[] StartValues = new string[]
         {
@@ -178,8 +51,6 @@ namespace WinTune
             "StartLayoutFile", "NoChangeStartMenu", "NoRecentDocsHistory",
             "NoRecentDocsMenu", "NoStartMenuAllPrograms", "DisableWindowsConsumerFeatures",
         };
-        // MDM / 组织登记根（系统骨架，绝不整键删，只删登记/策略子键，
-        // 见 MdmCleanCommand；整键删 PolicyManager 等会让设置闪退）
         // Windows Update UX Settings 里的暂停/目标版本残留（更新页组织管理来源）
         static readonly string[] UxSettingsValues = new string[]
         {
@@ -187,14 +58,6 @@ namespace WinTune
             "PauseQualityUpdatesStartTime", "PauseQualityUpdatesEndTime", "PauseFeatureUpdateStatus",
             "PauseQualityUpdateStatus", "BranchReadinessLevel", "TargetReleaseVersion",
             "TargetReleaseVersionInfo",
-        };
-        // CurrentVersion\Policies 下整子键清理的策略子键（Explorer/System
-        // 只删限制值保普通键，见上；DataCollection 里 AllowTelemetry
-        // 是已优化普通键，靠受保护清单保留，其余值才是残留）
-        static readonly string[] CvPolicySubKeys = new string[]
-        {
-            "ActiveDesktop", "DataCollection", "Network", "Printers",
-            "Programs", "Servicing", "Uninstall", "WindowsUpdate",
         };
         static readonly string[] EdgeRelRoots = new string[]
         {
@@ -470,12 +333,21 @@ namespace WinTune
                 + @"else{$global:fails=@($global:fails[0..($fb-1)])}};return};"
                 + @"Fail($k+':删后仍存在 '+$err)}}"
                 + @"catch{Fail($k+':删后回读失败 '+$_)}};"
-                // DelVal 直接删值，不备份。
+                // DelVal 直接删值，不备份。受保护值与 CurrentVersion\\Policies
+                // 普通系统值（$cvkeep，UAC 等）跳过。rp 被 ACL 拒绝时（如
+                // Printers\\DriverRanking 归 spooler/SYSTEM，普通删除一直
+                // 失败、残留清不掉）取所有权重试，再 reg.exe delete /v 兜底。
                 + @"function Names($k){@((gi $k -ea Stop).GetValueNames())};"
+                + @"function IsCvKeep($k,$n){if($null -eq $global:cvkeep){return $false};"
+                + @"$f=($k+'|'+$n).ToLower();foreach($x in $global:cvkeep){if($f.EndsWith($x)){return $true}};return $false};"
                 + @"function DelVal($k,$n){if($keep.ContainsKey(($k+'|'+$n).ToLower())){return};"
+                + @"if(IsCvKeep $k $n){return};"
                 + @"try{if(-not(Test-Path $k -ea Stop)){return};"
                 + @"if((Names $k) -notcontains $n){return};"
-                + @"rp $k -Name $n -Force -ea Stop;"
+                + @"try{rp $k -Name $n -Force -ea Stop}catch{OwnKey $k;"
+                + @"try{rp $k -Name $n -Force -ea Stop}catch{"
+                + @"if($n -eq ''){& reg.exe delete (RegPath $k) /ve /f 2>&1|Out-Null}"
+                + @"else{& reg.exe delete (RegPath $k) /v $n /f 2>&1|Out-Null}}};"
                 + @"if((Names $k) -contains $n){Fail($k+'\'+$n+':删后仍存在')}}"
                 + @"catch{Fail($k+'\'+$n+':'+$_)}};";
             string post =
@@ -489,55 +361,50 @@ namespace WinTune
         public static string PolicyCleanCommand() { return PolicyCleanCommand(false); }
         public static string PolicyCleanCommand(bool forExecution)
         {
-            // 命令经 cmd /c 执行有 8191 字符上限：策略根用「前缀 x 后缀」循环
-            // 生成，不逐条展开完整路径（展开含桌面用户 SID 时会超限被截断）。
-            List<string> winSuffix = new List<string>();
-            List<string> msSuffix = new List<string>();
-            const string winPre = @"SOFTWARE\Policies\Microsoft\Windows\";
-            const string msPre = @"SOFTWARE\Policies\Microsoft\";
-            foreach (string rel in PolicyRelRoots)
-            {
-                if (rel.StartsWith(winPre)) winSuffix.Add(rel.Substring(winPre.Length));
-                else if (rel.StartsWith(msPre)) msSuffix.Add(rel.Substring(msPre.Length));
-            }
-            List<string> winPrefixes = new List<string>();
-            List<string> msPrefixes = new List<string>();
-            List<string> cvPrefixes = new List<string>();
+            // 整树清理：Policies\\Microsoft 全部子键（Edge/EdgeUpdate 除外）
+            // + WOW6432Node 镜像 + CurrentVersion\\Policies 整树（UAC 等
+            // 普通值 $cvkeep 与已优化保护值保留）。旧版逐根清单漏根导致
+            // 搜索/高级应用设置组织提示清不掉，整树口径与检测计数一致。
+            List<string> roots = new List<string>();
             string[] hives = new string[] { "HKLM:", "HKCU:" };
             foreach (string h in hives)
-            {
-                winPrefixes.Add(h + "\\" + winPre);
-                msPrefixes.Add(h + "\\" + msPre);
-                cvPrefixes.Add(h + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\");
-            }
+                roots.Add(h + @"\SOFTWARE\Policies\Microsoft");
             string sid = DesktopSid();
             if (sid.Length > 0)
-            {
-                string u = "Registry::HKEY_USERS\\" + sid + "\\";
-                winPrefixes.Add(u + winPre);
-                msPrefixes.Add(u + msPre);
-                cvPrefixes.Add(u + @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\");
-            }
-            List<string> wow = new List<string>();
-            foreach (string rel in PolicyHklmRoots) wow.Add("HKLM:\\" + rel);
+                roots.Add(@"Registry::HKEY_USERS\" + sid + @"\SOFTWARE\Policies\Microsoft");
+            roots.Add(@"HKLM:\SOFTWARE\WOW6432Node\Policies\Microsoft");
+            List<string> cvRoots = new List<string>();
+            foreach (string h in hives)
+                cvRoots.Add(h + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies");
+            if (sid.Length > 0)
+                cvRoots.Add(@"Registry::HKEY_USERS\" + sid
+                    + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies");
+            List<string> cvKeep = new List<string>();
+            foreach (string kv in CvKeepValues)
+                cvKeep.Add(@"\currentversion\policies\" + kv);
             string script =
-                "$p=@(" + PsQuoteList(winPrefixes) + "); $n='" + string.Join(",", winSuffix.ToArray())
-                + "'.Split(','); foreach($a in $p){foreach($x in $n){DelKey ($a+$x)}}; "
-                + "$p=@(" + PsQuoteList(msPrefixes) + "); $n='" + string.Join(",", msSuffix.ToArray())
-                + "'.Split(','); foreach($a in $p){foreach($x in $n){DelKey ($a+$x)}}; "
-                + "$r=@(" + PsQuoteList(wow) + "); foreach($k in $r){DelKey $k}; "
-                + "$p=@(" + PsQuoteList(cvPrefixes) + "); "
-                + "$n='" + string.Join(",", ExplorerPolicyValues) + "'.Split(','); "
-                + "foreach($a in $p){ foreach($v in $n){DelVal ($a+'Explorer') $v}; "
-                + "DelKey ($a+'Explorer\\DisallowRun'); DelKey ($a+'Explorer\\RestrictRun') }; "
-                + "$n='" + string.Join(",", SystemPolicyValues) + "'.Split(','); "
-                + "foreach($a in $p){ foreach($v in $n){DelVal ($a+'System') $v} }; "
-                + "$n='" + string.Join(",", CvPolicySubKeys) + "'.Split(','); "
-                + "foreach($a in $p){foreach($x in $n){DelKey ($a+$x)}}; "
+                "$global:cvkeep=@(" + PsQuoteList(cvKeep) + "); "
+                // CleanTree：删根下全部值 + 逐子键 DelKey（跳过 Edge/
+                // EdgeUpdate，归 Edge 清理项）；根键本身保留骨架。
+                + "function CleanTree($k){try{if(-not(Test-Path $k -ea Stop)){return};"
+                + "$i=gi $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return};"
+                + "foreach($v in @($i.GetValueNames())){DelVal $k $v};"
+                + "foreach($x in @($i.GetSubKeyNames())){"
+                + "if($x -eq 'Edge' -or $x -eq 'EdgeUpdate'){continue};"
+                + "DelKey ($k+'\\'+$x)}}; "
+                + "$r=@(" + PsQuoteList(roots) + "); foreach($k in $r){CleanTree $k}; "
+                // CurrentVersion\\Policies 整树逐值清理（CleanKey 递归，
+                // DelVal 内跳过 $cvkeep 普通值与受保护值，空子键顺带删）
+                + "$r=@(" + PsQuoteList(cvRoots) + "); foreach($k in $r){"
+                + "try{if(Test-Path $k -ea Stop){CleanKey $k}}"
+                + "catch{Fail('读失败未删 '+$k+':'+$_)}}; "
                 // Windows Update 暂停/策略残留在 UX Settings 里也会让更新页显示组织管理
                 + "$n='" + string.Join(",", UxSettingsValues) + "'.Split(','); "
                 + "foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' $v}; "
-                + "foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UpdatePolicy\\Settings' $v}; ";
+                + "foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UpdatePolicy\\Settings' $v}; "
+                // 本地组策略文件一并删（原单列勾选项已移除并入本项）：
+                // 只删注册表不删 Registry.pol，刷新组策略会重新应用限制
+                + LocalGpoCleanScript();
             return PsCommand(script, forExecution ? WriteKeepFile() : null);
         }
 
@@ -638,9 +505,10 @@ namespace WinTune
             return PsCommand(script);
         }
 
-        // 本地组策略文件：直接删 Registry.pol 等残留（不备份），gpupdate 后不再重新应用。
-        // 同时清组策略历史/状态缓存。域下发的策略不在此文件里，删了也会被重新下发。
-        public static string LocalGpoCleanCommand()
+        // 本地组策略文件清理脚本（并入组策略清理项，不再单列勾选项）：
+        // 直接删 Registry.pol 等残留（不备份），gpupdate 后不再重新应用。
+        // 域下发的策略不在此文件里，删了也会被重新下发。
+        static string LocalGpoCleanScript()
         {
             // 不删 Group Policy\History/State：那是 gpclient 常驻状态键，
             // 整键删会让组策略/设置状态异常；删 Registry.pol 已足够，
@@ -663,7 +531,7 @@ namespace WinTune
                 + "($_.FullName -match '\\\\Scripts\\\\') }); "
                 + "if($leftPol.Count -gt 0){ $fails+=($s+' : 残留组策略文件 '+$leftPol.Count+' 个') } } "
                 + "catch{ $fails+=($s+' : 组策略文件残留回读失败 '+$_.Exception.Message) } } }; ";
-            return PsCommand(script);
+            return script;
         }
 
         // ===== 残留判定统一口径 =====
@@ -731,24 +599,31 @@ namespace WinTune
         // 绝不能当 0，否则状态假报已清理干净、清理项触发不了。
         static int CountKeyValues(string kind, string path, string excludeSub)
         {
+            return CountKeyValues(kind, path,
+                excludeSub == null ? null : new string[] { excludeSub });
+        }
+        static int CountKeyValues(string kind, string path, string[] excludeTop)
+        {
             try
             {
                 using (RegistryKey k = OpenOrgKey(kind, path))
                 {
                     if (k == null) return 0;
-                    return CountKeyValuesRec(k, kind, path, excludeSub, true);
+                    return CountKeyValuesRec(k, kind, path, excludeTop, true);
                 }
             }
             catch { return -1; }
         }
         static int CountKeyValuesRec(RegistryKey k, string kind, string path,
-            string excludeSub, bool top)
+            string[] excludeTop, bool top)
         {
             int n = 0;
             bool mayProtect = MayHaveProtected(kind, path);
             foreach (string name in k.GetValueNames())
             {
-                // 已优化项自己写的策略值不计残留
+                // 已优化项自己写的策略值不计残留；CurrentVersion\Policies
+                // 普通系统值（UAC 等）不计残留、清理保留
+                if (IsCvKeep(path, name)) continue;
                 if (mayProtect && IsProtected(kind, path, name,
                         k.GetValue(name, null,
                             RegistryValueOptions.DoNotExpandEnvironmentNames)))
@@ -757,9 +632,14 @@ namespace WinTune
             }
             foreach (string sub in k.GetSubKeyNames())
             {
-                if (top && excludeSub != null
-                    && string.Equals(sub, excludeSub, StringComparison.OrdinalIgnoreCase))
-                    continue;
+                if (top && excludeTop != null)
+                {
+                    bool skip = false;
+                    foreach (string ex in excludeTop)
+                        if (string.Equals(sub, ex, StringComparison.OrdinalIgnoreCase))
+                            skip = true;
+                    if (skip) continue;
+                }
                 using (RegistryKey sk = k.OpenSubKey(sub, false))
                 {
                     // 枚举得到却打不开：读失败，未知（异常上抛同样 -1）
@@ -916,7 +796,7 @@ namespace WinTune
             lines.Add(new CountLine(@"PolicyManager\current\device 策略值（除 knobs 电源默认值）",
                 CountKeyValues("HKLM", @"SOFTWARE\Microsoft\PolicyManager\current\device", "knobs")));
             lines.Add(new CountLine(@"PolicyManager\current\user 策略值",
-                CountKeyValues("HKLM", @"SOFTWARE\Microsoft\PolicyManager\current\user", null)));
+                CountKeyValues("HKLM", @"SOFTWARE\Microsoft\PolicyManager\current\user", (string[])null)));
             lines.Add(new CountLine("WorkplaceJoin 租户登记", CountWorkplaceJoin()));
             lines.Add(new CountLine("OMADM 登记账户", CountOmadmAccounts()));
             lines.Add(new CountLine("DMClient 登记 GUID",
@@ -1037,39 +917,35 @@ namespace WinTune
             {
                 if (kind == "policy")
                 {
+                    // 整树口径与清理命令一致：Policies\Microsoft 全部子键
+                    // （Edge/EdgeUpdate 除外）+ WOW 镜像 +
+                    // CurrentVersion\Policies 整树（普通值/保护值不计）
                     foreach (HiveRef h in PolicyHives())
                     {
-                        foreach (string rel in PolicyRelRoots)
-                            n = AddCount(n, CountKeyValues(h.Kind, rel, null));
-                        n = AddCount(n, CountListedValues(h.Kind,
-                            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
-                            ExplorerPolicyValues));
-                        n = AddCount(n, CountListedValues(h.Kind,
-                            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
-                            SystemPolicyValues));
-                        foreach (string sub in new string[] { "DisallowRun", "RestrictRun" })
-                            n = AddCount(n, CountKeyValues(h.Kind,
-                                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\" + sub,
-                                null));
-                        foreach (string sub in CvPolicySubKeys)
-                            n = AddCount(n, CountKeyValues(h.Kind,
-                                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\" + sub,
-                                null));
+                        n = AddCount(n, CountKeyValues(h.Kind,
+                            @"SOFTWARE\Policies\Microsoft", PolicyTreeExcludeTop));
+                        n = AddCount(n, CountKeyValues(h.Kind,
+                            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies",
+                            (string[])null));
                     }
-                    foreach (string rel in PolicyHklmRoots)
-                        n = AddCount(n, CountKeyValues("HKLM", rel, null));
+                    n = AddCount(n, CountKeyValues("HKLM",
+                        @"SOFTWARE\WOW6432Node\Policies\Microsoft",
+                        PolicyTreeExcludeTop));
                     n = AddCount(n, CountListedValues("HKLM",
                         @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", UxSettingsValues));
                     n = AddCount(n, CountListedValues("HKLM",
                         @"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings", UxSettingsValues));
+                    // 本地组策略文件已并入本项清理，残留文件计入本项计数
+                    List<string> pol = GpoPolFiles();
+                    n = AddCount(n, pol == null ? -1 : pol.Count);
                 }
                 else if (kind == "edge")
                 {
                     foreach (HiveRef h in PolicyHives())
                         foreach (string rel in EdgeRelRoots)
-                            n = AddCount(n, CountKeyValues(h.Kind, rel, null));
-                    n = AddCount(n, CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", null));
-                    n = AddCount(n, CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", null));
+                            n = AddCount(n, CountKeyValues(h.Kind, rel, (string[])null));
+                    n = AddCount(n, CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", (string[])null));
+                    n = AddCount(n, CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", (string[])null));
                 }
                 else if (kind == "mdm")
                 {
@@ -1109,6 +985,9 @@ namespace WinTune
         static HashSet<string> scanSeen;
         // 本次检测跳过的已优化策略值数（不计残留，结论单列说明）
         static int scanSkipped;
+        // 被跳过的已优化策略值明细（结论列明是哪项，避免只报数字
+        // 无法判断它是否触发设置页组织提示）
+        static List<string> scanSkippedLines;
         // 本次检测任一处读取失败：结论只能报未知，不能报干净。
         static bool scanReadFailed;
         static string CountText(int n)
@@ -1128,6 +1007,11 @@ namespace WinTune
         static int ScanKey(StringBuilder sb, string hive, string path, string display,
             int maxLines, ref int omitted)
         {
+            return ScanKey(sb, hive, path, display, maxLines, ref omitted, null);
+        }
+        static int ScanKey(StringBuilder sb, string hive, string path, string display,
+            int maxLines, ref int omitted, string[] excludeTop)
+        {
             int count = 0;
             try
             {
@@ -1136,7 +1020,7 @@ namespace WinTune
                     if (k == null) return 0;
                     int quota = maxLines;
                     count += ScanKeyRec(sb, k, display, hive, path,
-                        ref quota, ref omitted);
+                        ref quota, ref omitted, excludeTop, true);
                 }
             }
             catch (Exception ex)
@@ -1148,7 +1032,8 @@ namespace WinTune
         }
 
         static int ScanKeyRec(StringBuilder sb, RegistryKey k, string display,
-            string kind, string path, ref int maxLines, ref int omitted)
+            string kind, string path, ref int maxLines, ref int omitted,
+            string[] excludeTop, bool top)
         {
             int count = 0;
             foreach (string name in k.GetValueNames())
@@ -1157,9 +1042,14 @@ namespace WinTune
                     continue; // 已在前一节计过，不重复计数/列出
                 object raw = k.GetValue(name, null,
                     RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (IsCvKeep(path, name)) continue; // UAC 等普通值不计残留
                 if (IsProtected(kind, path, name, raw))
                 {
                     scanSkipped++; // 已优化项自己写的策略值：跳过不计残留
+                    if (scanSkippedLines != null && scanSkippedLines.Count < 20)
+                        scanSkippedLines.Add(display + "  "
+                            + (name.Length == 0 ? "(默认)" : name)
+                            + " = " + FormatValue(raw));
                     continue;
                 }
                 count++;
@@ -1173,13 +1063,22 @@ namespace WinTune
             }
             foreach (string sub in k.GetSubKeyNames())
             {
+                if (top && excludeTop != null)
+                {
+                    bool skip = false;
+                    foreach (string ex in excludeTop)
+                        if (string.Equals(sub, ex, StringComparison.OrdinalIgnoreCase))
+                            skip = true;
+                    if (skip) continue;
+                }
                 try
                 {
                     using (RegistryKey sk = k.OpenSubKey(sub, false))
                     {
                         if (sk == null) scanReadFailed = true;
                         else count += ScanKeyRec(sb, sk, display + "\\" + sub,
-                                kind, path + "\\" + sub, ref maxLines, ref omitted);
+                                kind, path + "\\" + sub, ref maxLines, ref omitted,
+                                null, false);
                     }
                 }
                 catch { scanReadFailed = true; }
@@ -1207,6 +1106,9 @@ namespace WinTune
                             if (IsProtected(hive, path, name, v))
                             {
                                 scanSkipped++;
+                                if (scanSkippedLines != null && scanSkippedLines.Count < 20)
+                                    scanSkippedLines.Add(display + "\\" + path + "  "
+                                        + name + " = " + FormatValue(v));
                                 continue;
                             }
                             count++;
@@ -1263,6 +1165,7 @@ namespace WinTune
             InvalidateCache();
             scanSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             scanSkipped = 0;
+            scanSkippedLines = new List<string>();
             scanReadFailed = false;
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== 残留策略检测 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===");
@@ -1389,27 +1292,17 @@ namespace WinTune
             omitted = 0;
             foreach (HiveRef h in PolicyHives())
             {
-                foreach (string rel in PolicyRelRoots)
-                    ScanKey(sb, h.Kind, rel, h.Label + "\\" + rel, 5, ref omitted);
-                ScanValues(sb, h.Kind,
-                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
-                    ExplorerPolicyValues, h.Label);
-                ScanValues(sb, h.Kind,
-                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
-                    SystemPolicyValues, h.Label);
-                foreach (string sub in new string[] { "DisallowRun", "RestrictRun" })
-                {
-                    string rel = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\" + sub;
-                    ScanKey(sb, h.Kind, rel, h.Label + "\\" + rel, 5, ref omitted);
-                }
-                foreach (string sub in CvPolicySubKeys)
-                {
-                    string rel = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\" + sub;
-                    ScanKey(sb, h.Kind, rel, h.Label + "\\" + rel, 5, ref omitted);
-                }
+                ScanKey(sb, h.Kind, @"SOFTWARE\Policies\Microsoft",
+                    h.Label + @"\SOFTWARE\Policies\Microsoft", 20, ref omitted,
+                    PolicyTreeExcludeTop);
+                ScanKey(sb, h.Kind,
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies",
+                    h.Label + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies",
+                    20, ref omitted);
             }
-            foreach (string rel in PolicyHklmRoots)
-                ScanKey(sb, "HKLM", rel, "HKLM\\" + rel, 5, ref omitted);
+            ScanKey(sb, "HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft",
+                @"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft", 20, ref omitted,
+                PolicyTreeExcludeTop);
             ScanValues(sb, "HKLM", @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings",
                 UxSettingsValues, "HKLM");
             ScanValues(sb, "HKLM", @"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings",
@@ -1484,8 +1377,13 @@ namespace WinTune
 
             sb.AppendLine("[结论]");
             if (scanSkipped > 0)
+            {
                 sb.AppendLine("已跳过 WinTune 已优化项的策略值 " + scanSkipped
-                    + " 个（不计入残留，清理时保留）。");
+                    + " 个（不计入残留，清理时保留）：");
+                if (scanSkippedLines != null)
+                    foreach (string line in scanSkippedLines)
+                        sb.AppendLine("  跳过 " + line);
+            }
             if (total < 0 || polCount < 0 || scanReadFailed)
             {
                 sb.AppendLine("检测中有读取失败，残留状态未知，不能判定已清理干净。");
@@ -1507,7 +1405,7 @@ namespace WinTune
                 sb.AppendLine("共检测到残留 " + total + " 处（组策略 " + CountText(policyCount)
                     + "、Edge 策略 " + CountText(edgeCount) + "、MDM 登记/策略 " + CountText(mdmCount)
                     + "），本地组策略文件 " + CountText(polCount) + " 个。");
-                sb.AppendLine("处理：全部勾选本页清理项后点「优化」（含本地组策略文件），");
+                sb.AppendLine("处理：全部勾选本页清理项后点「优化」（组策略项含本地组策略文件），");
                 sb.AppendLine("完成后注销或重启，再点本检测复查；仍有残留把本结果复制出来对照。");
                 if (domainJoined || cloudJoin > 0 || enrollCount > 0)
                     sb.AppendLine("注意：本机疑似域/MDM 管理，策略会被重新下发，彻底解除需退出域/取消登记。");

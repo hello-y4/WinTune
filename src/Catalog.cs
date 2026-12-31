@@ -568,7 +568,6 @@ namespace WinTune
                 { "org_clean_policy", "org_policy" },
                 { "org_clean_edge_policy", "org_edge" },
                 { "org_clean_mdm", "org_mdm" },
-                { "org_clean_local_gpo", "org_gpo" },
             };
             foreach (TuneItem t in L)
             {

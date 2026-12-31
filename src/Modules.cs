@@ -783,15 +783,13 @@ namespace WinTune
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig")));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
-            // 顺序为策略键 -> Edge -> MDM -> 本地组策略文件，完成后注销/重启生效。
-            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含开始菜单/更新策略）", "删除 HKLM/HKCU 的 Policies 策略键（Explorer、Personalization、CloudContent、WindowsUpdate、DataCollection、System、Defender、OneDrive 等，含 WOW6432Node），并删 CurrentVersion\\Policies\\Explorer/System 里的限制值（如 HideRecentlyAddedApps、NoStartMenuMFUprogramsList，保留 UAC 默认值）。WinTune 已优化项自己写的普通键/策略值自动跳过保留。不备份直接删，不可逆，还原时不恢复。", CA, A, LO, ""),
+            // 顺序为策略键（含本地组策略文件）-> Edge -> MDM，完成后注销/重启生效。
+            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含本地组策略文件）", "整树删除 HKLM/HKCU 的 Policies\\Microsoft 策略键（Edge 除外，含 WOW6432Node）与 CurrentVersion\\Policies 限制值（保留 UAC 等普通系统值），并删 GroupPolicy/GroupPolicyUsers 里的 Registry.pol、Preferences 首选项 XML 与 Scripts 脚本文件（不删文件刷新组策略会重新应用限制）。WinTune 已优化项自己写的普通键/策略值自动跳过保留。不备份直接删，不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.PolicyCleanCommand(), null, 600));
             L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理 Edge 浏览器策略注册表项", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.EdgeCleanCommand(), null, 300));
             L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理 MDM 与组织登记残留", "只删登记/策略子键：有效 MDM 登记（ProviderID/UPN）、PolicyManager\\current 策略（保留 providers/default 骨架与 knobs）、OMADM 账户、DMClient 登记 GUID、EnterpriseResourceManager 登记 GUID、WorkplaceJoin 租户与 EnterpriseMgmt 计划任务，绝不整键删系统骨架根（整键删会让 Windows 设置闪退）。不备份直接删，删不掉的取所有权重试并逐项回读，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.MdmCleanCommand(), null, 900));
-            L.Add(CmdT(I(ORG, "org_clean_local_gpo", "组策略", "清理本地组策略文件（Registry.pol 等）", "直接删 GroupPolicy/GroupPolicyUsers 里的 Registry.pol、Preferences 首选项 XML 与 Scripts 脚本文件，不备份到系统盘（保留目录骨架与 Group Policy 历史/状态键，整键删会让组策略/设置异常）。只删注册表不删这些文件，刷新组策略会把限制重新应用。不可逆，还原时不恢复。", CA, A, LO, ""),
-                OrgPolicy.LocalGpoCleanCommand(), null, 300));
 
 
             L.Add(I(SYS, "sys_no_uac_shield", "桌面", "去除 UAC 小盾牌", "图标不再显示 UAC 盾牌覆盖标记。", OP, A, EX, "",

@@ -2616,7 +2616,7 @@ namespace WinTune
                 case "defrag_schedule_off": case "trim_on":
                 case "lan_profile_private": case "svc_auto": case "svc_stop": case "svc_opt":
                 case "restore_point_off": case "homegroup_off": case "troubleshoot_svc_off":
-                case "org_policy": case "org_edge": case "org_mdm": case "org_gpo":
+                case "org_policy": case "org_edge": case "org_mdm":
                 case "mp_pua": case "mp_cloud": case "mp_rtp_off":
                 case "qos_off": case "llmnr_fw": case "edge_pref":
                     return true;
@@ -2757,7 +2757,6 @@ namespace WinTune
                 case "org_policy": return OrgState("policy");
                 case "org_edge": return OrgState("edge");
                 case "org_mdm": return OrgState("mdm");
-                case "org_gpo": return OrgState("gpo");
             }
             return null;
         }
@@ -2903,10 +2902,9 @@ namespace WinTune
                 case "lan_anonymous": return "RestrictAnonymous=" + Show(RegVal(LSA, "restrictanonymous")) + "，RestrictAnonymousSAM=" + Show(RegVal(LSA, "restrictanonymoussam")) + "，EveryoneIncludesAnonymous=" + Show(RegVal(LSA, "everyoneincludesanonymous")) + "（不存在=0/1/0）";
                 case "lan_blank_password": return "LimitBlankPasswordUse=" + Show(RegVal(LSA, "LimitBlankPasswordUse")) + "，ForceGuest=" + Show(RegVal(LSA, "ForceGuest")) + "（不存在=1/0）";
                 case "find_my_device": return "LocationSyncEnabled=" + Show(RegVal(@"SOFTWARE\Microsoft\MdmCommon\SettingValues", "LocationSyncEnabled")) + "（不存在=1 开启），AllowFindMyDevice 策略残留=" + Show(RegVal(@"SOFTWARE\Policies\Microsoft\FindMyDevice", "AllowFindMyDevice")) + "（存在即触发组织管理提示，优化时删除）";
-                case "org_policy": return OrgDetail("残留组策略值 ", "policy", "个（空骨架键不计）");
+                case "org_policy": return OrgDetail("残留组策略值/文件 ", "policy", "个（空骨架键不计，含 Registry.pol 等文件）");
                 case "org_edge": return OrgDetail("残留 Edge 策略值 ", "edge", "个（空骨架键不计）");
                 case "org_mdm": return OrgDetail("残留 MDM 登记/策略/任务 ", "mdm", "处（系统骨架/默认值不计）");
-                case "org_gpo": return OrgDetail("组策略残留文件 ", "gpo", "个（Registry.pol/Preferences/Scripts）");
                 case "restore_point_off": return RestorePointDetail();
                 case "homegroup_off": return "家庭组服务状态 = " + Show(ServicesStartState(
                     new string[] { "HomeGroupListener", "HomeGroupProvider" }, 4))

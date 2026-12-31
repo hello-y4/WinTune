@@ -1,1 +1,1 @@
-cdbcf08cdc56fbed6e83f39d8b5163c7dedfa731225c67ec29c9dd22f1e9ef2d  dist/WinTune.exe
+35b8990f13ea0a4aa259cf2f79f2f1c554d93570ff39bc80c72e174d22bb037f  dist/WinTune.exe
