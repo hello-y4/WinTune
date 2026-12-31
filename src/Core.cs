@@ -1113,7 +1113,70 @@ namespace WinTune
                 @"(^|[&|]\s*)dism(\.exe)?\b",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
+        // cmd /c 整条命令行有 8191 字符上限（组织清理脚本已超，
+        // 实测报「命令行太长」两项全失败）。超长 PowerShell -Command
+        // 在执行时落临时 .ps1 改走 -File，命令行只剩短路径；
+        // 脚本内容与退出码不变，执行完删临时文件。
+        static string PrepareCommand(string command, out string tempScript)
+        {
+            tempScript = null;
+            if (command == null || command.Length <= 7500) return command;
+            System.Text.RegularExpressions.Match m =
+                System.Text.RegularExpressions.Regex.Match(command,
+                    @"^\s*powershell(?:\.exe)?(?:\s+(?<flags>.*?))?\s+-Command\s+""(?<script>.*)""\s*$",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase
+                    | System.Text.RegularExpressions.RegexOptions.Singleline);
+            if (!m.Success) return command;
+            string flags = m.Groups["flags"].Value.Trim();
+            string script = m.Groups["script"].Value;
+            if (script.Trim().Length == 0) return command;
+            // 参数只接受普通开关，避免把复合命令误拆
+            if (!System.Text.RegularExpressions.Regex.IsMatch(flags,
+                    @"^[A-Za-z0-9 _\.\-]*$")) return command;
+            if (flags.IndexOf("-File", StringComparison.OrdinalIgnoreCase) >= 0
+                || flags.IndexOf("-EncodedCommand",
+                    StringComparison.OrdinalIgnoreCase) >= 0) return command;
+            try
+            {
+                string file = Path.Combine(Path.GetTempPath(),
+                    "WinTune-ps-" + Guid.NewGuid().ToString("N").Substring(0, 12)
+                    + ".ps1");
+                // UTF8 带 BOM：PowerShell 5.1 才能正确读中文
+                File.WriteAllText(file, script, new UTF8Encoding(true));
+                tempScript = file;
+                Logger.Log("命令过长（" + command.Length
+                    + " 字符），改走临时脚本 " + file);
+                return "powershell.exe "
+                    + (flags.Length > 0 ? flags + " " : "")
+                    + "-File \"" + file + "\"";
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("写临时脚本失败，仍按原命令执行: " + ex.Message);
+                tempScript = null;
+                return command;
+            }
+        }
+
         public static int Run(string command, out string output, int timeoutSec)
+        {
+            output = "";
+            string tempScript;
+            string prepared = PrepareCommand(command, out tempScript);
+            try
+            {
+                return RunCore(prepared, out output, timeoutSec);
+            }
+            finally
+            {
+                if (tempScript != null)
+                {
+                    try { File.Delete(tempScript); } catch { }
+                }
+            }
+        }
+
+        static int RunCore(string command, out string output, int timeoutSec)
         {
             output = "";
             // DISM 服务组件存储耗时长且中途强杀可能损坏组件存储：
