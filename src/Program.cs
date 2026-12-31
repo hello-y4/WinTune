@@ -55,9 +55,14 @@ namespace WinTune
                 {
                     try { Logger.Log("未处理异常(AppDomain): " + e.ExceptionObject); } catch { }
                 };
-                MintTheme.Refresh(); // 薄荷绿主题，浅色/深色跟随系统
                 AppPaths.Init();
+                // 上次崩溃/强杀留下的临时文件/服务/任务，启动时先清
+                // （单实例锁已拿到，不会误删另一实例正在用的）。
+                ExitCleanup.Run();
                 Reg.Sys = SysDetect.Detect();
+                // 主题在 SysDetect 后读：提权且桌面用户不同时读桌面用户
+                // 的 AppsUseLightTheme，而不是管理员的。
+                MintTheme.Refresh(); // 薄荷绿主题，浅色/深色跟随系统
                 Logger.Log("启动 " + Reg.Sys.Summary + " 便携目录=" + AppPaths.BaseDir);
                 Application.Run(new MainForm());
             }
@@ -77,6 +82,9 @@ namespace WinTune
 
         ListBox nav;
         Panel content;
+        // 当前页布局回调单槽位：content 长驻，页面 Resize 处理器
+        // 只挂一个，旧页闭包不累积、窗口缩放不遍历历史处理器。
+        Action contentLayout;
         Label sysLabel;
         // registry page controls
         ListView list;
@@ -84,7 +92,16 @@ namespace WinTune
         Label detailLabel, countLabel;
         MintProgressBar progress;
 
-        List<TuneItem> allItems;
+        List<TuneItem> allItems = new List<TuneItem>();
+        bool catalogLoaded = false;
+        bool exitCleanupDone = false;
+        // 搜索预计算文本（名称/说明/模块/分类/Id 拼接），每键只做
+        // 一次 IndexOf，不再逐项五字段查找。
+        readonly Dictionary<string, string> searchText =
+            new Dictionary<string, string>();
+        // 同步注册表状态短缓存时间戳：搜索连续重建不重复读注册表。
+        readonly Dictionary<string, DateTime> knownStateAt =
+            new Dictionary<string, DateTime>();
         Dictionary<string, TuneItem> byId = new Dictionary<string, TuneItem>();
         Dictionary<string, bool> pendingChecks = new Dictionary<string, bool>();
         // pendingChecks 只记勾选（值恒 true，保留字典形态兼容
@@ -133,20 +150,12 @@ namespace WinTune
         Dictionary<Control, bool> savedEnabled = new Dictionary<Control, bool>();
         int hwLoadSeq = 0;
 
-        public MainForm()
+        // 目录懒加载：首页不用目录，326 项构造+过滤+组织保护注册
+        // 不压首窗；进条目页前同步确保，Shown 后空闲预热兼顾首切页。
+        void EnsureCatalog()
         {
-            Text = "WinTune - Windows 10/11 个性化优化工具";
-            Width = 1180; Height = 760;
-            MinimumSize = new Size(1020, 620);
-            StartPosition = FormStartPosition.CenterScreen;
-            Font = SharedFont(9f, false);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            BackColor = MintTheme.Salt;
-            ForeColor = MintTheme.Ink;
-            DoubleBuffered = true;
-            SetStyle(ControlStyles.OptimizedDoubleBuffer
-                | ControlStyles.AllPaintingInWmPaint, true);
-
+            if (catalogLoaded) return;
+            catalogLoaded = true;
             allItems = Catalog.All();
             foreach (TuneItem it in allItems)
             {
@@ -168,17 +177,21 @@ namespace WinTune
                 "sys_no_troubleshoot_svc", "sys_sysmain_delayed", "sys_no_item_checkbox", "sys_cmd_context_menu", "sys_small_taskbar_icons", "sys_no_transparency", "sys_always_scrollbars", "sys_no_animation", "sys_open_maximized", "sys_notify_duration", "sys_ime_default_english", "sys_no_first_logon_anim", "sys_hide_task_view", "sys_hide_security_center_icon", "tb_hide_news", "tb_hide_widgets", "sys_no_reserved_storage", "sys_remove_onedrive", "sys_mergeide", "sys_no_crash_reboot", "sys_usb_power_off_remove", "sys_no_boot_autochk" };
             string[] secOnly = new string[] {
                 "svc_bitlocker_off", "sec_firewall_off", "sec_defender_off", "sec_wu_service_off", "sec_no_auto_driver" };
+            HashSet<string> sysOnlySet = new HashSet<string>(sysOnly);
+            HashSet<string> secOnlySet = new HashSet<string>(secOnly);
+            Dictionary<string, int> sysRank = new Dictionary<string, int>();
+            for (int ri = 0; ri < sysOnly.Length; ri++) sysRank[sysOnly[ri]] = ri;
             List<TuneItem> filtered = new List<TuneItem>();
             foreach (TuneItem it in allItems)
             {
                 // 系统优化白名单优先：sec_remote_assist_off/sec_smartscreen_off
                 // 原模块安全管理已并入安全更新，不优先会被 secOnly 过滤掉不可达；
                 // net_delivery_opt_off/net_ipv6_off 按用户清单归系统优化。
-                if (Array.IndexOf(sysOnly, it.Id) >= 0)
+                if (sysOnlySet.Contains(it.Id))
                 { it.Module = "系统优化"; filtered.Add(it); continue; }
                 if (it.Module == "安全更新" || it.Id == "svc_bitlocker_off")
                 {
-                    if (Array.IndexOf(secOnly, it.Id) >= 0)
+                    if (secOnlySet.Contains(it.Id))
                     { it.Module = "安全更新"; filtered.Add(it); }
                     continue;
                 }
@@ -194,7 +207,9 @@ namespace WinTune
                 if (!origIndex.ContainsKey(filtered[oi].Id)) origIndex[filtered[oi].Id] = oi;
             filtered.Sort(delegate(TuneItem a, TuneItem b)
             {
-                int ia = Array.IndexOf(sysOnly, a.Id), ib = Array.IndexOf(sysOnly, b.Id);
+                int ia, ib;
+                if (!sysRank.TryGetValue(a.Id, out ia)) ia = -1;
+                if (!sysRank.TryGetValue(b.Id, out ib)) ib = -1;
                 if (ia < 0) ia = 999; if (ib < 0) ib = 999;
                 int cmp = ia.CompareTo(ib);
                 if (cmp != 0) return cmp;
@@ -209,6 +224,25 @@ namespace WinTune
             // EnableLUA=1）曾与可达 sys_no_uac(=0) 同时受保护，
             // 组织清理永远删不掉该值。
             OrgPolicy.RegisterCatalog(allItems);
+
+            foreach (TuneItem t in allItems)
+                searchText[t.Id] = t.Name + "\n" + t.Description + "\n"
+                    + t.Module + "\n" + t.Category + "\n" + t.Id;
+        }
+
+        public MainForm()
+        {
+            Text = "WinTune - Windows 10/11 个性化优化工具";
+            Width = 1180; Height = 760;
+            MinimumSize = new Size(1020, 620);
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = SharedFont(9f, false);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            BackColor = MintTheme.Salt;
+            ForeColor = MintTheme.Ink;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer
+                | ControlStyles.AllPaintingInWmPaint, true);
 
             TableLayoutPanel root = new TableLayoutPanel();
             root.Dock = DockStyle.Fill;
@@ -248,15 +282,26 @@ namespace WinTune
             nav.ForeColor = MintTheme.Ink;
             nav.ItemHeight = 34;
             nav.DrawMode = DrawMode.OwnerDrawFixed;
+            Brush navSelBrush = null, navBrush = null, navBarBrush = null;
+            bool navBrushDark = false;
             nav.DrawItem += delegate(object sender, DrawItemEventArgs e)
             {
                 if (e.Index < 0) return;
+                // 画刷按主题缓存，滚动/重绘不逐项分配 GDI 对象。
+                if (navSelBrush == null || navBrushDark != MintTheme.Dark)
+                {
+                    if (navSelBrush != null) navSelBrush.Dispose();
+                    if (navBrush != null) navBrush.Dispose();
+                    if (navBarBrush != null) navBarBrush.Dispose();
+                    navSelBrush = new SolidBrush(MintTheme.Mint100);
+                    navBrush = new SolidBrush(MintTheme.Mint50);
+                    navBarBrush = new SolidBrush(MintTheme.Mint500);
+                    navBrushDark = MintTheme.Dark;
+                }
                 bool selected = (e.State & DrawItemState.Selected) != 0;
-                using (Brush b = new SolidBrush(selected ? MintTheme.Mint100 : MintTheme.Mint50))
-                    e.Graphics.FillRectangle(b, e.Bounds);
+                e.Graphics.FillRectangle(selected ? navSelBrush : navBrush, e.Bounds);
                 if (selected)
-                    using (Brush b = new SolidBrush(MintTheme.Mint500))
-                        e.Graphics.FillRectangle(b, e.Bounds.X, e.Bounds.Y, 4, e.Bounds.Height);
+                    e.Graphics.FillRectangle(navBarBrush, e.Bounds.X, e.Bounds.Y, 4, e.Bounds.Height);
                 Font font = selected
                     ? SharedFont(10.5f, true) : nav.Font;
                 TextRenderer.DrawText(e.Graphics, Convert.ToString(nav.Items[e.Index]), font,
@@ -271,11 +316,23 @@ namespace WinTune
             content = new Panel();
             content.Dock = DockStyle.Fill;
             content.BackColor = MintTheme.Mint50;
+            content.Resize += delegate
+            {
+                Action layout = contentLayout;
+                if (layout != null) layout();
+            };
             root.Controls.Add(content, 1, 1);
 
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 if (applying) { e.Cancel = true; return; }
+                // 退出自动清理残留（临时文件/服务/任务/测速监听），
+                // 不删备份/日志/配置；重启询问前先清，选重启也不漏。
+                if (!exitCleanupDone)
+                {
+                    exitCleanupDone = true;
+                    ExitCleanup.Run();
+                }
                 // 退出时统一询问是否重启（默认否）；系统关机/注销
                 // 触发的关闭不弹，避免挡住关机流程。没做过改动不弹。
                 if (e.CloseReason == CloseReason.UserClosing
@@ -290,6 +347,38 @@ namespace WinTune
             nav.SelectedIndex = 0;
             if (content.Controls.Count == 0) ShowModule("首页");
             Load += delegate { CheckJournal(); };
+            Shown += delegate
+            {
+                // 首窗已出：后台补机型探测（WMI），回来更新顶栏，
+                // 条目页在显示时刷新一次适用性/状态。
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    SysDetect.DetectMachine(Reg.Sys);
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            if (IsDisposed) return;
+                            sysLabel.Text = Reg.Sys.Summary
+                                + (AppPaths.Portable ? " · 便携模式"
+                                    : " · 数据目录在 LocalAppData");
+                            if (list != null && !list.IsDisposed
+                                && !applying) RebuildList();
+                        });
+                    }
+                    catch { }
+                });
+                // 空闲预热目录：首切条目页不现建（已进条目页则已建）。
+                System.Windows.Forms.Timer warm =
+                    new System.Windows.Forms.Timer();
+                warm.Interval = 400;
+                warm.Tick += delegate
+                {
+                    warm.Stop(); warm.Dispose();
+                    if (!IsDisposed && !applying) EnsureCatalog();
+                };
+                warm.Start();
+            };
             // 系统切换浅色/深色时跟随。具名 handler 以便关窗退订；
             // 多次通知合并为一次，切换期间冻结重绘防闪烁/半成品配色。
             themeHandler = delegate
@@ -417,6 +506,7 @@ namespace WinTune
             // 之前勾选残留的项）。
             if (module != currentModule) pendingChecks.Clear();
             currentModule = module;
+            contentLayout = null;
             list = null; searchBox = null;
             detailLabel = null; countLabel = null; progress = null;
             // 切页防闪：冻结 content 重绘 + 挂起布局，旧页移除、新页
@@ -445,7 +535,7 @@ namespace WinTune
                 else if (module == "垃圾清理") BuildCleanPage();
                 else if (module == "系统优化" || module == "共享修复" || module == "安全更新"
                     || module == "隐私控制" || module == "网络优化" || module == "磁盘优化"
-                    || module == "清理组织管理") BuildItemPage(module);
+                    || module == "清理组织管理") { EnsureCatalog(); BuildItemPage(module); }
                 else if (module == "首页") BuildHomePage();
                 else if (module == "备份还原") BuildBackupPage();
                 else if (module == "网速测试") BuildSpeedPage();
@@ -486,7 +576,7 @@ namespace WinTune
                     content.Invalidate(true);
                 }
             }
-            nav.Invalidate();
+            // nav 选中项变化自带局部重绘，不整栏 Invalidate。
         }
 
         // 递归给容器/列表开双缓冲（DoubleBuffered/SetStyle 为 protected，
@@ -502,7 +592,13 @@ namespace WinTune
         static void EnableDoubleBuffer(Control root)
         {
             if (root == null || root.IsDisposed) return;
-            try
+            // 自绘控件构造器已设双缓冲、Label 无需：跳过逐控件反射，
+            // 只给容器与原生列表设置。
+            bool need = root is Panel || root is TableLayoutPanel
+                || root is FlowLayoutPanel || root is SplitContainer
+                || root is TabPage || root is ListView || root is ListBox
+                || root is TreeView;
+            if (need) try
             {
                 System.Reflection.PropertyInfo db = DoubleBufferedProp;
                 if (db != null) db.SetValue(root, true, null);
@@ -578,13 +674,13 @@ namespace WinTune
         {
             CmdState.Invalidate();
             stateGen++;
-            lock (knownStates) knownStates.Clear();
+            lock (knownStates) { knownStates.Clear(); knownStateAt.Clear(); }
         }
         void InvalidateItemState(string id)
         {
             CmdState.Invalidate();
             stateGen++;
-            lock (knownStates) knownStates.Remove(id);
+            lock (knownStates) { knownStates.Remove(id); knownStateAt.Remove(id); }
         }
 
         // Resize 去重：bar/page/bottom 等多处 Resize 在同一次窗口缩放
@@ -1496,8 +1592,11 @@ namespace WinTune
                 && searchBox.Text.Trim().Length > 0;
         }
 
-        static bool SearchMatches(TuneItem t, string kw)
+        bool SearchMatches(TuneItem t, string kw)
         {
+            string text;
+            if (searchText.TryGetValue(t.Id, out text))
+                return text.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
             return t.Name.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0
                 || t.Description.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0
                 || t.Module.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0
@@ -1520,6 +1619,9 @@ namespace WinTune
             {
                 list.Items.Clear();
                 list.Groups.Clear();
+                Dictionary<string, ListViewGroup> groupMap =
+                    new Dictionary<string, ListViewGroup>();
+                List<ListViewItem> rows = new List<ListViewItem>();
                 string kw = (searchBox == null || searchBox.IsDisposed) ? "" : searchBox.Text.Trim();
                 bool globalSearch = GlobalSearchActive();
                 foreach (TuneItem t in allItems)
@@ -1541,8 +1643,26 @@ namespace WinTune
                     }
                     else
                     {
-                        state = Reg.State(t);
-                        lock (knownStates) knownStates[t.Id] = state;
+                        // 3 秒内重建（搜索连续输入/切页往返）复用已知
+                        // 状态不重复读注册表；应用/回滚已清缓存，
+                        // 超过 3 秒重新读，外部改动仍能反映。
+                        DateTime at;
+                        lock (knownStates)
+                        {
+                            if (!knownStates.TryGetValue(t.Id, out state)
+                                || !knownStateAt.TryGetValue(t.Id, out at)
+                                || (DateTime.Now - at).TotalMilliseconds > 3000)
+                                state = null;
+                        }
+                        if (state == null)
+                        {
+                            state = Reg.State(t);
+                            lock (knownStates)
+                            {
+                                knownStates[t.Id] = state;
+                                knownStateAt[t.Id] = DateTime.Now;
+                            }
+                        }
                     }
                     ListViewItem li = new ListViewItem(t.Name);
                     li.SubItems.Add(!applicable ? "不适用（" + reason + "）"
@@ -1551,25 +1671,31 @@ namespace WinTune
                         && t.Description.IndexOf("一次性") < 0
                         ? t.Description + "（一次性动作）" : t.Description);
                     string catName = globalSearch ? t.Module + " / " + CleanCategory(t) : CleanCategory(t);
-                    ListViewGroup grp = null;
-                    foreach (ListViewGroup g in list.Groups) if (g.Header == catName) { grp = g; break; }
-                    if (grp == null) { grp = new ListViewGroup(catName); list.Groups.Add(grp); }
+                    ListViewGroup grp;
+                    if (!groupMap.TryGetValue(catName, out grp))
+                    {
+                        grp = new ListViewGroup(catName);
+                        groupMap[catName] = grp;
+                        list.Groups.Add(grp);
+                    }
                     li.Group = grp;
                     li.Tag = t;
                     if (!applicable) li.ForeColor = MintTheme.Muted;
                     else if (state == "已优化") li.SubItems[1].ForeColor = MintTheme.Teal700;
                     else if (state == null) li.SubItems[1].ForeColor = MintTheme.Muted;
                     if (t.Risk == RiskLevel.Caution) li.ForeColor = MintTheme.Danger;
-                    list.Items.Add(li);
                     bool pendingVal;
                     bool appliedCmd;
                     lock (appliedCommandIds) appliedCmd = appliedCommandIds.Contains(t.Id);
+                    // 入表前设勾选：不触发 ItemCheck/Checked 事件链。
                     li.Checked = pendingChecks.TryGetValue(t.Id, out pendingVal) ? pendingVal
                         : (bulkClearedIds.Contains(t.Id) ? false
                             : (state == "已优化" || appliedCmd));
+                    rows.Add(li);
                 }
                 // 计数需要本模块全部慢项状态（含被搜索/不适用过滤掉的），
                 // 一并后台探；全局搜索时计数行只报显示数，不必多探。
+                list.Items.AddRange(rows.ToArray());
                 if (!globalSearch)
                     foreach (TuneItem t in allItems)
                         if (t.Module == currentModule && CmdState.IsSlow(t)
@@ -1650,7 +1776,11 @@ namespace WinTune
                     if (state == null) return;
                     // 应用/回滚期间缓存已失效：旧探测结果不写回。
                     if (genAtStart == stateGen)
-                        lock (knownStates) knownStates[t.Id] = state;
+                        lock (knownStates)
+                        {
+                            knownStates[t.Id] = state;
+                            knownStateAt[t.Id] = DateTime.Now;
+                        }
                     bool needFlush;
                     lock (probeResults)
                     {
@@ -1773,7 +1903,11 @@ namespace WinTune
                     finally { if (acquired) ProbeSemaphore.Release(); }
                     lock (states) states[t.Id] = state;
                     if (genAtStart == stateGen && state != "未知")
-                        lock (knownStates) knownStates[t.Id] = state;
+                        lock (knownStates)
+                        {
+                            knownStates[t.Id] = state;
+                            knownStateAt[t.Id] = DateTime.Now;
+                        }
                     if (System.Threading.Interlocked.Decrement(ref remaining[0]) == 0)
                     {
                         try
@@ -1811,17 +1945,22 @@ namespace WinTune
                     else if (!CmdState.IsSlow(t))
                     {
                         st = Reg.State(t);
-                        lock (knownStates) knownStates[t.Id] = st;
+                        lock (knownStates)
+                        {
+                            knownStates[t.Id] = st;
+                            knownStateAt[t.Id] = DateTime.Now;
+                        }
                         if (st == "已优化") enabled++;
                     }
                 }
             }
             int shown = (list == null || list.IsDisposed) ? 0 : list.Items.Count;
-            countLabel.Text = GlobalSearchActive()
+            string countText = GlobalSearchActive()
                 ? "全项目搜索「" + searchBox.Text.Trim() + "」显示 " + shown + " 项"
                 : "本模块已优化 " + enabled + " / " + moduleTotal
                     + " 项（不含一次性动作，列表显示 " + shown + " 项）"
                     + (statePending > 0 ? "，状态检测中、未回项暂未计入已优化…" : "");
+            if (countLabel.Text != countText) countLabel.Text = countText;
         }
 
         // 该勾选状态与当前优化状态一致、点优化不会执行任何动作。
@@ -1859,7 +1998,11 @@ namespace WinTune
             }
             if (CmdState.IsSlow(t)) { state = null; return false; }
             state = Reg.State(t);
-            lock (knownStates) knownStates[t.Id] = state;
+            lock (knownStates)
+            {
+                knownStates[t.Id] = state;
+                knownStateAt[t.Id] = DateTime.Now;
+            }
             return true;
         }
 
@@ -1916,9 +2059,10 @@ namespace WinTune
             if (detailLabel == null || detailLabel.IsDisposed) return;
             int n = CheckedCountForCurrentWindow();
             int pending = PendingCountForCurrentWindow();
-            detailLabel.Text = n == 0 && pending == 0
+            string pendingText = n == 0 && pending == 0
                 ? "当前窗口未勾选任何项。勾选后点「优化」只优化勾选项；未勾选不还原，恢复默认勾选后点「还原」。"
                 : "已勾选 " + n + " 项，待优化 " + pending + " 项，点「优化」只执行勾选项。";
+            if (detailLabel.Text != pendingText) detailLabel.Text = pendingText;
         }
 
         void ApplyPreset(string key)
@@ -2940,7 +3084,8 @@ namespace WinTune
                         CmdState.Invalidate();
                         stateGen++;
                         lock (knownStates)
-                            foreach (TuneItem t in items) knownStates.Remove(t.Id);
+                            foreach (TuneItem t in items)
+                        { knownStates.Remove(t.Id); knownStateAt.Remove(t.Id); }
                         if (!keepApplying) SetApplying(false);
                         if (failMessage != null)
                             MessageBox.Show(failMessage, "结果",

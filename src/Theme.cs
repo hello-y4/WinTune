@@ -66,10 +66,20 @@ namespace WinTune
         // 句柄未创建时先登记, HandleCreated 后补应用(只登记一次, 防重复订阅)。
         static readonly HashSet<Control> pendingNative = new HashSet<Control>();
 
+        static readonly Dictionary<IntPtr, bool> nativeThemeCache =
+            new Dictionary<IntPtr, bool>();
+
         static void NativeTheme(Control c)
         {
             try
             {
+                if (c.IsHandleCreated)
+                {
+                    bool appliedDark;
+                    if (nativeThemeCache.TryGetValue(c.Handle, out appliedDark)
+                        && appliedDark == Dark && !(c is Form))
+                        return;
+                }
                 if (!c.IsHandleCreated)
                 {
                     if (pendingNative.Add(c))
@@ -89,6 +99,12 @@ namespace WinTune
                     return;
                 }
                 SetWindowTheme(c.Handle, Dark ? "DarkMode_Explorer" : "Explorer", null);
+                if (!(c is Form))
+                {
+                    nativeThemeCache[c.Handle] = Dark;
+                    IntPtr h = c.Handle;
+                    c.Disposed += delegate { nativeThemeCache.Remove(h); };
+                }
                 if (c is Form)
                 {
                     // 深色标题栏: Win11/新 Win10 用 20, 旧 Win10(1809~1909)用 19。
@@ -107,14 +123,27 @@ namespace WinTune
             foreach (Control c in root.Controls) Apply(c);
         }
 
+        // 同色不重设：BackColor/ForeColor 赋值即使同值也触发失效与
+        // AutoSize 重测，切页全树 Apply 时逐控件浪费。
+        static void SetColors(Control c, Color back, Color fore)
+        {
+            if (c.BackColor != back) c.BackColor = back;
+            if (c.ForeColor != fore) c.ForeColor = fore;
+        }
+
         static void ApplyOne(Control c)
         {
             MintButton btn = c as MintButton;
             if (btn != null)
             {
-                if (btn.BackColor == PrimaryMarker) btn.ForeColor = OnPrimary;
-                else if (btn.BackColor == DangerMarker) btn.ForeColor = Dark ? Salt : Color.White;
-                else { btn.BackColor = Card; btn.ForeColor = Teal700; }
+                if (btn.BackColor == PrimaryMarker)
+                { if (btn.ForeColor != OnPrimary) btn.ForeColor = OnPrimary; }
+                else if (btn.BackColor == DangerMarker)
+                {
+                    Color fg = Dark ? Salt : Color.White;
+                    if (btn.ForeColor != fg) btn.ForeColor = fg;
+                }
+                else SetColors(btn, Card, Teal700);
                 btn.Invalidate();
                 return;
             }
@@ -122,50 +151,48 @@ namespace WinTune
             {
                 // 透明标签透出的是父控件 BackColor 而非 OnPaint 渐变，
                 // 底色必须同步为深绿，否则白字落在浅灰底上看不清。
-                c.BackColor = PrimaryEnd;
+                if (c.BackColor != PrimaryEnd) c.BackColor = PrimaryEnd;
                 c.Invalidate();
                 return;
             }
             Form f = c as Form;
-            if (f != null) { f.BackColor = Salt; f.ForeColor = Ink; NativeTheme(f); return; }
+            if (f != null) { SetColors(f, Salt, Ink); NativeTheme(f); return; }
             Label lb = c as Label;
             if (lb != null)
             {
                 string tag = Convert.ToString(lb.Tag);
-                lb.ForeColor = tag == "onprimary" ? OnPrimary
-                    : tag == "muted" ? Muted : Ink;
-                lb.BackColor = Color.Transparent;
+                SetColors(lb, Color.Transparent,
+                    tag == "onprimary" ? OnPrimary
+                    : tag == "muted" ? Muted : Ink);
                 return;
             }
             if (c is ListView || c is ListBox || c is TreeView)
             {
-                c.BackColor = c is ListBox && Convert.ToString(c.Tag) == "nav" ? Mint50 : Card;
-                c.ForeColor = Ink;
+                SetColors(c,
+                    c is ListBox && Convert.ToString(c.Tag) == "nav" ? Mint50 : Card,
+                    Ink);
                 NativeTheme(c);
                 c.Invalidate();
                 return;
             }
             if (c is TextBox || c is ComboBox || c is NumericUpDown || c is DateTimePicker)
             {
-                c.BackColor = Salt;
-                c.ForeColor = Ink;
+                SetColors(c, Salt, Ink);
                 NativeTheme(c);
                 return;
             }
             if (c is CheckBox || c is RadioButton || c is GroupBox)
             {
-                c.BackColor = Color.Transparent;
-                c.ForeColor = Ink;
+                SetColors(c, Color.Transparent, Ink);
                 return;
             }
             if (c is MintProgressBar || c is MintSearchPanel || c is MintDropDown)
             { c.Invalidate(); return; }
             ProgressBar pb = c as ProgressBar;
-            if (pb != null) { pb.ForeColor = Mint500; pb.BackColor = Mint100; return; }
+            if (pb != null) { SetColors(pb, Mint100, Mint500); return; }
             if (c is Panel || c is TableLayoutPanel || c is TabPage || c is SplitContainer)
             {
-                c.BackColor = Mint50;
-                c.ForeColor = Ink;
+                SetColors(c, Mint50, Ink);
             }
         }
 
@@ -236,19 +263,25 @@ namespace WinTune
         protected override void OnMouseDown(MouseEventArgs e) { down = true; Invalidate(); base.OnMouseDown(e); }
         protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
 
+        Size regionSize;
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
             if (Width > 0 && Height > 0)
             {
+                if (regionSize.Width == Width && regionSize.Height == Height
+                    && Region != null) return;
+                regionSize = new Size(Width, Height);
                 Region old = Region;
                 using (GraphicsPath p = MintTheme.Rounded(new Rectangle(0, 0, Width, Height), 8))
                     Region = new Region(p);
                 if (old != null) old.Dispose();
             }
-            else Region = null;
+            else { Region = null; regionSize = Size.Empty; }
         }
 
+        string fitKey;
+        Font fitFont;
         protected override void OnPaint(PaintEventArgs e)
         {
             if (Width <= 1 || Height <= 1) return; // 零/极小尺寸不建渐变, 防崩
@@ -298,11 +331,20 @@ namespace WinTune
             Font drawFont = Font;
             if (!WrapText && Text.Length > 0)
             {
-                float size = Font.Size;
-                while (size > 7f && TextRenderer.MeasureText(Text, drawFont).Width > textRect.Width)
+                // 缩字号结果按文本+宽度+字号缓存，悬停/滚动重绘
+                // 不再逐帧 MeasureText 循环。
+                string key = Text + "|" + textRect.Width + "|"
+                    + Font.Size.ToString("0.0");
+                if (fitKey == key && fitFont != null) drawFont = fitFont;
+                else
                 {
-                    size -= 0.5f;
-                    drawFont = SharedSmallerFont(Font, size);
+                    float size = Font.Size;
+                    while (size > 7f && TextRenderer.MeasureText(Text, drawFont).Width > textRect.Width)
+                    {
+                        size -= 0.5f;
+                        drawFont = SharedSmallerFont(Font, size);
+                    }
+                    fitKey = key; fitFont = drawFont;
                 }
             }
             TextRenderer.DrawText(g, Text, drawFont, textRect, text,
@@ -367,17 +409,23 @@ namespace WinTune
             };
         }
 
+        Size regionSize;
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
             if (Width > 0 && Height > 0)
             {
-                Region old = Region;
-                using (GraphicsPath p = MintTheme.Rounded(new Rectangle(0, 0, Width, Height), 8))
-                    Region = new Region(p);
-                if (old != null) old.Dispose();
+                if (regionSize.Width != Width || regionSize.Height != Height
+                    || Region == null)
+                {
+                    regionSize = new Size(Width, Height);
+                    Region old = Region;
+                    using (GraphicsPath p = MintTheme.Rounded(new Rectangle(0, 0, Width, Height), 8))
+                        Region = new Region(p);
+                    if (old != null) old.Dispose();
+                }
             }
-            else Region = null;
+            else { Region = null; regionSize = Size.Empty; }
             Invalidate();
         }
 
@@ -530,7 +578,7 @@ namespace WinTune
                 | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = Color.Transparent;
             marqueeTimer = new Timer();
-            marqueeTimer.Interval = 30;
+            marqueeTimer.Interval = 50;
             marqueeTimer.Tick += delegate
             {
                 marqueePos += 6;

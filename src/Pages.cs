@@ -832,7 +832,7 @@ namespace WinTune
                 verifyBox.Location = new Point(24, y);
                 verifyBox.Width = inner; verifyBox.Height = verifyH;
             };
-            content.Resize += delegate { layout(); };
+            contentLayout = layout; // 单槽位，ShowModule 切页先清，处理器不累积
             layout();
 
             Action refresh = delegate
@@ -853,7 +853,17 @@ namespace WinTune
                 }
                 lv.EndUpdate();
             };
-            target.TextChanged += delegate { refresh(); };
+            // 输入目标路径只原地更新目标列，不整表重建、不重读
+            // 当前路径注册表（逐键 refresh 会闪烁丢滚动位置）。
+            target.TextChanged += delegate
+            {
+                foreach (ListViewItem li in lv.Items)
+                {
+                    UserFolder f = li.Tag as UserFolder;
+                    if (f != null && li.SubItems.Count > 2)
+                        li.SubItems[2].Text = dstOf(f);
+                }
+            };
             refreshBtn.Click += delegate { if (!applying) refresh(); };
             refresh();
 
@@ -2796,7 +2806,7 @@ namespace WinTune
                 output.Width = inner;
                 output.Height = Math.Max(100, ch - 236 - 16);
             };
-            content.Resize += delegate { layout(); };
+            contentLayout = layout; // 单槽位，ShowModule 切页先清，处理器不累积
             layout();
         }
 
@@ -3650,7 +3660,7 @@ namespace WinTune
                 y += 28;
                 status.Location = new Point(24, y); status.Width = inner;
             };
-            content.Resize += delegate { layout(); };
+            contentLayout = layout; // 单槽位，ShowModule 切页先清，处理器不累积
             layout();
 
             // 进度 UI 节流：枚举/删除逐文件回调只合并到 150ms 刷一次，
@@ -4240,7 +4250,7 @@ namespace WinTune
                 RightAlignButtons(24 + inner, 92 + lvH + 8,
                     disable, enableBtn, refreshBtn, openFolder);
             };
-            content.Resize += delegate { layout(); };
+            contentLayout = layout; // 单槽位，ShowModule 切页先清，处理器不累积
             layout();
         }
 
@@ -5135,7 +5145,7 @@ namespace WinTune
                 status.Width = inner;
                 RightAlignButtons(cw - 24, btnY, scanBtn, checkAll, cleanBtn);
             };
-            content.Resize += delegate { layout(); };
+            contentLayout = layout; // 单槽位，ShowModule 切页先清，处理器不累积
             layout();
         }
 
@@ -5420,7 +5430,7 @@ namespace WinTune
                 RightAlignButtons(cw - 24, btnY,
                     analyze, openFolder, copyBtn, refreshBtn);
             };
-            content.Resize += delegate { layout(); };
+            contentLayout = layout; // 单槽位，ShowModule 切页先清，处理器不累积
             layout();
         }
 
@@ -5679,7 +5689,7 @@ namespace WinTune
                 lv.Columns[4].Width = Math.Max(140, inner - 300 - 80 - 90 - 90);
                 RightAlignButtons(24 + inner, 92 + lvH + 8, disable, enableBtn, refreshBtn);
             };
-            content.Resize += delegate { layout(); };
+            contentLayout = layout; // 单槽位，ShowModule 切页先清，处理器不累积
             layout();
         }
 
@@ -6478,7 +6488,12 @@ namespace WinTune
                                             .ToLowerInvariant();
                                         if (!seen.Add(dedupKey)) continue;
                                         string installLoc = Convert.ToString(k.GetValue("InstallLocation"));
-                                        list.Add(new string[] { name, version, publisher, cmd, r[0], r[1], sub, installLoc });
+                                        // 分类/排序序在加载时算好存入，搜索重建
+                                        // 不再逐比较重算分类（原比较器每比一次
+                                        // 算两遍 AppCategory 并分配关键词数组）。
+                                        string cat = AppCategory(name, publisher);
+                                        list.Add(new string[] { name, version, publisher, cmd, r[0], r[1], sub, installLoc,
+                                            cat, AppCategoryOrder(cat).ToString() });
                                     }
                                 }
                                 catch { }
@@ -6487,10 +6502,18 @@ namespace WinTune
                     }
                     catch { }
                 }
-                list.Sort(delegate(string[] a, string[] b) { return string.Compare(a[0], b[0], true); });
+                list.Sort(delegate(string[] a, string[] b)
+                {
+                    int c = int.Parse(a[9]).CompareTo(int.Parse(b[9]));
+                    if (c != 0) return c;
+                    return string.Compare(a[0], b[0], true);
+                });
                 return list;
             };
-            List<string[]> apps = loadApps();
+            // 后台加载：三处 Uninstall 注册表枚举不卡切页，列表先出
+            // 占位，读完回填。刷新按钮重建页面重新加载。
+            List<string[]> apps = new List<string[]>();
+            bool appsLoaded = false;
             // 复查：卸载注册表项是否仍在（读失败按仍在处理，不假报已卸载）
             Func<string[], bool> stillRegistered = delegate(string[] a)
             {
@@ -6522,18 +6545,11 @@ namespace WinTune
                 }
                 lv.BeginUpdate(); lv.Items.Clear(); lv.Groups.Clear();
                 string kw = search.Text.Trim();
-                List<string[]> sorted = new List<string[]>(apps);
-                sorted.Sort(delegate(string[] a, string[] b)
-                {
-                    int c = AppCategoryOrder(AppCategory(a[0], a[2]))
-                        .CompareTo(AppCategoryOrder(AppCategory(b[0], b[2])));
-                    if (c != 0) return c;
-                    return string.Compare(a[0], b[0], true);
-                });
                 Dictionary<string, ListViewGroup> groups = new Dictionary<string, ListViewGroup>();
-                foreach (string[] a in sorted)
+                List<ListViewItem> rows = new List<ListViewItem>();
+                foreach (string[] a in apps)
                 {
-                    string cat = AppCategory(a[0], a[2]);
+                    string cat = a.Length > 8 ? a[8] : AppCategory(a[0], a[2]);
                     if (kw.Length > 0 && a[0].IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0
                         && cat.IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0) continue;
                     ListViewGroup grp;
@@ -6548,20 +6564,53 @@ namespace WinTune
                     li.SubItems.Add(cat); li.SubItems.Add(a[1]); li.SubItems.Add(a[2]);
                     li.Tag = a;
                     li.Checked = checkedApps.Contains(a[4] + "|" + a[5] + "|" + a[6]);
-                    lv.Items.Add(li);
+                    rows.Add(li);
                 }
+                lv.Items.AddRange(rows.ToArray());
                 lv.EndUpdate();
                 if (hint != null && !hint.IsDisposed)
-                    hint.Text = kw.Length > 0
+                    hint.Text = !appsLoaded
+                        ? "正在读取已安装软件列表…"
+                        : kw.Length > 0
                         ? "筛选 " + lv.Items.Count + " / 共 " + apps.Count
                             + " 个软件（已勾选 " + checkedApps.Count + " 个，搜索不丢勾选）。"
                         : "共 " + apps.Count + " 个软件。勾选后点卸载，会依次运行各自的卸载程序。";
             };
-            search.TextChanged += delegate { if (!applying) fill(); };
+            // 搜索防抖 200ms：连续输入不逐键全量重建列表。
+            System.Windows.Forms.Timer searchDebounce =
+                new System.Windows.Forms.Timer();
+            searchDebounce.Interval = 200;
+            searchDebounce.Tick += delegate
+            {
+                searchDebounce.Stop();
+                if (!lv.IsDisposed && !applying) fill();
+            };
+            lv.Disposed += delegate { searchDebounce.Stop(); searchDebounce.Dispose(); };
+            search.TextChanged += delegate
+            {
+                if (applying) return;
+                searchDebounce.Stop(); searchDebounce.Start();
+            };
             fill();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<string[]> loaded = null;
+                try { loaded = loadApps(); } catch { }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (lv.IsDisposed) return;
+                        if (loaded != null) apps = loaded;
+                        appsLoaded = true;
+                        fill();
+                    });
+                }
+                catch { }
+            });
 
             Panel bottom = new Panel(); bottom.Dock = DockStyle.Fill;
-            hint = MakeLabel("共 " + apps.Count + " 个软件。勾选后点卸载，会依次运行各自的卸载程序。", 12, 16, 9.5f, false);
+            hint = MakeLabel("正在读取已安装软件列表…", 12, 16, 9.5f, false);
             bottom.Controls.Add(hint);
             bool uninstallBusy = false;
             Button refresh = MakeButton("刷新", 0, 10);
@@ -6846,14 +6895,23 @@ namespace WinTune
             return false;
         }
 
+        static Type wshType;
+        static object wshShell;
         // 解析 .lnk 目标（WScript.Shell），失败返回 null；args 输出快捷方式参数。
+        // Shell COM 实例复用：原每 .lnk 新建一个，扫描几十个快捷方式
+        // 逐个建/释 COM 对象是工具页切页卡顿主因。
         static string ResolveLnkTarget(string lnk, out string args)
         {
             args = "";
             try
             {
-                Type shell = Type.GetTypeFromProgID("WScript.Shell");
-                object ws = Activator.CreateInstance(shell);
+                if (wshShell == null)
+                {
+                    wshType = Type.GetTypeFromProgID("WScript.Shell");
+                    wshShell = Activator.CreateInstance(wshType);
+                }
+                Type shell = wshType;
+                object ws = wshShell;
                 object sc = null;
                 try
                 {
@@ -6873,7 +6931,7 @@ namespace WinTune
                 finally
                 {
                     if (sc != null) System.Runtime.InteropServices.Marshal.ReleaseComObject(sc);
-                    System.Runtime.InteropServices.Marshal.ReleaseComObject(ws);
+                    // ws 复用不释放（进程退出自动回收）
                 }
             }
             catch { return null; }
@@ -6892,8 +6950,12 @@ namespace WinTune
         // 1) 开始菜单「Windows 工具 / 管理工具」文件夹里的快捷方式（本机有什么显示什么）；
         // 2) System32 常见工具探测补齐（快捷方式里没有的，如控制面板、运行）；
         // 只保留目标文件真实存在的，按名称排序。
+        static List<WinToolEntry> winToolsCache;
         static List<WinToolEntry> ScanWinTools()
         {
+            // 工具集一次运行内基本不变：缓存扫描结果，切回页面不重扫
+            // 开始菜单/COM 解析。重启软件即刷新。
+            if (winToolsCache != null) return winToolsCache;
             List<WinToolEntry> tools = new List<WinToolEntry>();
             HashSet<string> seenNames = new HashSet<string>();
             HashSet<string> seenTargets = new HashSet<string>();
@@ -7031,6 +7093,7 @@ namespace WinTune
                     System.Globalization.CultureInfo.CurrentCulture,
                     System.Globalization.CompareOptions.IgnoreCase);
             });
+            winToolsCache = tools;
             return tools;
         }
 
@@ -7364,7 +7427,7 @@ namespace WinTune
                 status.Location = new Point(24, 232 + result.Height + 10);
                 status.Width = inner;
             };
-            content.Resize += delegate { layout(); };
+            contentLayout = layout; // 单槽位，ShowModule 切页先清，处理器不累积
             layout();
         }
 
@@ -7446,9 +7509,9 @@ namespace WinTune
                         {
                             b.Width = w;
                             b.Height = 52;
-                            Font old = b.Font;
+                            // FitToolFont 返回共享缓存字体，禁止 Dispose，
+                            // 否则其它共用该字体的控件绘制会失效。
                             b.Font = FitToolFont(b.Text, w, 52);
-                            if (old != null) old.Dispose();
                         }
                     }
                 }

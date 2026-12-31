@@ -63,9 +63,16 @@ namespace WinTune
             Directory.CreateDirectory(ConfigDir);
             Directory.CreateDirectory(BackupDir);
             Directory.CreateDirectory(LogDir);
-            MigrateOld(Path.Combine(BaseDir, "Config"), ConfigDir);
-            MigrateOld(Path.Combine(BaseDir, "Backup"), BackupDir);
-            MigrateOld(Path.Combine(BaseDir, "Logs"), LogDir);
+            // 旧目录迁移只做一次：冲突文件按设计保留在旧目录，
+            // 无标记时每次启动都递归枚举旧 Config/Backup/Logs 全树。
+            string migratedMark = Path.Combine(dataDir, ".migrated");
+            if (!File.Exists(migratedMark))
+            {
+                MigrateOld(Path.Combine(BaseDir, "Config"), ConfigDir);
+                MigrateOld(Path.Combine(BaseDir, "Backup"), BackupDir);
+                MigrateOld(Path.Combine(BaseDir, "Logs"), LogDir);
+                try { File.WriteAllText(migratedMark, "1"); } catch { }
+            }
         }
         static void MigrateOld(string oldDir, string newDir)
         {
@@ -194,14 +201,54 @@ namespace WinTune
                 }
                 catch { s.UserSid = s.CurrentSid; }
             }
-            DetectMachine(s);
+            // Machine type (battery/chassis WMI) is deferred: it only
+            // affects the title text and DesktopOnly applicability, and
+            // WMI cold queries delayed first window. MainForm runs
+            // DetectMachine in background after Shown and refreshes.
             return s;
         }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr h);
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool GetTokenInformation(IntPtr token, int infoClass,
+            IntPtr info, int length, out int needed);
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", CharSet =
+            System.Runtime.InteropServices.CharSet.Auto, SetLastError = true)]
+        static extern bool ConvertSidToStringSid(IntPtr sid, out IntPtr strSid);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr p);
 
         static string GetExplorerOwnerSid()
         {
             // Prefer the explorer in our own session (multi-user / RDP:
             // the first explorer overall may belong to another desktop).
+            // Native token read first: WMI Win32_Process enumeration +
+            // GetOwnerSid per explorer was a visible chunk of startup.
+            try
+            {
+                int mySession = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+                foreach (System.Diagnostics.Process proc in
+                    System.Diagnostics.Process.GetProcessesByName("explorer"))
+                {
+                    using (proc)
+                    {
+                        try
+                        {
+                            if (proc.SessionId != mySession) continue;
+                            string sid = ProcessOwnerSid(proc.Id);
+                            if (!string.IsNullOrEmpty(sid)) return sid;
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            // Fallback: WMI (e.g. token access denied in odd sessions).
             try
             {
                 int mySession = System.Diagnostics.Process.GetCurrentProcess().SessionId;
@@ -224,23 +271,94 @@ namespace WinTune
             return "";
         }
 
-        static void DetectMachine(SysInfo s)
+        static string ProcessOwnerSid(int pid)
+        {
+            IntPtr process = OpenProcess(0x1000 /*QUERY_LIMITED*/, false, pid);
+            if (process == IntPtr.Zero) return "";
+            try
+            {
+                IntPtr token;
+                if (!OpenProcessToken(process, 0x0008 /*TOKEN_QUERY*/, out token))
+                    return "";
+                try
+                {
+                    int needed;
+                    GetTokenInformation(token, 1 /*TokenUser*/, IntPtr.Zero, 0, out needed);
+                    if (needed <= 0) return "";
+                    IntPtr buf = System.Runtime.InteropServices.Marshal.AllocHGlobal(needed);
+                    try
+                    {
+                        if (!GetTokenInformation(token, 1, buf, needed, out needed))
+                            return "";
+                        IntPtr sidPtr = System.Runtime.InteropServices.Marshal.ReadIntPtr(buf);
+                        IntPtr strPtr;
+                        if (!ConvertSidToStringSid(sidPtr, out strPtr)) return "";
+                        try
+                        {
+                            return System.Runtime.InteropServices.Marshal
+                                .PtrToStringAuto(strPtr) ?? "";
+                        }
+                        finally { LocalFree(strPtr); }
+                    }
+                    finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(buf); }
+                }
+                finally { CloseHandle(token); }
+            }
+            finally { CloseHandle(process); }
+        }
+
+        public static void DetectMachine(SysInfo s)
         {
             try
             {
+                // Two WMI queries in parallel: startup waits for the slower
+                // one instead of the sum (each can take ~100ms+ cold).
                 bool hasBattery = false;
-                using (ManagementObjectSearcher q = new ManagementObjectSearcher("SELECT * FROM Win32_Battery"))
-                {
-                    foreach (ManagementObject mo in q.Get()) { hasBattery = true; break; }
-                }
                 int chassis = 0;
-                using (ManagementObjectSearcher q = new ManagementObjectSearcher("SELECT ChassisTypes FROM Win32_SystemEnclosure"))
+                using (System.Threading.ManualResetEvent done =
+                    new System.Threading.ManualResetEvent(false))
                 {
-                    foreach (ManagementObject mo in q.Get())
+                    int[] remaining = new int[] { 2 };
+                    System.Threading.ThreadPool.QueueUserWorkItem(delegate
                     {
-                        ushort[] types = mo["ChassisTypes"] as ushort[];
-                        if (types != null && types.Length > 0) chassis = types[0];
-                    }
+                        try
+                        {
+                            using (ManagementObjectSearcher q = new ManagementObjectSearcher(
+                                "SELECT * FROM Win32_Battery"))
+                            {
+                                foreach (ManagementObject mo in q.Get())
+                                { hasBattery = true; break; }
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (System.Threading.Interlocked.Decrement(
+                                ref remaining[0]) == 0) done.Set();
+                        }
+                    });
+                    System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            using (ManagementObjectSearcher q = new ManagementObjectSearcher(
+                                "SELECT ChassisTypes FROM Win32_SystemEnclosure"))
+                            {
+                                foreach (ManagementObject mo in q.Get())
+                                {
+                                    ushort[] types = mo["ChassisTypes"] as ushort[];
+                                    if (types != null && types.Length > 0) chassis = types[0];
+                                }
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (System.Threading.Interlocked.Decrement(
+                                ref remaining[0]) == 0) done.Set();
+                        }
+                    });
+                    done.WaitOne();
                 }
                 // 8/9/10/11/12/14/18/21/30/31/32 = portable/laptop/tablet types
                 int[] laptopTypes = new int[] { 8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32 };
@@ -484,6 +602,8 @@ namespace WinTune
 
         // returns string representation, null = absent. Throws on read failure
         // (access denied etc.) so callers never mistake failure for "absent".
+        static readonly object AbsentSentinel = new object();
+
         public static string Read(RegEntry e)
         {
             string value, kind;
@@ -501,12 +621,13 @@ namespace WinTune
             using (RegistryKey k = baseKey.OpenSubKey(FullPath(e.Hive, e.Path), false))
             {
                 if (k == null) return false;
-                bool exists = false;
-                foreach (string n in k.GetValueNames())
-                    if (string.Equals(n, e.Name, StringComparison.OrdinalIgnoreCase)) { exists = true; break; }
-                if (!exists) return false;
+                // Sentinel default distinguishes absent from present-null
+                // without enumerating every value name in the key (keys
+                // with hundreds of values made list rebuilds crawl).
+                object v = k.GetValue(e.Name, AbsentSentinel,
+                    RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (object.ReferenceEquals(v, AbsentSentinel)) return false;
                 RegistryValueKind vk = k.GetValueKind(e.Name);
-                object v = k.GetValue(e.Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
                 kind = KindName(vk);
                 if (v == null) { value = ""; return true; }
                 if (v is int) value = ((uint)(int)v).ToString();
@@ -589,14 +710,14 @@ namespace WinTune
                         // EXPAND_SZ/MULTI_SZ/QWORD (e.g. %SystemRoot% paths).
                         try
                         {
-                            foreach (string n in k.GetValueNames())
+                            object curVal = k.GetValue(e.Name, AbsentSentinel,
+                                RegistryValueOptions.DoNotExpandEnvironmentNames);
+                            if (!object.ReferenceEquals(curVal, AbsentSentinel))
                             {
-                                if (!string.Equals(n, e.Name, StringComparison.OrdinalIgnoreCase)) continue;
                                 RegistryValueKind cur = k.GetValueKind(e.Name);
                                 if (useKind == "STRING" && cur == RegistryValueKind.ExpandString) useKind = "EXPAND_SZ";
                                 else if (useKind == "STRING" && cur == RegistryValueKind.MultiString) useKind = "MULTI_SZ";
                                 else if (useKind == "DWORD" && cur == RegistryValueKind.QWord) useKind = "QWORD";
-                                break;
                             }
                         }
                         catch { }
@@ -651,15 +772,30 @@ namespace WinTune
             return b;
         }
 
+        // Applicable depends only on Sys (fixed at startup) + item fields:
+        // cache per item; list rebuild/count/pending used to re-derive it
+        // for every item several times per refresh.
+        static readonly Dictionary<TuneItem, string> ApplicableCache =
+            new Dictionary<TuneItem, string>();
+
         public static bool Applicable(TuneItem t, out string reason)
         {
+            lock (ApplicableCache)
+            {
+                if (ApplicableCache.TryGetValue(t, out reason))
+                    return reason.Length == 0;
+            }
             reason = "";
-            if (t.Os == OsScope.Win10 && Sys.IsWin11) { reason = "仅 Windows 10"; return false; }
-            if (t.Os == OsScope.Win11 && !Sys.IsWin11) { reason = "仅 Windows 11"; return false; }
-            if (t.MinBuild > 0 && Sys.Build < t.MinBuild) { reason = "需内部版本 " + t.MinBuild + "+"; return false; }
-            if (t.MaxBuild > 0 && Sys.Build > t.MaxBuild) { reason = "内部版本过高"; return false; }
-            if (t.DesktopOnly && Sys.MachineKnown && Sys.IsLaptop) { reason = "仅台式机"; return false; }
-            return true;
+            if (t.Os == OsScope.Win10 && Sys.IsWin11) reason = "仅 Windows 10";
+            else if (t.Os == OsScope.Win11 && !Sys.IsWin11) reason = "仅 Windows 11";
+            else if (t.MinBuild > 0 && Sys.Build < t.MinBuild) reason = "需内部版本 " + t.MinBuild + "+";
+            else if (t.MaxBuild > 0 && Sys.Build > t.MaxBuild) reason = "内部版本过高";
+            else if (t.DesktopOnly && Sys.MachineKnown && Sys.IsLaptop) reason = "仅台式机";
+            // DesktopOnly verdict may change when deferred machine
+            // detection lands; don't cache it before then.
+            if (!t.DesktopOnly || Sys.MachineKnown)
+                lock (ApplicableCache) ApplicableCache[t] = reason;
+            return reason.Length == 0;
         }
 
         // 已优化 / 默认 / 自定义
@@ -4471,6 +4607,132 @@ namespace WinTune
             }
             if (fail == 0) Snapshots.Remove(t.Id);
             return fail;
+        }
+    }
+
+    // 退出自动清理残留：只删 WinTune 自己创建的一次性临时物——
+    // 超长命令临时 .ps1、组织清理 keep 清单、SYSTEM 兜底脚本/清单/
+    // 结果、注册表清理 SYSTEM 服务、组织清理 SYSTEM 计划任务、
+    // 原子写 .tmp-* 残片、内网测速服务端监听。
+    // 不删用户备份/日志/配置：WinTuneData 下 Backup/Logs/Config
+    // 内容、journal.txt（事务回滚）、migrate-state（继续迁移）、
+    // install-snapshot、C 盘旧 Policy/GPO 备份目录一律保留。
+    public static class ExitCleanup
+    {
+        static int DeletePattern(string dir, string pattern)
+        {
+            int n = 0;
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
+                foreach (string f in Directory.GetFiles(dir, pattern))
+                {
+                    try { File.Delete(f); n++; } catch { }
+                }
+            }
+            catch { }
+            return n;
+        }
+
+        // 残留服务/任务先用注册表/任务文件快速探存在，干净时退出
+        // 不跑 sc/schtasks 全量查询拖慢关闭。
+        static List<string> ResidualServices()
+        {
+            List<string> names = new List<string>();
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Services", false))
+                {
+                    if (k != null)
+                        foreach (string sub in k.GetSubKeyNames())
+                            if (sub.StartsWith("WinTuneRegClean-",
+                                StringComparison.OrdinalIgnoreCase))
+                                names.Add(sub);
+                }
+            }
+            catch { }
+            return names;
+        }
+
+        static List<string> ResidualTasks()
+        {
+            List<string> names = new List<string>();
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.System),
+                    "Tasks");
+                if (Directory.Exists(dir))
+                    foreach (string f in Directory.GetFiles(dir,
+                        "WinTuneOrgClean-*"))
+                        names.Add(Path.GetFileName(f));
+            }
+            catch { }
+            return names;
+        }
+
+        public static void Run()
+        {
+            try
+            {
+                int files = 0, services = 0, tasks = 0;
+                try { LanSpeedServer.Stop(); } catch { }
+                string temp = Path.GetTempPath();
+                files += DeletePattern(temp, "WinTune-ps-*.ps1");
+                files += DeletePattern(temp, "WinTune-keep-*.txt");
+                string winTemp = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    "Temp");
+                files += DeletePattern(winTemp, "WinTuneRegClean-*.ps1");
+                files += DeletePattern(winTemp, "WinTuneRegClean-*.ps1.result");
+                files += DeletePattern(winTemp, "WinTuneOrgClean-*.ps1");
+                files += DeletePattern(winTemp, "WinTuneOrgClean-*.txt");
+                files += DeletePattern(winTemp, "WinTuneOrgClean-*.ps1.result");
+                // 原子写残片（备份/迁移状态的 .tmp-* 中间文件），
+                // 只删残片本身，不动同目录的备份/配置/日志文件。
+                if (AppPaths.BackupDir != null)
+                    files += DeletePattern(AppPaths.BackupDir, "*.tmp-*");
+                if (AppPaths.ConfigDir != null)
+                    files += DeletePattern(AppPaths.ConfigDir, "*.tmp-*");
+                try
+                {
+                    string probe = Path.Combine(
+                        AppDomain.CurrentDomain.BaseDirectory, ".wintune_probe");
+                    if (File.Exists(probe)) { File.Delete(probe); files++; }
+                }
+                catch { }
+                // 注册表清理 SYSTEM 服务残留（正常流程已 sc delete，
+                // 崩溃/强杀时可能留下）：先停再删。
+                foreach (string svc in ResidualServices())
+                {
+                    string output;
+                    try { Runner.Run("sc.exe stop " + svc, out output, 5); }
+                    catch { }
+                    try
+                    {
+                        if (Runner.Run("sc.exe delete " + svc, out output, 5) == 0)
+                            services++;
+                    }
+                    catch { }
+                }
+                // 组织清理 SYSTEM 计划任务残留（正常流程已注销）。
+                foreach (string task in ResidualTasks())
+                {
+                    string output;
+                    try
+                    {
+                        if (Runner.Run("schtasks.exe /delete /tn \"" + task
+                            + "\" /f", out output, 5) == 0) tasks++;
+                    }
+                    catch { }
+                }
+                if (files > 0 || services > 0 || tasks > 0)
+                    Logger.Log("退出清理残留：临时文件 " + files
+                        + " 个，服务 " + services + " 个，计划任务 "
+                        + tasks + " 个（备份/日志/配置未动）");
+            }
+            catch { }
         }
     }
 }
