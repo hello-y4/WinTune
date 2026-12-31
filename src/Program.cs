@@ -105,6 +105,11 @@ namespace WinTune
         volatile int busyGen = 0;
         volatile bool operationBusy = false;
         bool themeQueued = false;
+        // 本次运行做过实际改动（优化/还原/长任务）：完成时不再弹
+        // 注销/重启询问，只记标记，退出软件时统一询问是否重启。
+        bool restartPromptPending = false;
+        bool exitRestartPromptShown = false;
+        int explorerRestarting = 0;
         int backupLoadSeq = 0;
         System.Windows.Forms.Timer searchTimer = null;
         UserPreferenceChangedEventHandler themeHandler = null;
@@ -267,7 +272,15 @@ namespace WinTune
 
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
-                if (applying) e.Cancel = true;
+                if (applying) { e.Cancel = true; return; }
+                // 退出时统一询问是否重启（默认否）；系统关机/注销
+                // 触发的关闭不弹，避免挡住关机流程。没做过改动不弹。
+                if (e.CloseReason == CloseReason.UserClosing
+                    && restartPromptPending && !exitRestartPromptShown)
+                {
+                    exitRestartPromptShown = true;
+                    AskRestartOnExit();
+                }
             };
             // SelectedIndex 0 已触发 ShowModule("首页")，不要再显式调用一遍，
             // 否则首页建两次、硬件采集跑两遍且互相覆盖。
@@ -1092,7 +1105,7 @@ namespace WinTune
                         dlg.StartPosition = FormStartPosition.CenterParent;
                         dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                         dlg.MaximizeBox = false; dlg.MinimizeBox = false;
-                        Label lb = MakeLabel("选择操作，执行完成后将注销电脑。", 16, 16, 10f, false);
+                        Label lb = MakeLabel("选择操作。退出软件时会询问是否重启。", 16, 16, 10f, false);
                         dlg.Controls.Add(lb);
                         Button off = MakeButton("禁用", 16, 56); off.Width = 150;
                         Button on = MakeButton("启用", 196, 56); on.Width = 150;
@@ -1257,7 +1270,7 @@ namespace WinTune
                     });
                 };
                 bar.Controls.Add(detect);
-                Label tip = MakeLabel("先检测看还剩哪些策略键；全部勾选点优化清理，完成后注销/重启再检测复查。域/MDM 管理的机器策略会被重新下发。", 12, 50, 8.5f, false);
+                Label tip = MakeLabel("先检测看还剩哪些策略键；全部勾选点优化清理，完成后自动重载资源管理器，退出软件时询问是否重启，重启后再检测复查。域/MDM 管理的机器策略会被重新下发。", 12, 50, 8.5f, false);
                 tip.AutoSize = false; tip.Height = 28;
                 bar.Controls.Add(tip);
                 Action layoutOrg = delegate
@@ -2129,7 +2142,7 @@ namespace WinTune
             public string Detail;
             public string Error;
             public int Skipped; // 已优化/已是默认自动跳过数
-            public int Ok; // 实际执行成功数（跳过不算），>0 才询问注销/重启
+            public int Ok; // 实际执行成功数（跳过不算），>0 才自动重载资源管理器
             public bool NeedReboot, NeedLogoff, NeedExplorer;
         }
 
@@ -2326,9 +2339,10 @@ namespace WinTune
                     MessageBox.Show("应用过程中发生异常，未成功项的勾选已保留，可重试。\n"
                         + error, "WinTune",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                // 多批只在全部结束后询问一次（批内 keepApplying 不弹）
+                // 多批只在全部结束后自动重载一次资源管理器
+                // （批内 keepApplying 不重载），不弹注销/重启询问。
                 if (aggOk > 0)
-                    AskAfterApply(aggReboot, aggLogoff, aggExplorer, false);
+                    AfterApplyCompleted(aggReboot, aggLogoff, aggExplorer, false);
             };
             Action<int> runBatch = null;
             runBatch = delegate(int idx)
@@ -2598,24 +2612,18 @@ namespace WinTune
             }
         }
 
-        // 优化/还原完成询问：有实际成功改动就弹（不再只看 Effect，
-        // 组织清理等标「立即生效」的项也要注销/重启才刷新设置页）。
-        // 只有资源管理器类时保留轻量重启 Explorer，其余给注销/重启二选一。
-        void AskAfterApply(bool needReboot, bool needLogoff,
+        // 优化/还原完成（有实际成功改动才调用）：自动重新加载
+        // 资源管理器让桌面/任务栏/右键等立即刷新，不再弹注销/
+        // 重启询问；只记标记，退出软件时统一询问是否重启。
+        void AfterApplyCompleted(bool needReboot, bool needLogoff,
             bool needExplorer, bool restoreToDefault)
         {
-            if (needExplorer && !needReboot && !needLogoff)
-            {
-                if (MessageBox.Show("部分项目重启资源管理器后生效。\n\n现在重启资源管理器吗？打开的文件夹窗口会关闭。",
-                        "重启资源管理器", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
-                    RestartExplorer();
-                return;
-            }
             string reason = needReboot ? "部分项目重启后生效。"
                 : needLogoff ? "部分项目注销后生效（重启也可以）。"
                 : (restoreToDefault ? "还原完成。" : "优化完成。")
-                    + "部分设置注销或重启后完全生效。";
-            AskLogoffOrReboot(null, reason);
+                    + "部分设置重启后完全生效。";
+            MarkRestartPending(reason);
+            RestartExplorer();
         }
 
         // 批处理异步版：确认/拦截在 UI 线程，备份/探测/逐项执行/
@@ -2956,6 +2964,7 @@ namespace WinTune
                     msg.AppendLine("备份：" + backupFile);
                     msg.AppendLine("前后对比：" + compareFile);
                     if (journalKept) msg.AppendLine("事务日志已保留，下次启动可按日志回滚。");
+                    if (ok > 0) msg.AppendLine("已自动重新加载资源管理器；退出软件时会询问是否重启。");
                     if (needReboot) msg.AppendLine("部分项目重启后生效。");
                     else if (needLogoff) msg.AppendLine("部分项目注销后生效。");
                     result.Ran = true;
@@ -2964,9 +2973,9 @@ namespace WinTune
                         + (skippedAlready > 0
                             ? "，跳过" + (restoreToDefault ? "已是默认 " : "已优化 ")
                                 + skippedAlready + " 项" : "")
+                        + (ok > 0 ? "，已自动重新加载资源管理器，退出软件时会询问是否重启" : "")
                         + (needReboot ? "，部分项目重启后生效"
-                            : needLogoff ? "，部分项目注销后生效"
-                            : needExplorer ? "，部分项目重启资源管理器后生效" : "") + "。";
+                            : needLogoff ? "，部分项目注销后生效" : "") + "。";
                 }
                 catch (Exception ex)
                 {
@@ -2988,11 +2997,11 @@ namespace WinTune
                         if (failMessage != null)
                             MessageBox.Show(failMessage, "结果",
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        // 有实际成功改动就询问注销/重启（默认稍后）；
-                        // 全跳过/全失败不弹。多批串行（keepApplying）
-                        // 由 ApplyPending 全部结束后统一弹一次。
+                        // 有实际成功改动就自动重载资源管理器；
+                        // 全跳过/全失败不重载。多批串行（keepApplying）
+                        // 由 ApplyPending 全部结束后统一重载一次。
                         if (result.Ran && result.Ok > 0 && !keepApplying)
-                            AskAfterApply(needReboot, needLogoff,
+                            AfterApplyCompleted(needReboot, needLogoff,
                                 needExplorer, restoreToDefault);
                         done(result);
                     });
@@ -3297,22 +3306,45 @@ namespace WinTune
                 MessageBox.Show("执行失败：" + ex.Message + "\n请手动操作。", "WinTune");
             }
         }
+        // 自动重新加载资源管理器：只杀当前会话的 explorer（不误伤
+        // 其它用户/RDP 会话），等它退出再拉起；并发调用合并为一次。
         void RestartExplorer()
         {
+            if (System.Threading.Interlocked.Exchange(
+                    ref explorerRestarting, 1) == 1)
+            {
+                Logger.Log("资源管理器重载已在进行，跳过重复调用");
+                return;
+            }
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
+                    int session = Process.GetCurrentProcess().SessionId;
                     foreach (Process proc in Process.GetProcessesByName("explorer"))
                     {
-                        try { proc.Kill(); } catch { }
+                        try
+                        {
+                            if (proc.SessionId == session)
+                            {
+                                proc.Kill();
+                                proc.WaitForExit(5000);
+                            }
+                        }
+                        catch { }
                         proc.Dispose();
                     }
                     System.Threading.Thread.Sleep(800);
                     Process.Start("explorer.exe");
-                    Logger.Log("已重启资源管理器");
+                    Logger.Log("已自动重新加载资源管理器");
                 }
-                catch (Exception ex) { Logger.Log("重启资源管理器失败: " + ex.Message); }
+                catch (Exception ex)
+                { Logger.Log("重新加载资源管理器失败: " + ex.Message); }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(
+                        ref explorerRestarting, 0);
+                }
             });
         }
     }

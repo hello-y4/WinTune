@@ -197,51 +197,38 @@ namespace WinTune
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), f.Name);
         }
 
-        // 优化/还原/长任务完成后的统一询问：立即重启 / 立即注销 / 稍后。
-        // 默认「稍后」（回车/Esc/关窗都不执行），防误点丢未保存工作。
-        // 只在 UI 线程、且实际有成功改动时调用；只读扫描/诊断/测速不弹。
+        // 优化/还原/长任务完成时不再弹注销/重启询问：只记标记，
+        // 退出软件时统一询问是否重启（AskRestartOnExit，默认否）。
+        // 各完成路径原先调 AskLogoffOrReboot 的地方都走这里记标记；
+        // 只读扫描/诊断/测速不调用，不会误记。
+        void MarkRestartPending(string reason)
+        {
+            restartPromptPending = true;
+            Logger.Log("已记录待重启提示（退出时询问）: " + reason);
+        }
         void AskLogoffOrReboot(Form owner, string reason)
         {
-            int choice = 0; // 1=重启 2=注销 0=稍后
-            using (Form f = new Form())
-            {
-                f.Text = "注销 / 重启确认";
-                f.Width = 560; f.Height = 220;
-                f.StartPosition = FormStartPosition.CenterParent;
-                f.FormBorderStyle = FormBorderStyle.FixedDialog;
-                f.MaximizeBox = false; f.MinimizeBox = false;
-                f.Font = SharedFont(9.5f, false);
-                Label lb = MakeLabel(reason
-                    + "\n\n现在注销或重启吗？未保存的工作请先保存。选「稍后」不做任何事。",
-                    24, 24, 10f, false);
-                lb.AutoSize = false;
-                lb.Width = 560 - 48; lb.Height = 72;
-                f.Controls.Add(lb);
-                Button reboot = MakeButton("立即重启", 0, 0);
-                Button logoff = MakeButton("立即注销", 0, 0);
-                Button later = MakeButton("稍后", 0, 0);
-                reboot.Click += delegate { choice = 1; f.Close(); };
-                logoff.Click += delegate { choice = 2; f.Close(); };
-                later.Click += delegate { choice = 0; f.Close(); };
-                f.Controls.Add(reboot); f.Controls.Add(logoff); f.Controls.Add(later);
-                // 三键等大 150x32、间距 12、整组靠右（与全站按钮一致）
-                RightAlignButtons(560 - 24 - 16, 220 - 24 - 39 - BtnH,
-                    reboot, logoff, later);
-                f.AcceptButton = later;
-                f.CancelButton = later;
-                MintTheme.Apply(f);
-                f.Shown += delegate { later.Focus(); };
-                Form parent = (owner != null && !owner.IsDisposed) ? owner : this;
-                f.ShowDialog(parent);
-            }
-            if (choice == 1) RunShutdown("/r /t 0");
-            else if (choice == 2) RunShutdown("/l");
-            else Logger.Log("完成询问：用户选稍后注销/重启");
+            MarkRestartPending(reason);
         }
-        // 迁移/回滚成功后询问：已知文件夹指向注销后完全生效。
+        // 退出软件时询问是否重启：默认「否」（回车/Esc/关窗都
+        // 不重启、直接退出），防误点丢未保存工作。只在本
+        // 次运行做过实际改动时由主窗 FormClosing 调用一次。
+        void AskRestartOnExit()
+        {
+            DialogResult r = MessageBox.Show(
+                "本次已执行优化/修改，部分设置重启后完全生效。\n\n"
+                + "现在重启电脑吗？未保存的工作请先保存。\n"
+                + "选「否」直接退出，不重启。",
+                "退出 WinTune", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+            if (r == DialogResult.Yes) RunShutdown("/r /t 0");
+            else Logger.Log("退出询问：用户选不重启");
+        }
+        // 迁移/回滚成功后记标记：已知文件夹指向重启后完全生效，
+        // 退出软件时统一询问是否重启。
         void AskLogoffNow()
         {
-            AskLogoffOrReboot(null, "已知文件夹指向注销后完全生效。");
+            MarkRestartPending("已知文件夹指向重启后完全生效。");
         }
         static string MigrateStateFile
         { get { return Path.Combine(AppPaths.BackupDir, "migrate-state.txt"); } }
