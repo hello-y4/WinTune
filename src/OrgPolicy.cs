@@ -435,8 +435,13 @@ namespace WinTune
                 // 重建成空骨架（无值无子键，如 spooler 重建 Printers）算成功；
                 // 失败只记一条，不重复报删后仍存在。
                 + @"function RegPath($k){$k.Replace('Registry::HKEY_USERS\','HKU\').Replace('HKLM:\','HKLM\').Replace('HKCU:\','HKCU\')};"
+                // 无值判定须递归：Printers 等键被 spooler 重建成带空子键的
+                // 骨架，只看顶层会误判删后仍存在（2026-12-31 实测
+                // reg delete partially completed 后整项失败）。
                 + @"function KeyEmpty($k){try{$i=gi $k -ea Stop;"
-                + @"return ($i.GetValueNames().Count -eq 0 -and $i.GetSubKeyNames().Count -eq 0)}catch{return $false}};"
+                + @"if($i.GetValueNames().Count -gt 0){return $false};"
+                + @"foreach($s in @($i.GetSubKeyNames())){if(-not(KeyEmpty ($k+'\'+$s))){return $false}};"
+                + @"return $true}catch{return $false}};"
                 + @"function DelKey($k){try{$e=Test-Path $k -ea Stop}"
                 + @"catch{Fail('读失败未删 '+$k+':'+$_);return};"
                 + @"if(-not $e){return};"
@@ -445,7 +450,13 @@ namespace WinTune
                 + @"OwnKey $k;try{ri $k -Recurse -Force -ea Stop;$err=''}catch{$err=''+$_;"
                 + @"$rout=& reg.exe delete (RegPath $k) /f 2>&1;"
                 + @"if($LASTEXITCODE -eq 0){$err=''}else{$err='reg delete '+$LASTEXITCODE+' '+($rout -join ' ')}}}"
+                // 整键删不掉时逐值清理兜底：值清完只剩骨架即成功，
+                // 策略值没了组织提示就消失，不必强删系统骨架键。
                 + @"try{if(Test-Path $k -ea Stop){if(KeyEmpty $k){return};"
+                + @"$fb=$global:fails.Count;CleanKey $k;"
+                + @"if(-not(Test-Path $k -ea 0) -or (KeyEmpty $k)){"
+                + @"if($global:fails.Count -gt $fb){if($fb -eq 0){$global:fails=@()}"
+                + @"else{$global:fails=@($global:fails[0..($fb-1)])}};return};"
                 + @"Fail($k+':删后仍存在 '+$err)}}"
                 + @"catch{Fail($k+':删后回读失败 '+$_)}};"
                 // DelVal 直接删值，不备份。
