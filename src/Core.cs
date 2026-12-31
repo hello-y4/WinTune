@@ -2684,6 +2684,7 @@ namespace WinTune
                 case "smb_signing_on": return SmbSigningState();
                 case "lan_anonymous": return AnonymousState();
                 case "lan_blank_password": return BlankPasswordState();
+                case "find_my_device": return FindMyDeviceState();
                 // 残留读失败 = -1 未知（null -> 显示未知/Verify 失败），
                 // 绝不因读不到就报已清理干净。
                 case "org_policy": return OrgState("policy");
@@ -2694,6 +2695,21 @@ namespace WinTune
             return null;
         }
 
+        // 查找我的设备：普通配置键 LocationSyncEnabled 是设置
+        // 开关本身（0=关、1/不存在=开）；策略值 AllowFindMyDevice
+        // 只要存在（旧版 WinTune 写的 0）设置页就提示组织管理，
+        // 残留未清一律自定义，勾选优化删策略值并保持关闭。
+        static string FindMyDeviceState()
+        {
+            string policy = RegVal(@"SOFTWARE\Policies\Microsoft\FindMyDevice",
+                "AllowFindMyDevice");
+            if (policy != null) return "自定义";
+            string v = RegVal(@"SOFTWARE\Microsoft\MdmCommon\SettingValues",
+                "LocationSyncEnabled");
+            if (v == "0") return "已优化";
+            if (v == null || v == "1") return "默认";
+            return "自定义";
+        }
         static string OrgState(string kind)
         {
             int n = OrgPolicy.ResidualCount(kind);
@@ -2726,6 +2742,7 @@ namespace WinTune
                 case "smb_signing_on": return "RequireSecuritySignature=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature")) + "（不存在时 24H2+ 默认要求签名，旧版本默认不要求）";
                 case "lan_anonymous": return "RestrictAnonymous=" + Show(RegVal(LSA, "restrictanonymous")) + "，RestrictAnonymousSAM=" + Show(RegVal(LSA, "restrictanonymoussam")) + "，EveryoneIncludesAnonymous=" + Show(RegVal(LSA, "everyoneincludesanonymous")) + "（不存在=0/1/0）";
                 case "lan_blank_password": return "LimitBlankPasswordUse=" + Show(RegVal(LSA, "LimitBlankPasswordUse")) + "，ForceGuest=" + Show(RegVal(LSA, "ForceGuest")) + "（不存在=1/0）";
+                case "find_my_device": return "LocationSyncEnabled=" + Show(RegVal(@"SOFTWARE\Microsoft\MdmCommon\SettingValues", "LocationSyncEnabled")) + "（不存在=1 开启），AllowFindMyDevice 策略残留=" + Show(RegVal(@"SOFTWARE\Policies\Microsoft\FindMyDevice", "AllowFindMyDevice")) + "（存在即触发组织管理提示，优化时删除）";
                 case "org_policy": return OrgDetail("残留组策略值 ", "policy", "个（空骨架键不计）");
                 case "org_edge": return OrgDetail("残留 Edge 策略值 ", "edge", "个（空骨架键不计）");
                 case "org_mdm": return OrgDetail("残留 MDM 有效登记/策略 ", "mdm", "处（系统骨架/默认值不计）");

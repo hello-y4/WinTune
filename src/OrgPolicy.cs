@@ -39,6 +39,7 @@ namespace WinTune
             @"SOFTWARE\Policies\Microsoft\Windows\Speech",
             @"SOFTWARE\Policies\Microsoft\Windows\TextInput",
             @"SOFTWARE\Policies\Microsoft\Windows\WorkplaceJoin",
+            @"SOFTWARE\Policies\Microsoft\FindMyDevice",
             @"SOFTWARE\Policies\Microsoft\Dsh",
             @"SOFTWARE\Policies\Microsoft\SQMClient",
             @"SOFTWARE\Policies\Microsoft\Internet Explorer",

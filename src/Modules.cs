@@ -519,8 +519,15 @@ namespace WinTune
                 D("HKCU", @"Software\Microsoft\Input\TIPC", "Enabled", 0, 1)));
             L.Add(I(PRI, "pri_voice_activation", "语音", "关闭语音激活助手", "应用不能在后台监听唤醒词。", OP, A, IM, "privacy",
                 S("HKCU", @"Software\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\{2227E718-087D-4D84-B5D9-964F713FFB9C}", "Value", "Deny", "Allow")));
-            L.Add(I(PRI, "pri_find_device", "位置传感器", "关闭「查找我的设备」", "设备位置不再上报微软账户。", OP, A, IM, "privacy",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\FindMyDevice", "AllowFindMyDevice", 0, null)));
+            // 查找我的设备：写设置开关本身的普通配置键
+            // (MdmCommon\SettingValues\LocationSyncEnabled=0) 关闭，
+            // 并删除旧版写的策略值 AllowFindMyDevice——策略键存在
+            // 就会让设置页显示「由你的组织管理」。还原写回 1 并
+            // 保持策略值不存在，不再触发组织提示。状态走探针：
+            // 策略残留未清时显示自定义，勾选优化即可清掉并保持关闭。
+            L.Add(Probe(I(PRI, "pri_find_device", "位置传感器", "关闭「查找我的设备」", "设备位置不再上报微软账户。写普通配置键关闭并删除旧策略残留，设置页不再提示组织管理。", OP, A, IM, "privacy",
+                D("HKLM", @"SOFTWARE\Microsoft\MdmCommon\SettingValues", "LocationSyncEnabled", 0, 1),
+                new RegEntry("HKLM", @"SOFTWARE\Policies\Microsoft\FindMyDevice", "AllowFindMyDevice", "DWORD", null, null)), "find_my_device"));
             L.Add(I(PRI, "pri_clipboard_sync", "剪贴板", "关闭剪贴板云同步", "剪贴板内容不跨设备同步。", OP, A, IM, "privacy",
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "AllowCrossDeviceClipboard", 0, null)));
             L.Add(I(PRI, "pri_timeline_sync", "活动记录", "关闭时间线云同步", "活动记录不跨设备同步。", OP, W10, RB, "privacy",
