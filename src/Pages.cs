@@ -4547,9 +4547,20 @@ namespace WinTune
                     }
                     catch (Exception ex) { backupDir = null; backupDirErr = ex.Message; }
                     int idx = 0;
+                    // 系统键删不掉的先攒批，最后只起一次 SYSTEM 服务统一删，
+                    // 不再每项单独等数秒；其余项快速跳过并报失败。
+                    List<RegJunk> pendingSystem = new List<RegJunk>();
+                    List<string> pendingDiag = new List<string>();
                     foreach (RegJunk j in sel)
                     {
                         idx++;
+                        if (idx % 10 == 0 || idx == sel.Count)
+                        {
+                            int cur = idx, total = sel.Count;
+                            try { BeginInvoke((MethodInvoker)delegate {
+                                status.Text = "清理中 " + cur + " / " + total + " …"; }); }
+                            catch { }
+                        }
                         try
                         {
                             if (backupDir == null)
@@ -4565,20 +4576,62 @@ namespace WinTune
                                 string regFile = Path.Combine(backupDir, idx + ".reg");
                                 string outText;
                                 int ecode = Runner.Run("reg.exe export \"" + keyPath + "\" \""
-                                    + regFile + "\" /y", out outText, 60);
+                                    + regFile + "\" /y", out outText, 15);
                                 if (ecode != 0 || !File.Exists(regFile) || new FileInfo(regFile).Length == 0)
                                     throw new Exception("备份导出失败（退出码 " + ecode + "），未删除");
                             }
-                            if (j.IsValue) Reg.DeleteValueForce(j.Hive, j.ParentPath, j.ValueName);
-                            else Reg.DeleteSubKeyTreeForce(j.Hive, j.ParentPath, j.KeyName);
-                            ok++;
-                            Logger.Log("注册表清理删除 " + j.Category + " " + j.Name);
+                            if (j.IsValue)
+                            {
+                                Reg.DeleteValueForce(j.Hive, j.ParentPath, j.ValueName);
+                                ok++;
+                                Logger.Log("注册表清理删除 " + j.Category + " " + j.Name);
+                            }
+                            else
+                            {
+                                string diag;
+                                if (Reg.TryDeleteSubKeyTreeForce(j.Hive, j.ParentPath, j.KeyName, out diag))
+                                {
+                                    ok++;
+                                    Logger.Log("注册表清理删除 " + j.Category + " " + j.Name);
+                                }
+                                else
+                                {
+                                    pendingSystem.Add(j);
+                                    pendingDiag.Add(diag);
+                                }
+                            }
                         }
                         catch (Exception ex)
                         {
                             fail++;
                             fails.Add(j.Name + "：" + ex.Message);
                             Logger.Log("注册表清理失败 " + j.Name + " : " + ex.Message);
+                        }
+                    }
+                    if (pendingSystem.Count > 0)
+                    {
+                        try { BeginInvoke((MethodInvoker)delegate {
+                            status.Text = "系统键 " + pendingSystem.Count + " 项批量清理中…"; }); }
+                        catch { }
+                        List<string[]> targets = new List<string[]>();
+                        foreach (RegJunk j in pendingSystem)
+                            targets.Add(new string[] { j.Hive, j.ParentPath, j.KeyName });
+                        string sysDiag = Reg.DeleteSubKeyTreesViaSystem(targets);
+                        for (int i = 0; i < pendingSystem.Count; i++)
+                        {
+                            RegJunk j = pendingSystem[i];
+                            if (Reg.SubKeyGone(j.Hive, j.ParentPath, j.KeyName))
+                            {
+                                ok++;
+                                Logger.Log("注册表清理删除(系统批) " + j.Category + " " + j.Name);
+                            }
+                            else
+                            {
+                                fail++;
+                                fails.Add(j.Name + "：系统键删除失败（已快速跳过）"
+                                    + pendingDiag[i] + " " + sysDiag);
+                                Logger.Log("注册表清理失败 " + j.Name + " : " + pendingDiag[i] + " " + sysDiag);
+                            }
                         }
                     }
                     try

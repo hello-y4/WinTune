@@ -338,105 +338,118 @@ namespace WinTune
         }
 
         static string lastDeleteDiag;
-        public static void DeleteSubKeyTreeForce(string hive, string parentPath, string keyName)
+        public static bool SubKeyGone(string hive, string parentPath, string keyName)
         {
-            lastDeleteDiag = "64bit=" + Environment.Is64BitProcess;
-            bool stillThere = false;
+            try
+            {
+                using (RegistryKey parent = OpenKey(hive, parentPath, false))
+                {
+                    if (parent == null) return true;
+                    using (RegistryKey k = parent.OpenSubKey(keyName, false))
+                        return k == null;
+                }
+            }
+            catch { return false; }
+        }
+        // 普通删除 + 取所有权重试，不走 SYSTEM。删不掉返回 false，
+        // 调用方把多项攒成一批只起一次 SYSTEM 服务，避免每项等数秒。
+        public static bool TryDeleteSubKeyTreeForce(string hive, string parentPath,
+            string keyName, out string diag)
+        {
+            diag = "";
             try
             {
                 using (RegistryKey parent = OpenKey(hive, parentPath, true))
-                {
                     parent.DeleteSubKeyTree(keyName, false);
-                    using (RegistryKey k = parent.OpenSubKey(keyName, false))
-                        stillThere = k != null;
-                }
-                lastDeleteDiag += " firstDeleteStill=" + stillThere;
-                if (!stillThere) return;
-                throw new Exception("first delete no-op");
+                if (SubKeyGone(hive, parentPath, keyName)) return true;
+                diag = "first delete no-op";
             }
-            catch (Exception firstEx)
+            catch (Exception ex) { diag = ex.GetType().Name + ": " + ex.Message; }
+            try
             {
-                lastDeleteDiag += " first=" + firstEx.GetType().Name + ": " + firstEx.Message;
                 EnableTakeOwnership();
                 RegistryKey baseKey = BaseKey(hive);
                 string ownErr = OwnTree(baseKey, FullPath(hive, parentPath + "\\" + keyName), 0);
                 string ownParentErr = OwnTree(baseKey, FullPath(hive, parentPath), 8);
-                lastDeleteDiag += " own=" + (ownErr ?? "ok") + " parent=" + (ownParentErr ?? "ok")
-                    + " 64bit=" + Environment.Is64BitProcess;
-                try
-                {
-                    using (RegistryKey parent = OpenKey(hive, parentPath, true))
-                    {
-                        parent.DeleteSubKeyTree(keyName, false);
-                        using (RegistryKey k = parent.OpenSubKey(keyName, false))
-                            if (k != null) throw new Exception("second delete no-op");
-                    }
-                }
-                catch
-                {
-                    // 仍删不掉（TrustedInstaller ACL）：以 SYSTEM 计划任务跑
-                    // PowerShell 脚本取所有权再删（reg.exe 引号嵌套易碎，改脚本文件）
-                    string full = (hive == "HKLM" ? "Registry::HKEY_LOCAL_MACHINE\\"
-                        : "Registry::HKEY_CURRENT_USER\\") + parentPath + "\\" + keyName;
-                    string uid = Guid.NewGuid().ToString("N").Substring(0, 12);
-                    string tn = "WinTuneRegClean-" + uid;
-                    string sp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp", tn + ".ps1");
-                    string script =
-                        "$ErrorActionPreference='Continue'\n"
-                        + "$sid=[System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'\n"
-                        + "$RR=[System.Security.AccessControl.RegistryRights]\n"
-                        + "$rights=$RR::TakeOwnership -bor $RR::ChangePermissions -bor $RR::ReadKey\n"
-                        + "$rule=New-Object System.Security.AccessControl.RegistryAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow')\n"
-                        + "function OwnRec($h,$r,$d){try{$k=$h.OpenSubKey($r,2,$rights);if($null -eq $k){return};$subs=@();"
-                        + "try{$a=$k.GetAccessControl();$a.SetOwner($sid);$k.SetAccessControl($a);"
-                        + "$a=$k.GetAccessControl();$a.AddAccessRule($rule);$k.SetAccessControl($a);"
-                        + "$subs=@($k.GetSubKeyNames())}finally{$k.Close()};"
-                        + "if($d -lt 8){foreach($x in $subs){OwnRec $h ($r+'\\'+$x) ($d+1)}}}catch{}}\n"
-                        + "OwnRec ([Microsoft.Win32.Registry]::" + (hive == "HKLM" ? "LocalMachine" : "CurrentUser")
-                        + ") '" + (parentPath + "\\" + keyName).Replace("'", "''") + "' 0\n"
-                        + "Remove-Item -LiteralPath '" + full.Replace("'", "''") + "' -Recurse -Force -ea SilentlyContinue\n";
-                    string rp = sp + ".result";
-                    script += "try{ if(Test-Path -LiteralPath '" + full.Replace("'", "''")
-                        + "'){ 'still' } else { 'gone' } }catch{ 'err '+$_ } | Set-Content -LiteralPath '"
-                        + rp.Replace("'", "''") + "' -Encoding ASCII\n";
-                    File.WriteAllText(sp, script, Encoding.ASCII);
-                    string outText;
-                    int rc = Runner.Run("sc.exe create " + tn
-                        + " binPath= \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File " + sp + "\""
-                        + " type= own start= demand obj= LocalSystem", out outText, 60);
-                    string diag = "own=" + (ownErr ?? "ok") + " parent=" + (ownParentErr ?? "ok")
-                        + " create rc=" + rc + " " + outText.Trim();
-                    Logger.Log("SYSTEM 任务创建 " + tn + " " + diag);
-                    rc = Runner.Run("sc.exe start " + tn, out outText, 60);
-                    diag += " run rc=" + rc + " " + outText.Trim();
-                    Logger.Log("SYSTEM 任务启动 " + tn + " rc=" + rc + " " + outText.Trim());
-                    for (int i = 0; i < 10; i++)
-                    {
-                        System.Threading.Thread.Sleep(500);
-                        bool gone = false;
-                        using (RegistryKey parent = OpenKey(hive, parentPath, false))
-                        {
-                            if (parent == null) gone = true;
-                            else using (RegistryKey k = parent.OpenSubKey(keyName, false))
-                                gone = k == null;
-                        }
-                        if (gone || File.Exists(rp)) break;
-                    }
-                    string scriptResult = "";
-                    try { if (File.Exists(rp)) scriptResult = File.ReadAllText(rp).Trim(); } catch { }
-                    diag += " script=" + (scriptResult.Length > 0 ? scriptResult : "无结果文件");
-                    Logger.Log("注册表强制删除诊断 " + full + " " + diag);
-                    lastDeleteDiag = diag;
-                    Runner.Run("sc.exe delete " + tn, out outText, 60);
-                    try { File.Delete(sp); File.Delete(rp); } catch { }
-                }
+                diag += " own=" + (ownErr ?? "ok") + " parent=" + (ownParentErr ?? "ok");
+                using (RegistryKey parent = OpenKey(hive, parentPath, true))
+                    parent.DeleteSubKeyTree(keyName, false);
             }
-            using (RegistryKey parent = OpenKey(hive, parentPath, false))
+            catch (Exception ex) { diag += " second=" + ex.GetType().Name + ": " + ex.Message; }
+            return SubKeyGone(hive, parentPath, keyName);
+        }
+        // 一批系统键（TrustedInstaller ACL）只起一次 SYSTEM 服务统一删：
+        // 100ms 轮询、先查后睡、整批最多等 15 秒，超时快速返回由调用方报失败，
+        // 不再每项固定等 5 秒。targets 每项 {hive, parentPath, keyName}。
+        public static string DeleteSubKeyTreesViaSystem(List<string[]> targets)
+        {
+            if (targets == null || targets.Count == 0) return "无待删项";
+            string uid = Guid.NewGuid().ToString("N").Substring(0, 12);
+            string tn = "WinTuneRegClean-" + uid;
+            string sp = Path.Combine(Environment.GetFolderPath(
+                Environment.SpecialFolder.Windows), "Temp", tn + ".ps1");
+            string rp = sp + ".result";
+            StringBuilder sb = new StringBuilder();
+            sb.Append("$ErrorActionPreference='Continue'\n");
+            sb.Append("$sid=[System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'\n");
+            sb.Append("$RR=[System.Security.AccessControl.RegistryRights]\n");
+            sb.Append("$rights=$RR::TakeOwnership -bor $RR::ChangePermissions -bor $RR::ReadKey\n");
+            sb.Append("$rule=New-Object System.Security.AccessControl.RegistryAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow')\n");
+            sb.Append("function OwnRec($h,$r,$d){try{$k=$h.OpenSubKey($r,2,$rights);if($null -eq $k){return};$subs=@();"
+                + "try{$a=$k.GetAccessControl();$a.SetOwner($sid);$k.SetAccessControl($a);"
+                + "$a=$k.GetAccessControl();$a.AddAccessRule($rule);$k.SetAccessControl($a);"
+                + "$subs=@($k.GetSubKeyNames())}finally{$k.Close()};"
+                + "if($d -lt 8){foreach($x in $subs){OwnRec $h ($r+'\\'+$x) ($d+1)}}}catch{}}\n");
+            foreach (string[] t in targets)
             {
-                if (parent != null)
-                    using (RegistryKey k = parent.OpenSubKey(keyName, false))
-                        if (k != null) throw new Exception("删后仍存在 " + (lastDeleteDiag ?? ""));
+                string full = (t[0] == "HKLM" ? "Registry::HKEY_LOCAL_MACHINE\\"
+                    : "Registry::HKEY_CURRENT_USER\\") + t[1] + "\\" + t[2];
+                sb.Append("OwnRec ([Microsoft.Win32.Registry]::")
+                  .Append(t[0] == "HKLM" ? "LocalMachine" : "CurrentUser")
+                  .Append(") '").Append((t[1] + "\\" + t[2]).Replace("'", "''")).Append("' 0\n");
+                sb.Append("Remove-Item -LiteralPath '")
+                  .Append(full.Replace("'", "''"))
+                  .Append("' -Recurse -Force -ea SilentlyContinue\n");
             }
+            sb.Append("'done' | Set-Content -LiteralPath '")
+              .Append(rp.Replace("'", "''")).Append("' -Encoding ASCII\n");
+            string diag = "";
+            try
+            {
+                File.WriteAllText(sp, sb.ToString(), Encoding.ASCII);
+                string outText;
+                int rc = Runner.Run("sc.exe create " + tn
+                    + " binPath= \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File " + sp + "\""
+                    + " type= own start= demand obj= LocalSystem", out outText, 10);
+                diag = "create rc=" + rc;
+                rc = Runner.Run("sc.exe start " + tn, out outText, 10);
+                diag += " run rc=" + rc;
+                // 先查后睡、100ms 一查、整批上限 15 秒
+                for (int waited = 0; waited <= 15000; waited += 100)
+                {
+                    bool allGone = true;
+                    foreach (string[] t in targets)
+                        if (!SubKeyGone(t[0], t[1], t[2])) { allGone = false; break; }
+                    if (allGone || File.Exists(rp)) break;
+                    System.Threading.Thread.Sleep(100);
+                }
+                diag += File.Exists(rp) ? " script=done" : " script=超时未完成";
+                Runner.Run("sc.exe delete " + tn, out outText, 10);
+            }
+            catch (Exception ex) { diag += " " + ex.GetType().Name + ": " + ex.Message; }
+            try { File.Delete(sp); File.Delete(rp); } catch { }
+            Logger.Log("SYSTEM 批量删除 " + targets.Count + " 项 " + diag);
+            lastDeleteDiag = diag;
+            return diag;
+        }
+        public static void DeleteSubKeyTreeForce(string hive, string parentPath, string keyName)
+        {
+            string diag;
+            if (TryDeleteSubKeyTreeForce(hive, parentPath, keyName, out diag)) return;
+            string sysDiag = DeleteSubKeyTreesViaSystem(new List<string[]> {
+                new string[] { hive, parentPath, keyName } });
+            if (!SubKeyGone(hive, parentPath, keyName))
+                throw new Exception("删后仍存在 " + diag + " " + sysDiag);
         }
 
         public static void DeleteValueForce(string hive, string parentPath, string valueName)
