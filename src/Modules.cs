@@ -710,7 +710,7 @@ namespace WinTune
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", 0, 1),
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork", 1, 0))));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
-            // 顺序为策略键 -> Edge -> MDM -> 本地组策略文件 -> 刷新组策略。
+            // 顺序为策略键 -> Edge -> MDM -> 本地组策略文件，完成后注销/重启生效。
             L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含开始菜单/更新策略）", "删除 HKLM/HKCU 的 Policies 策略键（Explorer、Personalization、CloudContent、WindowsUpdate、DataCollection、System、Defender、OneDrive 等，含 WOW6432Node），并删 CurrentVersion\\Policies\\Explorer/System 里的限制值（如 HideRecentlyAddedApps、NoStartMenuMFUprogramsList，保留 UAC 默认值）。WinTune 已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.PolicyCleanCommand(), null, 600));
             L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理 Edge 浏览器策略注册表项", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
@@ -719,8 +719,6 @@ namespace WinTune
                 OrgPolicy.MdmCleanCommand(), null, 900));
             L.Add(CmdT(I(ORG, "org_clean_local_gpo", "组策略", "清理本地组策略文件（Registry.pol）", "先把 GroupPolicy/GroupPolicyUsers 整目录备份到系统盘 WinTune-GPO-Backup-日期，再删其中 Registry.pol 并清组策略历史缓存。只删注册表不删此文件，刷新组策略会把限制重新应用。不可逆（可从备份目录手动拷回）。", CA, A, LO, ""),
                 OrgPolicy.LocalGpoCleanCommand(), null, 300));
-            L.Add(CmdT(I(ORG, "org_gpupdate", "组策略", "刷新组策略（gpupdate /force）", "清理后立即刷新组策略使限制解除生效。开始菜单等用户策略仍提示时注销或重启后再看，并用上方「检测残留策略」复查。", SF, A, LO, ""),
-                "gpupdate.exe /force", null, 300));
 
 
             L.Add(I(SYS, "sys_no_uac_shield", "桌面", "去除 UAC 小盾牌", "图标不再显示 UAC 盾牌覆盖标记。", OP, A, EX, "",

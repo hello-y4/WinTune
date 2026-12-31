@@ -549,7 +549,7 @@ namespace WinTune
                 // 磁盘优化
                 { "disk_no_defrag_schedule", "defrag_schedule_off" },
                 { "disk_trim_on", "trim_on" },
-                // 清理组织管理（残留计数，刷新组策略为一次性动作不挂）
+                // 清理组织管理（残留计数）
                 { "org_clean_policy", "org_policy" },
                 { "org_clean_edge_policy", "org_edge" },
                 { "org_clean_mdm", "org_mdm" },

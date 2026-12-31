@@ -1352,7 +1352,7 @@ namespace WinTune
                 sb.AppendLine("共检测到残留 " + total + " 处（组策略 " + CountText(policyCount)
                     + "、Edge 策略 " + CountText(edgeCount) + "、MDM 登记/策略 " + CountText(mdmCount)
                     + "），本地组策略文件 " + CountText(polCount) + " 个。");
-                sb.AppendLine("处理：全部勾选本页清理项后点「优化」（含本地组策略文件与刷新组策略），");
+                sb.AppendLine("处理：全部勾选本页清理项后点「优化」（含本地组策略文件），");
                 sb.AppendLine("完成后注销或重启，再点本检测复查；仍有残留把本结果复制出来对照。");
                 if (domainJoined || cloudJoin > 0 || enrollCount > 0)
                     sb.AppendLine("注意：本机疑似域/MDM 管理，策略会被重新下发，彻底解除需退出域/取消登记。");
