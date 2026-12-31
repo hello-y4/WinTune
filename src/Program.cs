@@ -3231,7 +3231,7 @@ namespace WinTune
                 f.Font = new Font("Microsoft YaHei UI", 9.5f);
                 f.MinimizeBox = false; f.MaximizeBox = false;
                 f.Controls.Add(MakeLabel("断网修复", 24, 16, 16, true));
-                Label desc = MakeLabel("勾选要执行的修复项，点「开始修复」。HOSTS 修复会先备份原文件到 WinTuneData 再恢复默认内容。", 24, 48, 10, false);
+                Label desc = MakeLabel("点「检测」看网络状态；勾选修复项后点「修复」。HOSTS 修复会先备份原文件到 WinTuneData 再恢复默认内容。", 24, 48, 10, false);
                 desc.AutoSize = false; desc.Height = 36;
                 f.Controls.Add(desc);
                 string[][] steps = new string[][] {
@@ -3262,12 +3262,10 @@ namespace WinTune
                 log.Font = SharedFont("Consolas", 9f, false);
                 log.Location = new Point(24, y + 8);
                 f.Controls.Add(log);
-                Button run = MakeButton("开始修复", 0, 0);
+                Button check = MakeButton("检测", 0, 0);
+                Button run = MakeButton("修复", 0, 0);
                 run.BackColor = MintTheme.PrimaryMarker;
-                Button close = MakeButton("关闭", 0, 0);
-                close.DialogResult = DialogResult.Cancel;
-                f.Controls.Add(run); f.Controls.Add(close);
-                f.CancelButton = close;
+                f.Controls.Add(check); f.Controls.Add(run);
                 Action layout = delegate
                 {
                     int cw = f.ClientSize.Width, ch = f.ClientSize.Height;
@@ -3276,12 +3274,38 @@ namespace WinTune
                     desc.Width = inner;
                     log.Width = inner;
                     log.Height = Math.Max(80, ch - 16 - BtnH - 12 - (y + 8));
-                    RightAlignButtons(24 + inner, ch - 16 - BtnH, run, close);
+                    RightAlignButtons(24 + inner, ch - 16 - BtnH, check, run);
                 };
                 f.Resize += delegate { layout(); };
                 bool busy = false;
                 GuardDialogClose(f, delegate { return busy; },
-                    delegate { log.Text += "修复进行中，完成后才能关闭此窗口…\r\n"; });
+                    delegate { log.Text += "进行中，完成后才能关闭此窗口…\r\n"; });
+                check.Click += delegate
+                {
+                    if (busy) return;
+                    if (!TryBeginLongTask("断网检测")) return;
+                    busy = true; check.Enabled = false; run.Enabled = false;
+                    log.Text = "检测中…\r\n";
+                    Thread th = new Thread(delegate()
+                    {
+                        string text;
+                        try { text = NetDiag.LanDiagnose() + "\r\n" + NetDiag.WanDiagnose(); }
+                        catch (Exception ex) { text = "检测失败：" + ex.Message; }
+                        Logger.Log("断网检测完成");
+                        try
+                        {
+                            f.BeginInvoke((MethodInvoker)delegate
+                            {
+                                log.Text = text.Replace("\n", "\r\n").Replace("\r\r\n", "\r\n");
+                                log.SelectionStart = 0; log.ScrollToCaret();
+                                busy = false; check.Enabled = true; run.Enabled = true;
+                                EndLongTask();
+                            });
+                        }
+                        catch { EndLongTaskFromWorker(); }
+                    });
+                    th.IsBackground = true; th.Start();
+                };
                 run.Click += delegate
                 {
                     if (busy) return;
@@ -3289,7 +3313,7 @@ namespace WinTune
                     foreach (CheckBox cb in boxes) if (cb.Checked) chosen.Add(Convert.ToString(cb.Tag));
                     if (chosen.Count == 0) { log.Text = "先勾选要执行的修复项。"; return; }
                     if (!TryBeginLongTask("断网修复")) return;
-                    busy = true; run.Enabled = false;
+                    busy = true; check.Enabled = false; run.Enabled = false;
                     foreach (CheckBox cb in boxes) cb.Enabled = false;
                     log.Text = "修复中，网络会短暂中断…\r\n";
                     Thread th = new Thread(delegate()
@@ -3371,7 +3395,7 @@ namespace WinTune
                         {
                             f.BeginInvoke((MethodInvoker)delegate
                             {
-                                busy = false; run.Enabled = true;
+                                busy = false; check.Enabled = true; run.Enabled = true;
                                 foreach (CheckBox cb in boxes) cb.Enabled = true;
                                 EndLongTask();
                                 MarkRestartPending((chosen.Contains("winsock") || chosen.Contains("tcpip"))
