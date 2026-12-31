@@ -158,6 +158,148 @@ namespace WinTune
             }
         }
 
+
+        // ===== 已优化项自己写的策略值：检测不计残留、清理保留 =====
+        // 候选 = Catalog/Modules 中路径含 Policies 段且 Optimized 非空的
+        // RegEntry（含 WOW6432Node 镜像、HKCU 桌面/管理员两份）。
+        // 当前值等于 Optimized 才受保护；值被改过/是别的值照常算残留清理。
+        // Optimized=null（优化=删值，如传递优化策略键）不在候选内，照常清。
+        static Dictionary<string, List<RegEntry>> candByKey;
+        static HashSet<string> candPaths;
+        public static void RegisterCatalog(List<TuneItem> items)
+        {
+            Dictionary<string, List<RegEntry>> map =
+                new Dictionary<string, List<RegEntry>>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (TuneItem item in items)
+                foreach (RegEntry e in item.Entries)
+                {
+                    if (e.Optimized == null || e.Path == null) continue;
+                    bool isPolicy = false;
+                    foreach (string seg in e.Path.Split('\\'))
+                        if (string.Equals(seg, "Policies", StringComparison.OrdinalIgnoreCase))
+                            isPolicy = true;
+                    if (!isPolicy) continue;
+                    List<string> kinds = new List<string>();
+                    if (e.Hive == "HKLM") kinds.Add("HKLM");
+                    else if (e.Hive == "HKCU") { kinds.Add("HKCU"); kinds.Add("HKCU_CURRENT"); }
+                    else continue;
+                    List<string> candPathsForEntry = new List<string>();
+                    candPathsForEntry.Add(e.Path.Trim('\\'));
+                    string mirror = WowMirror(e.Path.Trim('\\'));
+                    if (mirror != null) candPathsForEntry.Add(mirror);
+                    foreach (string kind in kinds)
+                        foreach (string path in candPathsForEntry)
+                        {
+                            string key = kind + "|" + path + "|" + (e.Name ?? "");
+                            List<RegEntry> list;
+                            if (!map.TryGetValue(key, out list))
+                            {
+                                list = new List<RegEntry>();
+                                map[key] = list;
+                            }
+                            list.Add(e);
+                            paths.Add(kind + "|" + path);
+                        }
+                }
+            candPaths = paths;
+            candByKey = map;
+        }
+        static string WowMirror(string path)
+        {
+            const string wow = @"SOFTWARE\WOW6432Node\";
+            if (path.StartsWith(wow, StringComparison.OrdinalIgnoreCase))
+                return @"SOFTWARE\" + path.Substring(wow.Length);
+            if (path.StartsWith(@"SOFTWARE\", StringComparison.OrdinalIgnoreCase))
+                return wow + path.Substring(@"SOFTWARE\".Length);
+            return null;
+        }
+        static void EnsureCatalog()
+        {
+            if (candByKey == null) Catalog.All();
+        }
+        static string RawToString(object v)
+        {
+            if (v == null) return "";
+            if (v is int) return ((uint)(int)v).ToString();
+            if (v is long) return ((ulong)(long)v).ToString();
+            if (v is byte[]) return BitConverter.ToString((byte[])v).Replace("-", "");
+            if (v is string[]) return string.Join(";", (string[])v);
+            return Convert.ToString(v);
+        }
+        // 该键下可能有受保护值（先查表，避免逐值读注册表拖慢计数）
+        static bool MayHaveProtected(string kind, string path)
+        {
+            return candPaths != null && candPaths.Contains(kind + "|" + path.Trim('\\'));
+        }
+        static bool IsProtected(string kind, string path, string name, object raw)
+        {
+            if (candByKey == null || raw == null) return false;
+            List<RegEntry> list;
+            if (!candByKey.TryGetValue(kind + "|" + path.Trim('\\') + "|" + (name ?? ""), out list))
+                return false;
+            string cur = RawToString(raw);
+            foreach (RegEntry e in list)
+                if (Reg.EqPublic(cur, e.Optimized, e.Kind)) return true;
+            return false;
+        }
+        // 当前实际受保护的 PS 路径清单（小写 "路径|值名"），清理脚本据此保留。
+        // 目录构建期调用（命令占位）候选表未就绪返回空，执行前由
+        // TuneService.Apply 重新生成命令时才算准（见 Core.cs）。
+        static List<string> ProtectedPsKeys()
+        {
+            List<string> keys = new List<string>();
+            if (candByKey == null) return keys;
+            string sid = DesktopSid();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, List<RegEntry>> kv in candByKey)
+            {
+                string[] parts = kv.Key.Split('|');
+                if (parts.Length != 3) continue;
+                string kind = parts[0], path = parts[1], name = parts[2];
+                object raw = null;
+                try
+                {
+                    using (RegistryKey k = OpenOrgKey(kind, path))
+                    {
+                        if (k == null) continue;
+                        bool exists = false;
+                        foreach (string n in k.GetValueNames())
+                            if (string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
+                                exists = true;
+                        if (!exists) continue;
+                        raw = k.GetValue(name, null,
+                            RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    }
+                }
+                catch { continue; }
+                if (!IsProtected(kind, path, name, raw)) continue;
+                string ps;
+                if (kind == "HKLM") ps = @"HKLM:\" + path;
+                else if (kind == "HKCU" && sid.Length > 0)
+                    ps = @"Registry::HKEY_USERS\" + sid + "\\" + path;
+                else ps = @"HKCU:\" + path;
+                string full = (ps + "|" + name).ToLowerInvariant();
+                if (seen.Add(full)) keys.Add(full);
+            }
+            return keys;
+        }
+        // keep 清单走临时文件：内嵌进命令会超 cmd 8191 字符上限。
+        // PS 加载后自删文件；无受保护值返回 null（脚本 $keep 为空表）。
+        static string WriteKeepFile()
+        {
+            try
+            {
+                List<string> keys = ProtectedPsKeys();
+                if (keys.Count == 0) return null;
+                string file = Path.Combine(Path.GetTempPath(),
+                    "WinTune-keep-" + Guid.NewGuid().ToString("N").Substring(0, 12) + ".txt");
+                File.WriteAllLines(file, keys.ToArray(), Encoding.UTF8);
+                return file;
+            }
+            catch { return null; }
+        }
+
         static string PsQuoteList(List<string> items)
         {
             StringBuilder sb = new StringBuilder();
@@ -173,24 +315,30 @@ namespace WinTune
         // 公共前置：$fails 收集失败（不再全吞）；DelKey/DelVal 键或值不存在算成功；
         // 删除前 reg export 备份到系统盘时间戳目录，备份失败则不删并记失败；
         // 结尾有失败输出清单并 exit 1，全部成功 exit 0。
-        static string PsCommand(string script)
+        static string PsCommand(string script) { return PsCommand(script, null); }
+        static string PsCommand(string script, string keepFile)
         {
             // 前置须紧凑：整条命令经 cmd /c 有 8191 字符上限，
             // Policy/MDM 清理脚本本身已占大半（见 PolicyCleanCommand）。
             // 前置须紧凑（别名/短消息）：整条命令经 cmd /c 有 8191
             // 字符上限，Policy/MDM 清理脚本本身已占大半。
+            string keepLoad = "$keep=@{};"
+                + (keepFile == null ? ""
+                    : "if(Test-Path '" + keepFile + "'){gc '" + keepFile
+                        + "'|%{if($_){$keep[$_.ToLower()]=$true}};"
+                        + "ri '" + keepFile + "' -Force -ea 0};");
             string pre =
-                "$ErrorActionPreference='Continue';$fails=@();"
+                "$ErrorActionPreference='Continue';$fails=@();" + keepLoad
                 + "$b=$env:SystemDrive+'\\WinTune-Policy-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss-fff)+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8);"
                 + @"function Fail($m){$global:fails+=$m};"
                 // 备份校验完整性：reg export 退出码 0 不够，文件须存在、
                 // 非空、首行是 .reg 头且含键段、SHA256 写进清单，任一
                 // 不过视为备份失败、不删除原键。读失败也不算键不存在。
                 + @"function Bak($k){try{if(-not(Test-Path $k -ea Stop)){return $true};"
-                + @"if(-not(Test-Path $global:b)){ni $global:b -Type Directory -Force -ea Stop>$null};"
+                + @"if(-not(Test-Path $global:b)){ni $global:b -Type Directory -Force -ea Stop >$null};"
                 + @"$rp=$k.Replace('Registry::HKEY_USERS\','HKU\').Replace('HKLM:\','HKLM\').Replace('HKCU:\','HKCU\');"
                 + @"$f=$global:b+'\'+($rp -replace '[^A-Za-z0-9]+','_')+'-'+[Math]::Abs($rp.GetHashCode())+'.reg';"
-                + @"& reg.exe export $rp $f /y>$null;if($LASTEXITCODE){throw 'reg export 失败'};"
+                + @"$rout=& reg.exe export $rp $f /y 2>&1;if($LASTEXITCODE){throw ('reg export 失败 '+$LASTEXITCODE+' '+($rout -join ' ')+' 目标='+$f)};"
                 + @"$fi=gi $f -ea Stop;if($fi.Length -le 0){throw '备份为空'};"
                 + @"$head=@(gc $f -TotalCount 4 -ea Stop);"
                 + @"if($head.Count -eq 0 -or $head[0] -notmatch 'Windows Registry Editor Version|REGEDIT4'){throw '备份头不正确'};"
@@ -217,16 +365,30 @@ namespace WinTune
                 + @"elseif($k.StartsWith('Registry::HKEY_USERS\')){OwnRec $RG::Users $k.Substring(21) 0}}catch{}};"
                 // 逐项回读：Test-Path/读值失败不算「不存在」；删除后
                 // 再读一次，仍存在即记失败，不恒报成功。
+                // 已优化项的策略值保留：含受保护值的键逐值清理，
+                // 只删非受保护值，空子键顺带删除，受保护值与祖先键保留。
+                + @"function HasKeep($k){$p=$k.ToLower();foreach($x in $keep.Keys){"
+                + @"if($x.StartsWith($p+'|') -or $x.StartsWith($p+'\')){return $true}};return $false};"
+                + @"function CleanKey($k){try{$i=gi $k -ea Stop}"
+                + @"catch{Fail('读失败未删 '+$k+':'+$_);return};"
+                + @"foreach($s in @($i.GetSubKeyNames())){CleanKey ($k+'\'+$s)};"
+                + @"foreach($v in @($i.GetValueNames())){DelVal $k $v};"
+                + @"try{$i=gi $k -ea Stop;"
+                + @"if($i.GetValueNames().Count -eq 0 -and $i.GetSubKeyNames().Count -eq 0){"
+                + @"try{ri $k -Force -ea Stop}catch{OwnKey $k;ri $k -Force -ea Stop}}}"
+                + @"catch{if(Test-Path $k -ea 0){Fail($k+':空键删除失败 '+$_)}}};"
                 + @"function DelKey($k){try{$e=Test-Path $k -ea Stop}"
                 + @"catch{Fail('读失败未删 '+$k+':'+$_);return};"
                 + @"if(-not $e){return};if(-not(Bak $k)){return};"
+                + @"if(HasKeep $k){CleanKey $k;return};"
                 + @"try{ri $k -Recurse -Force -ea Stop}"
                 + @"catch{OwnKey $k;try{ri $k -Recurse -Force -ea Stop}catch{Fail($k+':'+$_)}};"
                 + @"try{if(Test-Path $k -ea Stop){Fail($k+':删后仍存在')}}"
                 + @"catch{Fail($k+':删后回读失败 '+$_)}};"
                 // DelVal 的备份由调用方整键 Bak 先行（见 PolicyCleanCommand）。
                 + @"function Names($k){@((gi $k -ea Stop).GetValueNames())};"
-                + @"function DelVal($k,$n){try{if(-not(Test-Path $k -ea Stop)){return};"
+                + @"function DelVal($k,$n){if($keep.ContainsKey(($k+'|'+$n).ToLower())){return};"
+                + @"try{if(-not(Test-Path $k -ea Stop)){return};"
                 + @"if((Names $k) -notcontains $n){return};"
                 + @"rp $k -Name $n -Force -ea Stop;"
                 + @"if((Names $k) -contains $n){Fail($k+'\'+$n+':删后仍存在')}}"
@@ -241,7 +403,8 @@ namespace WinTune
                 + pre + script + post + "\"";
         }
 
-        public static string PolicyCleanCommand()
+        public static string PolicyCleanCommand() { return PolicyCleanCommand(false); }
+        public static string PolicyCleanCommand(bool forExecution)
         {
             // 命令经 cmd /c 执行有 8191 字符上限：策略根用「前缀 x 后缀」循环
             // 生成，不逐条展开完整路径（展开含桌面用户 SID 时会超限被截断）。
@@ -291,17 +454,19 @@ namespace WinTune
                 + "$n='" + string.Join(",", UxSettingsValues) + "'.Split(','); "
                 + "if(Bak 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings')"
                 + "{foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' $v}}; ";
-            return PsCommand(script);
+            return PsCommand(script, forExecution ? WriteKeepFile() : null);
         }
 
-        public static string EdgeCleanCommand()
+        public static string EdgeCleanCommand() { return EdgeCleanCommand(false); }
+        public static string EdgeCleanCommand(bool forExecution)
         {
             List<string> roots = new List<string>();
             AddPsPaths(roots, EdgeRelRoots, true);
             roots.Add(@"HKLM:\SOFTWARE\WOW6432Node\Policies\Microsoft\Edge");
             roots.Add(@"HKLM:\SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate");
             return PsCommand("$r=@(" + PsQuoteList(roots)
-                + "); foreach($k in $r){DelKey $k}; ");
+                + "); foreach($k in $r){DelKey $k}; ",
+                forExecution ? WriteKeepFile() : null);
         }
 
         public static string MdmCleanCommand()
@@ -507,14 +672,25 @@ namespace WinTune
                 using (RegistryKey k = OpenOrgKey(kind, path))
                 {
                     if (k == null) return 0;
-                    return CountKeyValuesRec(k, excludeSub, true);
+                    return CountKeyValuesRec(k, kind, path, excludeSub, true);
                 }
             }
             catch { return -1; }
         }
-        static int CountKeyValuesRec(RegistryKey k, string excludeSub, bool top)
+        static int CountKeyValuesRec(RegistryKey k, string kind, string path,
+            string excludeSub, bool top)
         {
-            int n = k.GetValueNames().Length;
+            int n = 0;
+            bool mayProtect = MayHaveProtected(kind, path);
+            foreach (string name in k.GetValueNames())
+            {
+                // 已优化项自己写的策略值不计残留
+                if (mayProtect && IsProtected(kind, path, name,
+                        k.GetValue(name, null,
+                            RegistryValueOptions.DoNotExpandEnvironmentNames)))
+                    continue;
+                n++;
+            }
             foreach (string sub in k.GetSubKeyNames())
             {
                 if (top && excludeSub != null
@@ -524,7 +700,7 @@ namespace WinTune
                 {
                     // 枚举得到却打不开：读失败，未知（异常上抛同样 -1）
                     if (sk == null) return -1;
-                    int subCount = CountKeyValuesRec(sk, null, false);
+                    int subCount = CountKeyValuesRec(sk, kind, path + "\\" + sub, null, false);
                     if (subCount < 0) return -1;
                     n += subCount;
                 }
@@ -541,7 +717,15 @@ namespace WinTune
                     if (k == null) return 0;
                     HashSet<string> present = new HashSet<string>(
                         k.GetValueNames(), StringComparer.OrdinalIgnoreCase);
-                    foreach (string name in names) if (present.Contains(name)) n++;
+                    foreach (string name in names)
+                    {
+                        if (!present.Contains(name)) continue;
+                        if (IsProtected(kind, path, name,
+                                k.GetValue(name, null,
+                                    RegistryValueOptions.DoNotExpandEnvironmentNames)))
+                            continue; // 已优化项自己写的策略值不计残留
+                        n++;
+                    }
                 }
             }
             catch { return -1; }
@@ -644,9 +828,10 @@ namespace WinTune
         static readonly Dictionary<string, int> ResidualCache = new Dictionary<string, int>();
         static readonly Dictionary<string, DateTime> ResidualCacheAt = new Dictionary<string, DateTime>();
         static readonly Dictionary<string, object> ResidualLocks = new Dictionary<string, object>();
+        static int ResidualGen = 0;
         public static void InvalidateCache()
         {
-            lock (ResidualGate) { ResidualCache.Clear(); ResidualCacheAt.Clear(); }
+            lock (ResidualGate) { ResidualCache.Clear(); ResidualCacheAt.Clear(); ResidualGen++; }
         }
 
         // 残留计数（状态检测用）：0 = 已清理干净，-1 = 读取失败（未知，
@@ -680,13 +865,19 @@ namespace WinTune
                         && (DateTime.Now - at).TotalSeconds < 5)
                         return cached;
                 }
+                int gen0;
+                lock (ResidualGate) gen0 = ResidualGen;
                 int n = ResidualCountFresh(kind);
                 if (n >= 0) // 未知不缓存，下次探测重试读取
                 {
                     lock (ResidualGate)
                     {
-                        ResidualCache[kind] = n;
-                        ResidualCacheAt[kind] = DateTime.Now;
+                        // 计数期间缓存被失效（刚清理过）：旧结果不写回
+                        if (gen0 == ResidualGen)
+                        {
+                            ResidualCache[kind] = n;
+                            ResidualCacheAt[kind] = DateTime.Now;
+                        }
                     }
                 }
                 return n;
@@ -698,6 +889,7 @@ namespace WinTune
         }
         static int ResidualCountFresh(string kind)
         {
+            EnsureCatalog();
             int n = 0;
             try
             {
@@ -767,6 +959,8 @@ namespace WinTune
 
         // 本次检测已计过的值（hive\\路径\\值名），各节重叠时只计一次。
         static HashSet<string> scanSeen;
+        // 本次检测跳过的已优化策略值数（不计残留，结论单列说明）
+        static int scanSkipped;
         // 本次检测任一处读取失败：结论只能报未知，不能报干净。
         static bool scanReadFailed;
         static string CountText(int n)
@@ -793,7 +987,7 @@ namespace WinTune
                 {
                     if (k == null) return 0;
                     int quota = maxLines;
-                    count += ScanKeyRec(sb, k, display, hive + "\\" + path,
+                    count += ScanKeyRec(sb, k, display, hive, path,
                         ref quota, ref omitted);
                 }
             }
@@ -806,19 +1000,25 @@ namespace WinTune
         }
 
         static int ScanKeyRec(StringBuilder sb, RegistryKey k, string display,
-            string keyPath, ref int maxLines, ref int omitted)
+            string kind, string path, ref int maxLines, ref int omitted)
         {
             int count = 0;
             foreach (string name in k.GetValueNames())
             {
-                if (scanSeen != null && !scanSeen.Add(keyPath + "\\" + name))
+                if (scanSeen != null && !scanSeen.Add(kind + "\\" + path + "\\" + name))
                     continue; // 已在前一节计过，不重复计数/列出
+                object raw = k.GetValue(name, null,
+                    RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (IsProtected(kind, path, name, raw))
+                {
+                    scanSkipped++; // 已优化项自己写的策略值：跳过不计残留
+                    continue;
+                }
                 count++;
                 if (maxLines > 0)
                 {
                     sb.AppendLine("  " + display + "  " + (name.Length == 0 ? "(默认)" : name)
-                        + " = " + FormatValue(k.GetValue(name, null,
-                            RegistryValueOptions.DoNotExpandEnvironmentNames)));
+                        + " = " + FormatValue(raw));
                     maxLines--;
                 }
                 else omitted++;
@@ -831,7 +1031,7 @@ namespace WinTune
                     {
                         if (sk == null) scanReadFailed = true;
                         else count += ScanKeyRec(sb, sk, display + "\\" + sub,
-                                keyPath + "\\" + sub, ref maxLines, ref omitted);
+                                kind, path + "\\" + sub, ref maxLines, ref omitted);
                     }
                 }
                 catch { scanReadFailed = true; }
@@ -856,6 +1056,11 @@ namespace WinTune
                             if (scanSeen != null
                                 && !scanSeen.Add(hive + "\\" + path + "\\" + name))
                                 continue;
+                            if (IsProtected(hive, path, name, v))
+                            {
+                                scanSkipped++;
+                                continue;
+                            }
                             count++;
                             sb.AppendLine("  " + display + "\\" + path + "  " + name
                                 + " = " + FormatValue(v));
@@ -906,13 +1111,15 @@ namespace WinTune
 
         public static string Scan()
         {
+            EnsureCatalog();
             InvalidateCache();
             scanSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            scanSkipped = 0;
             scanReadFailed = false;
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("=== 残留策略检测 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===");
             sb.AppendLine("说明：下列策略值只要存在，设置对应页就可能显示「其中一些设置由你的组织管理」。");
-            sb.AppendLine("WinTune 自身在系统优化/隐私控制里写的策略项也会被列出，清理后那些项恢复未优化。");
+            sb.AppendLine("WinTune 已优化项自己写的策略值自动跳过：不计入残留，清理时保留。");
             sb.AppendLine();
 
             // 域 / MDM 状态：这类机器删了会被重新下发，先说清。
@@ -1121,6 +1328,9 @@ namespace WinTune
             sb.AppendLine();
 
             sb.AppendLine("[结论]");
+            if (scanSkipped > 0)
+                sb.AppendLine("已跳过 WinTune 已优化项的策略值 " + scanSkipped
+                    + " 个（不计入残留，清理时保留）。");
             if (total < 0 || polCount < 0 || scanReadFailed)
             {
                 sb.AppendLine("检测中有读取失败，残留状态未知，不能判定已清理干净。");
@@ -1142,7 +1352,7 @@ namespace WinTune
                 sb.AppendLine("共检测到残留 " + total + " 处（组策略 " + CountText(policyCount)
                     + "、Edge 策略 " + CountText(edgeCount) + "、MDM 登记/策略 " + CountText(mdmCount)
                     + "），本地组策略文件 " + CountText(polCount) + " 个。");
-                sb.AppendLine("处理：全部勾选本页清理项后点「应用」（含本地组策略文件与刷新组策略），");
+                sb.AppendLine("处理：全部勾选本页清理项后点「优化」（含本地组策略文件与刷新组策略），");
                 sb.AppendLine("完成后注销或重启，再点本检测复查；仍有残留把本结果复制出来对照。");
                 if (domainJoined || cloudJoin > 0 || enrollCount > 0)
                     sb.AppendLine("注意：本机疑似域/MDM 管理，策略会被重新下发，彻底解除需退出域/取消登记。");

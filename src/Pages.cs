@@ -79,6 +79,50 @@ namespace WinTune
             SetApplying(false);
         }
 
+        // 对话框 worker 运行中拦截关窗，避免回调写已释放控件、长任务锁无人释放
+        void GuardDialogClose(Form f, Func<bool> isBusy, Action onBlocked)
+        {
+            f.FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (!isBusy()) return;
+                e.Cancel = true;
+                if (onBlocked != null) onBlocked();
+            };
+        }
+        // worker 回调投递失败时经主窗释放长任务锁（finally 兜底）
+        void EndLongTaskFromWorker()
+        {
+            try { BeginInvoke((MethodInvoker)delegate { EndLongTask(); }); }
+            catch (Exception ex) { Logger.Log("释放长任务锁失败: " + ex.Message); }
+        }
+        static bool IsReparse(string path)
+        {
+            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+            catch { return false; }
+        }
+        // 递归删除但不跟随 junction/符号链接：链接本身只删链接，不删目标
+        static void DeleteTreeSafe(string path)
+        {
+            if (!Directory.Exists(path)) return;
+            if (IsReparse(path)) { Directory.Delete(path, false); return; }
+            foreach (string f in Directory.GetFiles(path))
+            {
+                try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+                File.Delete(f);
+            }
+            foreach (string d in Directory.GetDirectories(path)) DeleteTreeSafe(d);
+            Directory.Delete(path, false);
+        }
+        // 名称段安全：拒路径分隔符、..、引号等注入字符
+        static bool SafeNameSegment(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            if (s == "." || s == "..") return false;
+            foreach (char c in s)
+                if (c == '\\' || c == '/' || c == '"' || c == ':' || c < 32) return false;
+            return true;
+        }
+
         // 超时杀进程树：只 Kill cmd.exe 会留下 sfc/dism 子进程继续跑。
         static void KillProcessTree(System.Diagnostics.Process proc)
         {
@@ -105,7 +149,7 @@ namespace WinTune
         }
         static readonly UserFolder[] Folders = new UserFolder[] {
             new UserFolder("桌面", "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}", "Desktop"),
-            new UserFolder("文档", "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}", "Personal"),
+            new UserFolder("文档", "{FDD39AD0-238F-46AF-ADB4-6C8548C38C6B}", "Personal"),
             new UserFolder("下载", "{374DE290-123F-4565-9164-39C4925E467B}", "{374DE290-123F-4565-9164-39C4925E467B}"),
             new UserFolder("图片", "{33E28130-4E1E-4676-835A-98395C3BC3BB}", "My Pictures"),
             new UserFolder("音乐", "{4BD8D571-6D19-48D3-BE97-422220080E43}", "My Music"),
@@ -151,6 +195,53 @@ namespace WinTune
             }
             catch { }
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), f.Name);
+        }
+
+        // 优化/还原/长任务完成后的统一询问：立即重启 / 立即注销 / 稍后。
+        // 默认「稍后」（回车/Esc/关窗都不执行），防误点丢未保存工作。
+        // 只在 UI 线程、且实际有成功改动时调用；只读扫描/诊断/测速不弹。
+        void AskLogoffOrReboot(Form owner, string reason)
+        {
+            int choice = 0; // 1=重启 2=注销 0=稍后
+            using (Form f = new Form())
+            {
+                f.Text = "注销 / 重启确认";
+                f.Width = 560; f.Height = 220;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                f.MaximizeBox = false; f.MinimizeBox = false;
+                f.Font = SharedFont(9.5f, false);
+                Label lb = MakeLabel(reason
+                    + "\n\n现在注销或重启吗？未保存的工作请先保存。选「稍后」不做任何事。",
+                    24, 24, 10f, false);
+                lb.AutoSize = false;
+                lb.Width = 560 - 48; lb.Height = 72;
+                f.Controls.Add(lb);
+                Button reboot = MakeButton("立即重启", 0, 0);
+                Button logoff = MakeButton("立即注销", 0, 0);
+                Button later = MakeButton("稍后", 0, 0);
+                reboot.Click += delegate { choice = 1; f.Close(); };
+                logoff.Click += delegate { choice = 2; f.Close(); };
+                later.Click += delegate { choice = 0; f.Close(); };
+                f.Controls.Add(reboot); f.Controls.Add(logoff); f.Controls.Add(later);
+                // 三键等大 150x32、间距 12、整组靠右（与全站按钮一致）
+                RightAlignButtons(560 - 24 - 16, 220 - 24 - 39 - BtnH,
+                    reboot, logoff, later);
+                f.AcceptButton = later;
+                f.CancelButton = later;
+                MintTheme.Apply(f);
+                f.Shown += delegate { later.Focus(); };
+                Form parent = (owner != null && !owner.IsDisposed) ? owner : this;
+                f.ShowDialog(parent);
+            }
+            if (choice == 1) RunShutdown("/r /t 0");
+            else if (choice == 2) RunShutdown("/l");
+            else Logger.Log("完成询问：用户选稍后注销/重启");
+        }
+        // 迁移/回滚成功后询问：已知文件夹指向注销后完全生效。
+        void AskLogoffNow()
+        {
+            AskLogoffOrReboot(null, "已知文件夹指向注销后完全生效。");
         }
         static string MigrateStateFile
         { get { return Path.Combine(AppPaths.BackupDir, "migrate-state.txt"); } }
@@ -276,7 +367,8 @@ namespace WinTune
                 }
                 try
                 {
-                    foreach (string sub in Directory.GetDirectories(dir)) stack.Push(sub);
+                    foreach (string sub in Directory.GetDirectories(dir))
+                        if (!IsReparse(sub)) stack.Push(sub);
                 }
                 catch (Exception ex)
                 {
@@ -420,7 +512,7 @@ namespace WinTune
                         try
                         {
                             foreach (string sub in Directory.GetDirectories(dir))
-                            { dirs.Add(sub); stack.Push(sub); }
+                            { if (IsReparse(sub)) continue; dirs.Add(sub); stack.Push(sub); }
                         }
                         catch { }
                     }
@@ -479,12 +571,9 @@ namespace WinTune
             };
             content.Controls.Add(browse);
 
-            Dictionary<string, string> customDst = new Dictionary<string, string>();
             // dstOf 只在 UI 线程调用；非法路径不抛异常，显示提示（迁移时再正式校验）
             Func<UserFolder, string> dstOf = delegate(UserFolder f)
             {
-                string custom;
-                if (customDst.TryGetValue(f.Name, out custom)) return custom;
                 try { return Path.Combine(target.Text.Trim(), f.Name); }
                 catch { return "（目标路径不合法）"; }
             };
@@ -517,11 +606,10 @@ namespace WinTune
             Button migrate = MakeButton("迁移所选目录", 0, 0);
             migrate.BackColor = Color.FromArgb(0, 120, 110); migrate.ForeColor = Color.White;
             Button refreshBtn = MakeButton("刷新当前位置", 0, 0);
-            Button customBtn = MakeButton("自定义所选目标", 0, 0);
             Button resumeBtn = MakeButton("继续未完成迁移", 0, 0);
             Button rollbackBtn = MakeButton("回滚上次迁移", 0, 0);
             content.Controls.Add(migrate); content.Controls.Add(refreshBtn);
-            content.Controls.Add(customBtn); content.Controls.Add(resumeBtn);
+            content.Controls.Add(resumeBtn);
             content.Controls.Add(rollbackBtn);
 
             // 随容器宽高重排：最小窗口不截断，校验框底部留边不被切
@@ -547,7 +635,7 @@ namespace WinTune
                 moveFiles.Location = new Point(24, y);
                 y += 28;
                 // 五按钮整组靠右，间距 12，右缘与列表对齐
-                RightAlignButtons(24 + inner, y, migrate, refreshBtn, customBtn, resumeBtn, rollbackBtn);
+                RightAlignButtons(24 + inner, y, migrate, refreshBtn, resumeBtn, rollbackBtn);
                 y += 40;
                 progress.Location = new Point(24, y); progress.Width = inner;
                 y += 28;
@@ -586,7 +674,7 @@ namespace WinTune
             Action<bool> setBusy = delegate(bool b)
             {
                 busy = b;
-                migrate.Enabled = !b; refreshBtn.Enabled = !b; customBtn.Enabled = !b;
+                migrate.Enabled = !b; refreshBtn.Enabled = !b;
                 resumeBtn.Enabled = !b; rollbackBtn.Enabled = !b; browse.Enabled = !b;
                 target.Enabled = !b; targetWrap.Enabled = !b;
                 lv.Enabled = !b; moveFiles.Enabled = !b;
@@ -927,6 +1015,7 @@ namespace WinTune
                                                 + "\n\n校验结果：\n" + reportText
                                                 + "\n\n备份：" + (backup2 ?? "（未生成，迁移在备份阶段已中止）")
                                                 + "\n注销或重启资源管理器后完全生效。", "结果");
+                                            if (ok2 > 0) AskLogoffNow();
                                         });
                                     }
                                     catch (Exception ex) { Logger.Log("迁移完成回调失败: " + ex.Message); }
@@ -942,25 +1031,6 @@ namespace WinTune
                 precheck.Start();
             };
 
-            customBtn.Click += delegate
-            {
-                if (busy) return;
-                if (lv.SelectedItems.Count == 0)
-                { MessageBox.Show("先在列表里选中一个目录（单目录自定义目标）。", "WinTune"); return; }
-                UserFolder f = (UserFolder)lv.SelectedItems[0].Tag;
-                using (FolderBrowserDialog d = new FolderBrowserDialog())
-                {
-                    d.Description = "选择「" + f.Name + "」的迁移目标目录";
-                    if (d.ShowDialog() == DialogResult.OK)
-                    {
-                        string err;
-                        if (!ValidTargetPath(d.SelectedPath, out err))
-                        { MessageBox.Show("目标路径不合法：" + err + "。", "WinTune"); return; }
-                        customDst[f.Name] = d.SelectedPath;
-                        refresh();
-                    }
-                }
-            };
 
             // 继续 / 回滚共用：后台线程移动 + 同步注册表 + 成功清状态文件 + 按实际失败数报告
             Action<bool> runStateOp = delegate(bool rollback)
@@ -1127,6 +1197,7 @@ namespace WinTune
                                 + (fail > 0 ? "\n失败目录未切换指向，处理占用后可重试。" : "")
                                 + "\n\n" + reportText
                                 + "\n注销或重启资源管理器后完全生效。", "WinTune");
+                            if (ok > 0) AskLogoffNow();
                         });
                     }
                     catch (Exception ex) { Logger.Log("迁移状态操作完成回调失败: " + ex.Message); }
@@ -1236,6 +1307,421 @@ namespace WinTune
             }
         }
 
+
+        // ---------- BitLocker 解锁 ----------
+        void ShowBitLockerUnlockDialog()
+        {
+            using (Form f = new Form())
+            {
+                f.Text = "BitLocker 解锁";
+                f.Width = 760; f.Height = 520;
+                f.MinimumSize = new Size(640, 440);
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Font = new Font("Microsoft YaHei UI", 9.5f);
+                f.MinimizeBox = false; f.MaximizeBox = false;
+                Label title = MakeLabel("BitLocker 解锁", 24, 16, 16, true);
+                f.Controls.Add(title);
+                Label desc = MakeLabel("选择已加密且锁定的磁盘，输入 BitLocker 密码或 48 位恢复密钥解锁。密码只传给系统解锁命令，不保存、不写日志。", 24, 48, 10, false);
+                desc.AutoSize = false; desc.Height = 40;
+                f.Controls.Add(desc);
+                ListView lv = new ListView();
+                lv.Location = new Point(24, 92);
+                lv.View = View.Details; lv.FullRowSelect = true; lv.GridLines = true;
+                lv.Columns.Add("盘符", 80);
+                lv.Columns.Add("加密状态", 180);
+                lv.Columns.Add("锁定状态", 140);
+                lv.Columns.Add("保护状态", 180);
+                f.Controls.Add(lv);
+                Label pwdLabel = MakeLabel("密码 / 恢复密钥：", 24, 0, 10, false);
+                f.Controls.Add(pwdLabel);
+                TextBox pwd = new TextBox();
+                pwd.UseSystemPasswordChar = true;
+                pwd.Font = new Font("Microsoft YaHei UI", 10f);
+                f.Controls.Add(pwd);
+                CheckBox showPwd = new CheckBox();
+                showPwd.Text = "显示";
+                showPwd.AutoSize = true;
+                showPwd.CheckedChanged += delegate { pwd.UseSystemPasswordChar = !showPwd.Checked; };
+                f.Controls.Add(showPwd);
+                Label status = MakeLabel("读取加密状态中…", 24, 0, 10, false);
+                status.AutoSize = false; status.Height = 22;
+                f.Controls.Add(status);
+                Button viewKey = MakeButton("查看恢复密钥", 0, 0);
+                Button unlock = MakeButton("解锁所选磁盘", 0, 0);
+                unlock.BackColor = Color.FromArgb(0, 120, 110); unlock.ForeColor = Color.White;
+                Button refreshBtn = MakeButton("刷新", 0, 0);
+                Button close = MakeButton("关闭", 0, 0);
+                close.DialogResult = DialogResult.Cancel;
+                f.Controls.Add(viewKey); f.Controls.Add(unlock); f.Controls.Add(refreshBtn); f.Controls.Add(close);
+                f.CancelButton = close;
+                Action layout = delegate
+                {
+                    int cw = f.ClientSize.Width, ch = f.ClientSize.Height;
+                    if (cw <= 0 || ch <= 0) return;
+                    int inner = Math.Max(320, cw - 48);
+                    desc.Width = inner;
+                    int btnY = ch - 16 - BtnH;
+                    int statusY = btnY - 30;
+                    int pwdY = statusY - 40;
+                    lv.Width = inner;
+                    lv.Height = Math.Max(120, pwdY - 12 - 92);
+                    lv.Columns[3].Width = Math.Max(120, inner - 80 - 180 - 140);
+                    pwdLabel.Location = new Point(24, pwdY + 4);
+                    pwd.Location = new Point(160, pwdY);
+                    pwd.Width = Math.Max(160, inner - 136 - 70);
+                    pwd.Height = 28;
+                    showPwd.Location = new Point(24 + inner - 60, pwdY + 4);
+                    status.Location = new Point(24, statusY);
+                    status.Width = inner;
+                    RightAlignButtons(24 + inner, btnY, viewKey, unlock, refreshBtn, close);
+                };
+                f.Resize += delegate { layout(); };
+                bool busy = false;
+                GuardDialogClose(f, delegate { return busy; },
+                    delegate { status.Text = "任务进行中，完成后才能关闭此窗口…"; });
+                Action doLoad = null;
+                doLoad = delegate
+                {
+                    if (busy) return;
+                    busy = true; unlock.Enabled = false; refreshBtn.Enabled = false; viewKey.Enabled = false;
+                    status.Text = "读取加密状态中…";
+                    Thread th = new Thread(delegate()
+                    {
+                        List<string[]> rows = new List<string[]>();
+                        string err = null;
+                        try
+                        {
+                            string outText;
+                            int code = Runner.Run("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                                + "Get-BitLockerVolume | ForEach-Object { $_.MountPoint + '|' + $_.VolumeStatus + '|' + $_.LockStatus + '|' + $_.ProtectionStatus }\"",
+                                out outText, 120);
+                            if (code != 0) err = "读取失败，退出码 " + code + "（家庭版无 BitLocker 管理功能时也会这样）";
+                            else
+                                foreach (string line in (outText ?? "").Replace("\r\n", "\n").Split('\n'))
+                                {
+                                    string[] parts = line.Trim().Split('|');
+                                    if (parts.Length == 4 && parts[0].Length >= 2) rows.Add(parts);
+                                }
+                        }
+                        catch (Exception ex) { err = ex.Message; }
+                        try
+                        {
+                            f.BeginInvoke((MethodInvoker)delegate
+                            {
+                                lv.BeginUpdate(); lv.Items.Clear();
+                                foreach (string[] r in rows)
+                                {
+                                    ListViewItem li = new ListViewItem(r[0]);
+                                    li.SubItems.Add(r[1]); li.SubItems.Add(r[2]); li.SubItems.Add(r[3]);
+                                    li.Tag = r[0];
+                                    if (r[2].IndexOf("Locked", StringComparison.OrdinalIgnoreCase) >= 0
+                                        && r[2].IndexOf("Unlocked", StringComparison.OrdinalIgnoreCase) < 0)
+                                        li.Font = new Font(lv.Font, FontStyle.Bold);
+                                    lv.Items.Add(li);
+                                }
+                                lv.EndUpdate();
+                                status.Text = err != null ? err
+                                    : rows.Count == 0 ? "没有找到 BitLocker 卷。"
+                                    : "共 " + rows.Count + " 个卷，选中锁定磁盘后输入密码解锁。";
+                                busy = false; unlock.Enabled = true; refreshBtn.Enabled = true; viewKey.Enabled = true;
+                            });
+                        }
+                        catch { }
+                    });
+                    th.IsBackground = true; th.Start();
+                };
+                refreshBtn.Click += delegate { doLoad(); };
+
+                viewKey.Click += delegate
+                {
+                    if (busy) return;
+                    if (lv.SelectedItems.Count == 0) { status.Text = "先选中要查看恢复密钥的磁盘。"; return; }
+                    string mount = Convert.ToString(lv.SelectedItems[0].Tag);
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(mount, @"^[A-Za-z]:$"))
+                    { status.Text = "盘符不合法：" + mount; return; }
+                    if (MessageBox.Show(f, "恢复密钥是 48 位数字，谁拿到都能解锁 " + mount
+                        + "。\n确认周围没人看屏幕再显示？", "查看恢复密钥",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                    busy = true; unlock.Enabled = false; refreshBtn.Enabled = false; viewKey.Enabled = false;
+                    status.Text = "读取 " + mount + " 恢复密钥中…";
+                    Thread th = new Thread(delegate()
+                    {
+                        string outText = ""; int code = -1;
+                        try { code = Runner.Run("manage-bde.exe -protectors -get " + mount, out outText, 120); }
+                        catch (Exception ex) { outText = ex.Message; }
+                        // 只提取 48 位恢复密钥，不把完整输出写日志
+                        System.Text.RegularExpressions.MatchCollection ms =
+                            System.Text.RegularExpressions.Regex.Matches(outText ?? "",
+                                @"\b\d{6}-\d{6}-\d{6}-\d{6}-\d{6}-\d{6}-\d{6}-\d{6}\b");
+                        List<string> keys = new List<string>();
+                        foreach (System.Text.RegularExpressions.Match m in ms)
+                            if (!keys.Contains(m.Value)) keys.Add(m.Value);
+                        Logger.Log("查看 BitLocker 恢复密钥 " + mount + "，找到 " + keys.Count + " 个");
+                        try
+                        {
+                            f.BeginInvoke((MethodInvoker)delegate
+                            {
+                                busy = false; unlock.Enabled = true; refreshBtn.Enabled = true; viewKey.Enabled = true;
+                                if (keys.Count == 0)
+                                {
+                                    status.Text = mount + " 没有可查看的恢复密钥（未设数字密码保护器，或磁盘已锁定需先解锁）。";
+                                    MessageBox.Show(f, mount + " 没有可查看的恢复密钥。\n"
+                                        + "可能未设置恢复密钥保护器，或磁盘处于锁定状态需先解锁。\n"
+                                        + "BitLocker 密码本身无法查看，只能查看恢复密钥。",
+                                        "查看恢复密钥", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                                    return;
+                                }
+                                string msg = mount + " 恢复密钥：\n\n" + string.Join("\n", keys.ToArray())
+                                    + "\n\n点「是」复制到剪贴板。妥善保管，不要发给任何人。";
+                                status.Text = mount + " 恢复密钥已显示。";
+                                if (MessageBox.Show(f, msg, "查看恢复密钥",
+                                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+                                {
+                                    try { Clipboard.SetText(string.Join("\r\n", keys.ToArray())); } catch { }
+                                }
+                            });
+                        }
+                        catch { }
+                    });
+                    th.IsBackground = true; th.Start();
+                };
+                unlock.Click += delegate
+                {
+                    if (busy) return;
+                    if (lv.SelectedItems.Count == 0) { status.Text = "先选中要解锁的磁盘。"; return; }
+                    string mount = Convert.ToString(lv.SelectedItems[0].Tag);
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(mount, @"^[A-Za-z]:$"))
+                    { status.Text = "盘符不合法：" + mount; return; }
+                    string secret = pwd.Text;
+                    if (secret.Length == 0) { status.Text = "先输入密码或恢复密钥。"; return; }
+                    bool isRecovery = System.Text.RegularExpressions.Regex.IsMatch(
+                        secret.Trim(), @"^(\d{6}-){7}\d{6}$");
+                    if (!TryBeginLongTask("BitLocker 解锁")) return;
+                    busy = true; unlock.Enabled = false; refreshBtn.Enabled = false; viewKey.Enabled = false;
+                    status.Text = "解锁 " + mount + " 中…";
+                    Thread th = new Thread(delegate()
+                    {
+                        int code = -1; string outText = "";
+                        try
+                        {
+                            string script = isRecovery
+                                ? "$p=[Console]::In.ReadLine(); Unlock-BitLocker -MountPoint '" + mount + "' -RecoveryPassword $p"
+                                : "$p=[Console]::In.ReadLine(); $s=ConvertTo-SecureString $p -AsPlainText -Force; Unlock-BitLocker -MountPoint '" + mount + "' -Password $s";
+                            System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo(
+                                "powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"" + script + "\"");
+                            psi.UseShellExecute = false;
+                            psi.CreateNoWindow = true;
+                            psi.RedirectStandardInput = true;
+                            psi.RedirectStandardOutput = true;
+                            psi.RedirectStandardError = true;
+                            using (System.Diagnostics.Process proc = System.Diagnostics.Process.Start(psi))
+                            {
+                                string so = "", se = "";
+                                Thread rt1 = new Thread(delegate() { try { so = proc.StandardOutput.ReadToEnd(); } catch { } });
+                                Thread rt2 = new Thread(delegate() { try { se = proc.StandardError.ReadToEnd(); } catch { } });
+                                rt1.IsBackground = true; rt2.IsBackground = true;
+                                rt1.Start(); rt2.Start();
+                                proc.StandardInput.WriteLine(secret);
+                                proc.StandardInput.Close();
+                                if (!proc.WaitForExit(120000))
+                                {
+                                    KillProcessTree(proc);
+                                    code = -1; outText = "解锁命令超时（120 秒）已终止";
+                                }
+                                else
+                                {
+                                    rt1.Join(3000); rt2.Join(3000);
+                                    outText = so + se;
+                                    code = proc.ExitCode;
+                                }
+                            }
+                        }
+                        catch (Exception ex) { outText = ex.Message; }
+                        Logger.Log("BitLocker 解锁 " + mount + " 退出码 " + code);
+                        try
+                        {
+                            f.BeginInvoke((MethodInvoker)delegate
+                            {
+                                busy = false; unlock.Enabled = true; refreshBtn.Enabled = true; viewKey.Enabled = true;
+                                EndLongTask();
+                                pwd.Text = "";
+                                status.Text = code == 0
+                                    ? mount + " 解锁成功。"
+                                    : "解锁失败（退出码 " + code + "）：密码/恢复密钥不对，或磁盘未锁定。"
+                                        + (outText.Trim().Length > 0 ? " " + outText.Trim().Split('\n')[0] : "");
+                                if (code == 0) doLoad();
+                            });
+                        }
+                        catch { EndLongTaskFromWorker(); }
+                    });
+                    th.IsBackground = true; th.Start();
+                };
+                MintTheme.Apply(f);
+                layout();
+                f.Shown += delegate { doLoad(); };
+                f.ShowDialog(this);
+            }
+        }
+
+
+        // ---------- chkdsk 自定义磁盘检查 ----------
+        void ShowChkdskDialog(string defaultLetter)
+        {
+            using (Form f = new Form())
+            {
+                f.Text = "chkdsk 检查";
+                f.Width = 620; f.Height = 420;
+                f.MinimumSize = new Size(540, 380);
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Font = new Font("Microsoft YaHei UI", 9.5f);
+                f.MinimizeBox = false; f.MaximizeBox = false;
+                f.Controls.Add(MakeLabel("chkdsk 检查", 24, 16, 16, true));
+                Label desc = MakeLabel("选择要检查的磁盘和方式，在命令窗口中运行，可看到完整进度。", 24, 48, 10, false);
+                desc.AutoSize = false; desc.Height = 24;
+                f.Controls.Add(desc);
+                f.Controls.Add(MakeLabel("磁盘：", 24, 84, 10, false));
+                ComboBox drive = new ComboBox();
+                drive.Location = new Point(90, 80); drive.Width = 460; drive.Height = 28;
+                drive.DropDownStyle = ComboBoxStyle.DropDownList;
+                drive.Font = new Font("Microsoft YaHei UI", 10f);
+                foreach (DriveInfo di in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        if (di.DriveType != DriveType.Fixed && di.DriveType != DriveType.Removable) continue;
+                        string letter = di.Name.TrimEnd('\\', ':').ToUpperInvariant();
+                        string label = "";
+                        try { if (di.IsReady) label = di.VolumeLabel; } catch { }
+                        drive.Items.Add(letter + ":  " + label
+                            + (di.IsReady ? "  " + FormatBytes(di.TotalSize) : "  未就绪"));
+                        if (letter == defaultLetter) drive.SelectedIndex = drive.Items.Count - 1;
+                    }
+                    catch { }
+                }
+                if (drive.SelectedIndex < 0 && drive.Items.Count > 0) drive.SelectedIndex = 0;
+                f.Controls.Add(drive);
+                RadioButton scan = new RadioButton();
+                scan.Text = "在线扫描 /scan（只查不修，不重启，推荐先用这个）";
+                scan.Location = new Point(24, 126); scan.AutoSize = true; scan.Checked = true;
+                RadioButton fix = new RadioButton();
+                fix.Text = "修复文件系统错误 /f（占用时提示下次重启检查）";
+                fix.Location = new Point(24, 158); fix.AutoSize = true;
+                RadioButton bad = new RadioButton();
+                bad.Text = "修复 + 坏道扫描 /r（很慢，大盘可能数小时）";
+                bad.Location = new Point(24, 190); bad.AutoSize = true;
+                RadioButton free = new RadioButton();
+                free.Text = "只读检查（无参数，不修不重启）";
+                free.Location = new Point(24, 222); free.AutoSize = true;
+                f.Controls.Add(scan); f.Controls.Add(fix); f.Controls.Add(bad); f.Controls.Add(free);
+                Label warn = MakeLabel("注意：/f、/r 修复系统盘时需重启后在开机阶段运行；检查中不要关机或拔移动盘。", 24, 256, 9, false);
+                warn.AutoSize = false; warn.Height = 36;
+                f.Controls.Add(warn);
+                Button run = MakeButton("开始检查", 0, 0);
+                run.BackColor = Color.FromArgb(0, 120, 110); run.ForeColor = Color.White;
+                Button close = MakeButton("关闭", 0, 0);
+                close.DialogResult = DialogResult.Cancel;
+                f.Controls.Add(run); f.Controls.Add(close);
+                f.CancelButton = close;
+                Action layout = delegate
+                {
+                    int cw = f.ClientSize.Width, ch = f.ClientSize.Height;
+                    if (cw <= 0 || ch <= 0) return;
+                    int inner = Math.Max(320, cw - 48);
+                    desc.Width = inner; warn.Width = inner;
+                    drive.Width = Math.Max(200, inner - 66);
+                    RightAlignButtons(24 + inner, ch - 16 - BtnH, run, close);
+                };
+                f.Resize += delegate { layout(); };
+                run.Click += delegate
+                {
+                    if (drive.SelectedItem == null) return;
+                    string letter = Convert.ToString(drive.SelectedItem).Substring(0, 1);
+                    string args = scan.Checked ? " /scan" : (fix.Checked ? " /f" : (bad.Checked ? " /r" : ""));
+                    if ((fix.Checked || bad.Checked)
+                        && MessageBox.Show(f, "对 " + letter + ": 执行 chkdsk" + args + "？\n"
+                            + "磁盘被占用时会提示下次重启检查，命令窗口里按 Y 确认。",
+                            "chkdsk 检查", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                        return;
+                    LaunchDiskTool("cmd.exe", "/k chkdsk " + letter + ":" + args, "chkdsk 检查");
+                    f.Close();
+                };
+                MintTheme.Apply(f);
+                layout();
+                f.ShowDialog(this);
+            }
+        }
+
+
+        // ---------- 磁盘清理（自定义磁盘 + 自定义清理项） ----------
+        void ShowDiskCleanDialog(string defaultLetter)
+        {
+            using (Form f = new Form())
+            {
+                f.Text = "磁盘清理";
+                f.Width = 800; f.Height = 440;
+                f.MinimumSize = new Size(720, 400);
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Font = new Font("Microsoft YaHei UI", 9.5f);
+                f.MinimizeBox = false; f.MaximizeBox = false;
+                f.Controls.Add(MakeLabel("磁盘清理", 24, 16, 16, true));
+                Label desc = MakeLabel("选择要清理的磁盘。", 24, 48, 10, false);
+                desc.AutoSize = false; desc.Height = 36;
+                f.Controls.Add(desc);
+                f.Controls.Add(MakeLabel("磁盘：", 24, 96, 10, false));
+                ComboBox drive = new ComboBox();
+                drive.Location = new Point(90, 92); drive.Width = 460; drive.Height = 28;
+                drive.DropDownStyle = ComboBoxStyle.DropDownList;
+                drive.Font = new Font("Microsoft YaHei UI", 10f);
+                foreach (DriveInfo di in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        if (di.DriveType != DriveType.Fixed && di.DriveType != DriveType.Removable) continue;
+                        string letter = di.Name.TrimEnd('\\', ':').ToUpperInvariant();
+                        string label = "";
+                        try { if (di.IsReady) label = di.VolumeLabel; } catch { }
+                        drive.Items.Add(letter + ":  " + label
+                            + (di.IsReady ? "  可用 " + FormatBytes(di.AvailableFreeSpace)
+                                + " / " + FormatBytes(di.TotalSize) : "  未就绪"));
+                        if (letter == defaultLetter) drive.SelectedIndex = drive.Items.Count - 1;
+                    }
+                    catch { }
+                }
+                if (drive.SelectedIndex < 0 && drive.Items.Count > 0) drive.SelectedIndex = 0;
+                f.Controls.Add(drive);
+                Label note = MakeLabel("「打开磁盘清理」：系统清理窗口，手动勾选清理项。", 24, 140, 9.5f, false);
+                note.AutoSize = false; note.Height = 72;
+                f.Controls.Add(note);
+                Button openBtn = MakeButton("打开磁盘清理", 0, 0);
+                openBtn.BackColor = Color.FromArgb(0, 120, 110); openBtn.ForeColor = Color.White;
+                f.Controls.Add(openBtn);
+                Action layout = delegate
+                {
+                    int cw = f.ClientSize.Width, ch = f.ClientSize.Height;
+                    if (cw <= 0 || ch <= 0) return;
+                    int inner = Math.Max(320, cw - 48);
+                    desc.Width = inner; note.Width = inner;
+                    drive.Width = Math.Max(200, inner - 66);
+                    RightAlignButtons(24 + inner, ch - 16 - BtnH, openBtn);
+                };
+                f.Resize += delegate { layout(); };
+                Func<string> letterOf = delegate
+                {
+                    return drive.SelectedItem == null ? null
+                        : Convert.ToString(drive.SelectedItem).Substring(0, 1);
+                };
+                openBtn.Click += delegate
+                {
+                    string letter = letterOf(); if (letter == null) return;
+                    LaunchDiskTool("cleanmgr.exe", "/d " + letter, "磁盘清理");
+                    f.Close();
+                };
+                MintTheme.Apply(f);
+                layout();
+                f.ShowDialog(this);
+            }
+        }
+
         void BuildDiskBar(Panel bar)
         {
             ListView lv = new ListView();
@@ -1253,13 +1739,14 @@ namespace WinTune
             bar.Controls.Add(lv);
 
             Button refresh = MakeButton("刷新磁盘信息", 12, 132);
-            Button defrag = MakeButton("碎片整理和优化驱动器", 174, 132);
             Button clean = MakeButton("磁盘清理", 336, 132);
             Button chkdsk = MakeButton("chkdsk 检查", 498, 132);
-            bar.Controls.Add(refresh); bar.Controls.Add(defrag);
-            bar.Controls.Add(clean); bar.Controls.Add(chkdsk);
+            Button bitlocker = MakeButton("BitLocker 解锁", 660, 132);
+            bitlocker.Click += delegate { if (!applying) ShowBitLockerUnlockDialog(); };
+            bar.Controls.Add(refresh);
+            bar.Controls.Add(clean); bar.Controls.Add(chkdsk); bar.Controls.Add(bitlocker);
 
-            Label note = MakeLabel("选中磁盘后「磁盘清理 / chkdsk 检查」针对该盘，未选为系统盘；chkdsk 为在线扫描，只查不修、不重启。SSD 用优化驱动器做 TRIM，不要碎片整理。下方勾选=优化，点「应用」才执行。", 12, 170, 8.5f, false);
+            Label note = MakeLabel("选中磁盘后「磁盘清理」针对该盘，未选为系统盘；「chkdsk 检查」可自定义选择任意磁盘和检查方式。下方勾选=优化，点「优化」才执行。", 12, 170, 8.5f, false);
             note.AutoSize = false; note.Width = 940; note.Height = 32;
             bar.Controls.Add(note);
 
@@ -1271,7 +1758,7 @@ namespace WinTune
                 lv.Width = w; note.Width = w;
                 lv.Columns[7].Width = Math.Max(80, w - 60 - 120 - 110 - 90 - 110 - 110 - 70);
                 // 四按钮整组靠右，间距 12，右缘与列表对齐
-                RightAlignButtons(12 + w, 132, refresh, defrag, clean, chkdsk);
+                RightAlignButtons(12 + w, 132, refresh, clean, chkdsk, bitlocker);
             };
             bar.Resize += delegate { layout(); };
             layout();
@@ -1297,7 +1784,7 @@ namespace WinTune
                             t.Stop(); t.Dispose();
                             if (!lv.IsDisposed && !loading)
                             {
-                                refresh.Enabled = true; defrag.Enabled = true;
+                                refresh.Enabled = true;
                                 clean.Enabled = true; chkdsk.Enabled = true;
                                 lv.Enabled = true;
                             }
@@ -1306,7 +1793,7 @@ namespace WinTune
                     t.Start();
                     return;
                 }
-                refresh.Enabled = true; defrag.Enabled = true;
+                refresh.Enabled = true;
                 clean.Enabled = true; chkdsk.Enabled = true;
                 lv.Enabled = true;
             };
@@ -1314,7 +1801,7 @@ namespace WinTune
             {
                 if (loading) return;
                 loading = true;
-                refresh.Enabled = false; defrag.Enabled = false;
+                refresh.Enabled = false;
                 clean.Enabled = false; chkdsk.Enabled = false;
                 lv.Enabled = false;
                 lv.Items.Clear();
@@ -1370,7 +1857,6 @@ namespace WinTune
                 th.IsBackground = true; th.Start();
             };
             refresh.Click += delegate { load(); };
-            defrag.Click += delegate { if (!loading && !applying) LaunchDiskTool("dfrgui.exe", "", "碎片整理和优化驱动器"); };
             Func<string> selectedLetter = delegate
             {
                 if (lv.SelectedItems.Count > 0)
@@ -1383,13 +1869,11 @@ namespace WinTune
             };
             clean.Click += delegate
             {
-                if (!loading && !applying)
-                    LaunchDiskTool("cleanmgr.exe", "/d " + selectedLetter(), "磁盘清理");
+                if (!loading && !applying) ShowDiskCleanDialog(selectedLetter());
             };
             chkdsk.Click += delegate
             {
-                if (!loading && !applying)
-                    LaunchDiskTool("cmd.exe", "/k chkdsk " + selectedLetter() + ": /scan", "chkdsk 检查");
+                if (!loading && !applying) ShowChkdskDialog(selectedLetter());
             };
             load();
         }
@@ -1610,6 +2094,11 @@ namespace WinTune
                                         output.ScrollToCaret();
                                     }
                                     finally { enableButtons(); }
+                                    if ((code == 0 || code == 3010)
+                                        && (name.IndexOf("SFC") >= 0
+                                            || name.IndexOf("修复映像") >= 0
+                                            || code == 3010))
+                                        AskLogoffOrReboot(null, result + "。");
                                 });
                             }
                             catch (Exception ex) { Logger.Log("系统修复完成回调失败: " + ex.Message); }
@@ -2013,6 +2502,9 @@ namespace WinTune
                                 output.ScrollToCaret();
                             }
                             finally { enableButtons(); }
+                            if (ok > 0)
+                                AskLogoffOrReboot(null,
+                                    "重新注册系统 DLL 完成。注销或重启后完全生效。");
                         });
                     }
                     catch { }
@@ -2122,13 +2614,85 @@ namespace WinTune
             }
             result.Sort(delegate(DriverPkg a, DriverPkg b)
             {
-                int c = string.Compare(a.Provider ?? "", b.Provider ?? "",
+                int c = string.Compare(DriverCategory(a.ClassName), DriverCategory(b.ClassName),
+                    StringComparison.OrdinalIgnoreCase);
+                if (c != 0) return c;
+                c = string.Compare(a.Provider ?? "", b.Provider ?? "",
                     StringComparison.OrdinalIgnoreCase);
                 if (c != 0) return c;
                 return string.Compare(a.Original ?? "", b.Original ?? "",
                     StringComparison.OrdinalIgnoreCase);
             });
             return result;
+        }
+
+
+        // 驱动版本字段形如 "01/15/2024 31.0.101.5085"：先比版本段，再比日期
+        static int CompareDriverVersion(string a, string b)
+        {
+            Version va = ParseDriverVersion(a), vb = ParseDriverVersion(b);
+            if (va != null && vb != null)
+            {
+                int c = va.CompareTo(vb);
+                if (c != 0) return c;
+            }
+            else if (va != null) return 1;
+            else if (vb != null) return -1;
+            DateTime da, db;
+            bool oka = DateTime.TryParse((a ?? "").Split(' ')[0], out da);
+            bool okb = DateTime.TryParse((b ?? "").Split(' ')[0], out db);
+            if (oka && okb) return da.CompareTo(db);
+            return string.Compare(a ?? "", b ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+        static Version ParseDriverVersion(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return null;
+            string[] parts = s.Trim().Split(new char[] { ' ', '\t' },
+                StringSplitOptions.RemoveEmptyEntries);
+            for (int i = parts.Length - 1; i >= 0; i--)
+            {
+                Version v;
+                if (Version.TryParse(parts[i], out v)) return v;
+            }
+            return null;
+        }
+
+
+        // 驱动类别英文类名 -> 中文分类（分组显示用）
+        static string DriverCategory(string className)
+        {
+            string c = (className ?? "").Trim();
+            switch (c.ToLowerInvariant())
+            {
+                case "display": return "显卡";
+                case "net": return "网卡";
+                case "media": return "声卡/多媒体";
+                case "printer": return "打印机";
+                case "usb": return "USB";
+                case "bluetooth": return "蓝牙";
+                case "system": return "系统设备";
+                case "hdc": return "硬盘控制器";
+                case "scsiadapter": return "存储控制器";
+                case "diskdrive": return "磁盘驱动器";
+                case "cdrom": return "光驱";
+                case "keyboard": return "键盘";
+                case "mouse": return "鼠标";
+                case "hidclass": return "人体学输入设备";
+                case "monitor": return "显示器";
+                case "camera": case "image": return "摄像头/图像设备";
+                case "battery": return "电池";
+                case "firmware": return "固件";
+                case "softwarecomponent": return "软件组件";
+                case "extension": return "驱动扩展";
+                case "securitydevices": return "安全设备";
+                case "biometric": return "生物识别";
+                case "smartcardreader": return "智能卡读卡器";
+                case "ports": return "端口（COM/LPT）";
+                case "processor": return "处理器";
+                case "computer": return "计算机";
+                case "": return "其它";
+                default: return c;
+            }
         }
 
         void ShowDriverUninstallDialog(Label mainStatus, TextBox mainOutput)
@@ -2151,7 +2715,7 @@ namespace WinTune
                 ListView lv = new ListView();
                 lv.Location = new Point(24, 92);
                 lv.View = View.Details; lv.CheckBoxes = true;
-                lv.FullRowSelect = true; lv.GridLines = true;
+                lv.FullRowSelect = true; lv.GridLines = true; lv.ShowGroups = true;
                 lv.Columns.Add("驱动名称", 230);
                 lv.Columns.Add("厂商", 210);
                 lv.Columns.Add("类别", 120);
@@ -2163,6 +2727,11 @@ namespace WinTune
                 force.Text = "强制删除（/force，驱动正在使用时也删，风险更高）";
                 force.AutoSize = true;
                 f.Controls.Add(force);
+                CheckBox backupDrv = new CheckBox();
+                backupDrv.Text = "卸载前备份驱动包到 WinTuneData\\DriverBackup（推荐，删错可重装）";
+                backupDrv.Checked = true;
+                backupDrv.AutoSize = true;
+                f.Controls.Add(backupDrv);
 
                 TextBox log = new TextBox();
                 log.Multiline = true; log.ReadOnly = true;
@@ -2175,16 +2744,17 @@ namespace WinTune
                 f.Controls.Add(status);
 
                 Button refresh = MakeButton("刷新列表", 0, 0);
+                Button checkOld = MakeButton("勾选旧版本", 0, 0);
                 Button checkAll = MakeButton("全选", 0, 0);
                 Button uninstall = MakeButton("卸载所选", 0, 0);
                 uninstall.BackColor = Color.FromArgb(0, 120, 110);
                 uninstall.ForeColor = Color.White;
                 Button close = MakeButton("关闭", 0, 0);
                 close.DialogResult = DialogResult.Cancel;
-                f.Controls.Add(refresh); f.Controls.Add(checkAll);
+                f.Controls.Add(refresh); f.Controls.Add(checkOld); f.Controls.Add(checkAll);
                 f.Controls.Add(uninstall); f.Controls.Add(close);
                 f.CancelButton = close;
-                List<Button> dlgButtons = new List<Button> { refresh, checkAll, uninstall, close };
+                List<Button> dlgButtons = new List<Button> { refresh, checkOld, checkAll, uninstall, close };
 
                 // 随窗体宽高重排：按钮 150×32 整组靠右间距 12
                 Action layout = delegate
@@ -2197,16 +2767,17 @@ namespace WinTune
                     int statusY = btnY - 30;
                     int logH = 96;
                     int logY = statusY - 8 - logH;
-                    int forceY = logY - 30;
+                    int forceY = logY - 58;
                     lv.Width = inner;
                     lv.Height = Math.Max(120, forceY - 8 - 92);
                     lv.Columns[0].Width = Math.Max(140, inner - 210 - 120 - 190 - 100);
                     force.Location = new Point(24, forceY);
+                    backupDrv.Location = new Point(24, forceY + 28);
                     log.Location = new Point(24, logY);
                     log.Width = inner; log.Height = logH;
                     status.Location = new Point(24, statusY);
                     status.Width = inner;
-                    RightAlignButtons(24 + inner, btnY, refresh, checkAll, uninstall, close);
+                    RightAlignButtons(24 + inner, btnY, refresh, checkOld, checkAll, uninstall, close);
                 };
                 f.Resize += delegate { layout(); };
 
@@ -2214,7 +2785,7 @@ namespace WinTune
                 Action setBusy = delegate
                 {
                     foreach (Button b in dlgButtons) b.Enabled = !busy;
-                    lv.Enabled = !busy; force.Enabled = !busy;
+                    lv.Enabled = !busy; force.Enabled = !busy; backupDrv.Enabled = !busy;
                 };
                 // 枚举/卸载进行中拦截关窗（X/Alt+F4/Esc 都走 FormClosing），
                 // 否则 worker 回调写已释放控件、驱动删一半不知结果
@@ -2239,6 +2810,35 @@ namespace WinTune
                     updateCheckAll();
                 };
                 lv.ItemChecked += delegate { updateCheckAll(); };
+                checkOld.Click += delegate
+                {
+                    if (busy) return;
+                    // 同一驱动（原始名+厂商+类别）多个版本：保留最新版，勾选其余旧版
+                    Dictionary<string, DriverPkg> newest = new Dictionary<string, DriverPkg>();
+                    foreach (ListViewItem li in lv.Items)
+                    {
+                        DriverPkg d = li.Tag as DriverPkg;
+                        if (d == null) continue;
+                        string k = (d.Original ?? "") + "|" + (d.Provider ?? "") + "|" + (d.ClassName ?? "");
+                        DriverPkg cur;
+                        if (!newest.TryGetValue(k, out cur)
+                            || CompareDriverVersion(d.Version, cur.Version) > 0)
+                            newest[k] = d;
+                    }
+                    int n = 0;
+                    foreach (ListViewItem li in lv.Items)
+                    {
+                        DriverPkg d = li.Tag as DriverPkg;
+                        if (d == null) { li.Checked = false; continue; }
+                        string k = (d.Original ?? "") + "|" + (d.Provider ?? "") + "|" + (d.ClassName ?? "");
+                        li.Checked = newest[k] != d;
+                        if (li.Checked) n++;
+                    }
+                    updateCheckAll();
+                    status.Text = n > 0
+                        ? "已勾选 " + n + " 个旧版本驱动（每组保留最新版）。确认后点「卸载所选」。"
+                        : "没有发现同驱动的旧版本。";
+                };
 
                 Action doRefresh = null;
                 doRefresh = delegate
@@ -2282,11 +2882,23 @@ namespace WinTune
                                             try
                                             {
                                                 lv.Items.Clear();
+                                                lv.Groups.Clear();
+                                                Dictionary<string, ListViewGroup> groups =
+                                                    new Dictionary<string, ListViewGroup>();
                                                 foreach (DriverPkg d in pkgs)
                                                 {
+                                                    string cat = DriverCategory(d.ClassName);
+                                                    ListViewGroup grp;
+                                                    if (!groups.TryGetValue(cat, out grp))
+                                                    {
+                                                        grp = new ListViewGroup(cat);
+                                                        groups[cat] = grp;
+                                                        lv.Groups.Add(grp);
+                                                    }
                                                     ListViewItem li = new ListViewItem(d.Original ?? "");
+                                                    li.Group = grp;
                                                     li.SubItems.Add(d.Provider ?? "");
-                                                    li.SubItems.Add(d.ClassName ?? "");
+                                                    li.SubItems.Add(cat);
                                                     li.SubItems.Add(d.Version ?? "");
                                                     li.SubItems.Add(d.Published ?? "");
                                                     li.Tag = d;
@@ -2345,6 +2957,7 @@ namespace WinTune
                         return;
 
                     bool useForce = force.Checked;
+                    bool useBackup = backupDrv.Checked;
                     if (!TryBeginLongTask("驱动卸载")) return;
                     busy = true; setBusy();
                     status.Text = "卸载中…";
@@ -2358,9 +2971,42 @@ namespace WinTune
                         int ok = 0, fail = 0; bool reboot = false;
                         try
                         {
+                        string backupDir = null;
+                        bool backupDirFailed = false;
+                        if (useBackup)
+                        {
+                            try
+                            {
+                                backupDir = Path.Combine(Path.GetDirectoryName(AppPaths.BackupDir),
+                                    "DriverBackup", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                                Directory.CreateDirectory(backupDir);
+                                sb.AppendLine("驱动备份目录：" + backupDir);
+                            }
+                            catch (Exception ex)
+                            {
+                                backupDir = null; backupDirFailed = true;
+                                sb.AppendLine("创建驱动备份目录失败（跳过全部卸载）：" + ex.Message);
+                            }
+                        }
                         for (int i = 0; i < sel.Count; i++)
                         {
                             DriverPkg d = sel[i];
+                            if (useBackup && backupDirFailed)
+                            {
+                                fail++;
+                                sb.AppendLine("跳过（备份目录创建失败）" + d.Published + " " + d.Original);
+                                continue;
+                            }
+                            if (backupDir != null)
+                            {
+                                string bout;
+                                int bcode = Runner.Run("pnputil /export-driver " + d.Published
+                                    + " \"" + backupDir + "\"", out bout, 180);
+                                sb.AppendLine((bcode == 0 ? "已备份 " : "备份失败（退出码 " + bcode + "），跳过卸载 ")
+                                    + d.Published + " " + d.Original);
+                                Logger.Log("驱动备份 " + d.Published + " 退出码 " + bcode + " -> " + backupDir);
+                                if (bcode != 0) { fail++; continue; }
+                            }
                             string cmd = "pnputil /delete-driver " + d.Published
                                 + " /uninstall" + (useForce ? " /force" : "");
                             string outText;
@@ -2420,6 +3066,10 @@ namespace WinTune
                                         mainOutput.Text = finalText;
                                     }
                                     finally { busy = false; setBusy(); EndLongTask(); }
+                                    if (ok > 0)
+                                        AskLogoffOrReboot(f, reboot
+                                            ? "驱动卸载完成，有驱动需要重启后完全移除。"
+                                            : "驱动卸载完成。注销或重启后完全生效。");
                                     // 释放全局锁后再刷新列表（刷新会重新占锁）
                                     doRefresh();
                                 });
@@ -2591,7 +3241,6 @@ namespace WinTune
             Button scan = MakeButton("扫描", 0, 484);
             Button clean = MakeButton("清理所选", 0, 484);
             clean.BackColor = Color.FromArgb(0, 120, 110); clean.ForeColor = Color.White;
-            clean.Enabled = false;
             Button checkAll = MakeButton("全选", 0, 484);
 
             // 预计可释放只算勾选且已扫描的分类
@@ -2652,7 +3301,7 @@ namespace WinTune
                 lv.Width = inner; lv.Height = lvH;
                 lv.Columns[3].Width = Math.Max(120, inner - 220 - 110 - 150);
                 int y = 92 + lvH + 8;
-                RightAlignButtons(24 + inner, y, scan, clean, checkAll);
+                RightAlignButtons(24 + inner, y, checkAll, scan, clean);
                 y += 40;
                 bar.Location = new Point(24, y); bar.Width = inner;
                 y += 28;
@@ -2694,7 +3343,7 @@ namespace WinTune
                 if (busy) return;
                 if (!TryBeginLongTask("垃圾清理扫描")) return;
                 busy = true;
-                scan.Enabled = false; clean.Enabled = false; checkAll.Enabled = false; lv.Enabled = false;
+                scan.Enabled = false; checkAll.Enabled = false; lv.Enabled = false;
                 resetCleanProgress();
                 status.Text = "扫描中…";
                 Thread th = new Thread(delegate()
@@ -2781,7 +3430,7 @@ namespace WinTune
 
             clean.Click += delegate
             {
-                if (busy) return;
+                if (busy) { status.Text = "正在扫描/清理中，等完成后再点清理。"; return; }
                 List<CleanCat> sel = new List<CleanCat>();
                 foreach (ListViewItem li in lv.Items) if (li.Checked) sel.Add((CleanCat)li.Tag);
                 if (sel.Count == 0) { MessageBox.Show("先勾选要清理的分类。", "WinTune"); return; }
@@ -2790,7 +3439,7 @@ namespace WinTune
                     "确认清理", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 if (!TryBeginLongTask("垃圾清理")) return;
                 busy = true;
-                scan.Enabled = false; clean.Enabled = false; checkAll.Enabled = false; lv.Enabled = false;
+                scan.Enabled = false; checkAll.Enabled = false; lv.Enabled = false;
                 resetCleanProgress();
                 status.Text = "清理中…";
                 Thread th = new Thread(delegate()
@@ -2805,6 +3454,7 @@ namespace WinTune
                         CleanCat c = sel[i];
                         int ok = 0, skip = 0, fail = 0; long bytes = 0;
                         List<string> notes = new List<string>();
+                    List<string[]> doneApps = new List<string[]>();
                         int catIdx = i;
                         try
                         {
@@ -3033,6 +3683,9 @@ namespace WinTune
                                     EndLongTask();
                                 }
                                 MessageBox.Show(report, "清理结果");
+                                if (okFiles > 0)
+                                    AskLogoffOrReboot(null,
+                                        "垃圾清理完成。注销或重启后可释放被占用文件的残留。");
                             });
                         }
                         catch (Exception ex) { Logger.Log("垃圾清理回调失败: " + ex.Message); }
@@ -3175,6 +3828,8 @@ namespace WinTune
                 if (fail > 0)
                     msg += "\n失败 " + fail + " 项：\n" + string.Join("\n", failures.ToArray());
                 MessageBox.Show(msg, "WinTune");
+                if (ok > 0)
+                    AskLogoffOrReboot(null, "启动项修改完成。注销或重启后生效。");
             };
 
             Button disable = MakeButton("禁用所选", 0, 528);
@@ -3214,6 +3869,1925 @@ namespace WinTune
             layout();
         }
 
+
+
+
+
+        // ---------- 注册表清理 ----------
+        class RegJunk
+        {
+            public string Category, Name, Detail, Hive, ParentPath, KeyName, ValueName;
+            public bool IsValue; // true=删值 false=删整个子键
+        }
+        // 规范化提取出的路径：\SystemRoot\、System32\ 等相对写法补成完整路径；
+        // 无法确定盘符的相对路径返回 null（宁可漏报，不误报删除）
+        static string NormalizeExePath(string p)
+        {
+            if (string.IsNullOrEmpty(p)) return null;
+            p = p.Trim().Trim('"');
+            string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (p.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase))
+                p = p.Substring(4);
+            if (p.StartsWith(@"\SystemRoot\", StringComparison.OrdinalIgnoreCase))
+                p = win + p.Substring(11);
+            else if (p.StartsWith(@"SystemRoot\", StringComparison.OrdinalIgnoreCase))
+                p = win + p.Substring(10);
+            else if (p.StartsWith(@"System32\", StringComparison.OrdinalIgnoreCase)
+                || p.StartsWith(@"SysWOW64\", StringComparison.OrdinalIgnoreCase))
+                p = Path.Combine(win, p);
+            // 只认盘符路径和 UNC 路径；其余相对写法无法判定存在性，跳过
+            if (p.Length >= 3 && char.IsLetter(p[0]) && p[1] == ':' && p[2] == '\\') return p;
+            if (p.StartsWith(@"\\")) return p;
+            return null;
+        }
+        static string ExtractExePath(string cmd)
+        {
+            if (string.IsNullOrEmpty(cmd)) return null;
+            string s = Environment.ExpandEnvironmentVariables(cmd.Trim());
+            // MuiCache 值名形如 C:\...\app.exe.FriendlyAppName，先剥掉后缀，
+            // 否则 .exe 后跟 . 不是分隔符，整串会被误判为文件不存在
+            foreach (string suf in new string[] { ".FriendlyAppName", ".ApplicationCompany" })
+                if (s.EndsWith(suf, StringComparison.OrdinalIgnoreCase))
+                    s = s.Substring(0, s.Length - suf.Length);
+            if (s.StartsWith("\""))
+            {
+                int end = s.IndexOf('"', 1);
+                return end > 1 ? NormalizeExePath(s.Substring(1, end - 1)) : null;
+            }
+            // 未加引号且含空格的路径（如 C:\Program Files\...\x.dll）：
+            // 按已知扩展名截取完整路径，不能在第一个空格处截断，
+            // 否则 C:\Program 会被误判为文件不存在（批量误报）。
+            // 扩展名后必须是结尾/空格/引号等分隔符，避免把
+            // Windows.System.Profile...dll 里的 .Sys 当扩展名截断误报
+            System.Text.RegularExpressions.Match m =
+                System.Text.RegularExpressions.Regex.Match(s,
+                    @"\.(exe|dll|ocx|cpl|sys|scr|com|bat|cmd|wav|ttf|otf|chm|hlp)(?=$|[\s"",;])",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (m.Success && m.Index > 0)
+                return NormalizeExePath(s.Substring(0, m.Index + m.Length));
+            // 无已知扩展名：逐段拼空格前缀，取第一个真实存在的；
+            // 都不存在则返回整串（调用方以不存在判定，但详情显示完整路径）
+            string[] parts = s.Split(' ');
+            string acc = "";
+            foreach (string part in parts)
+            {
+                acc = acc.Length == 0 ? part : acc + " " + part;
+                if (File.Exists(acc)) return NormalizeExePath(acc);
+            }
+            return s.Contains("\\") ? NormalizeExePath(s) : null;
+        }
+        // 文件存在判定：System32/SysWOW64、Program Files/(x86) 互换也算存在，
+        // 避免 WOW64 重定向与 32/64 位路径写法差异造成误报
+        static bool ExistsAlt(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            if (File.Exists(path)) return true;
+            string[][] swaps = new string[][] {
+                new string[] { @"\System32\", @"\SysWOW64\" },
+                new string[] { @"\SysWOW64\", @"\System32\" },
+                new string[] { @"\Program Files (x86)\", @"\Program Files\" },
+                new string[] { @"\Program Files\", @"\Program Files (x86)\" },
+            };
+            foreach (string[] sw in swaps)
+            {
+                int idx = path.IndexOf(sw[0], StringComparison.OrdinalIgnoreCase);
+                if (idx >= 0)
+                {
+                    string alt = path.Substring(0, idx) + sw[1] + path.Substring(idx + sw[0].Length);
+                    if (File.Exists(alt)) return true;
+                }
+            }
+            return false;
+        }
+        void BuildRegCleanPage()
+        {
+            content.Controls.Add(MakeLabel("注册表清理", 24, 20, 16, true));
+            Label desc = MakeLabel("扫描失效的注册表残留：ActiveX/COM、文件类型、应用程序路径、已安装的程序、帮助文件、历史记录、共享 DLL、字体、防火墙规则、启动程序、声音事件、Windows 服务、右键菜单、映像文件执行等。删除前自动导出 .reg 备份到 WinTuneData\\RegBackup，可双击恢复。", 24, 52, 10, false);
+            desc.AutoSize = false; desc.Height = 40;
+            content.Controls.Add(desc);
+            // 扫描区域分类勾选（默认全选，只扫描勾选的分类）
+            string[] regCats = new string[] {
+                "ActiveX/COM 组件", "文件类型", "应用程序路径", "已安装的程序",
+                "帮助文件", "历史记录列表", "共享的 DLL", "字体", "防火墙规则",
+                "启动程序", "声音和应用程序事件", "Windows 服务", "右键菜单项", "映像文件执行" };
+            // 7 列 × 2 行等宽网格，上下左右对齐
+            TableLayoutPanel catPanel = new TableLayoutPanel();
+            catPanel.Location = new Point(24, 94);
+            catPanel.ColumnCount = 7; catPanel.RowCount = 2;
+            for (int ci = 0; ci < 7; ci++)
+                catPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 7));
+            catPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            catPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            List<CheckBox> catBoxes = new List<CheckBox>();
+            for (int ci = 0; ci < regCats.Length; ci++)
+            {
+                CheckBox cb = new CheckBox();
+                cb.Text = regCats[ci]; cb.Checked = true; cb.AutoSize = false;
+                cb.Dock = DockStyle.Fill;
+                cb.Font = new Font("Microsoft YaHei UI", 9f);
+                cb.Margin = new Padding(0);
+                catPanel.Controls.Add(cb, ci % 7, ci / 7);
+                catBoxes.Add(cb);
+            }
+            content.Controls.Add(catPanel);
+            ListView lv = new ListView();
+            lv.Location = new Point(24, 156); lv.Width = 940; lv.Height = 364;
+            lv.View = View.Details; lv.CheckBoxes = true; lv.FullRowSelect = true; lv.GridLines = true;
+            lv.ShowGroups = true;
+            lv.Columns.Add("名称", 300);
+            lv.Columns.Add("问题", 340);
+            lv.Columns.Add("注册表位置", 300);
+            content.Controls.Add(lv);
+            lv.DoubleClick += delegate
+            {
+                if (lv.SelectedItems.Count == 0) return;
+                RegJunk j = lv.SelectedItems[0].Tag as RegJunk;
+                if (j == null) return;
+                MessageBox.Show(j.Category + "\n" + j.Name + "\n" + j.Detail + "\n"
+                    + j.Hive + "\\" + j.ParentPath + "\\" + (j.IsValue ? j.ValueName : j.KeyName),
+                    "注册表清理详情", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            };
+            Label status = MakeLabel("点「扫描」查找失效残留，双击查看完整路径。", 24, 528, 10, false);
+            status.AutoSize = false; status.Height = 22;
+            content.Controls.Add(status);
+
+            Func<List<RegJunk>> scan = delegate
+            {
+                List<RegJunk> list = new List<RegJunk>();
+                // 1) 失效卸载项：UninstallString 指向的 exe 不存在且安装目录不存在
+                string[][] uninstallRoots = new string[][] {
+                    new string[] { "HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" },
+                    new string[] { "HKLM", @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" },
+                    new string[] { "HKCU", @"Software\Microsoft\Windows\CurrentVersion\Uninstall" },
+                };
+                foreach (string[] r in uninstallRoots)
+                {
+                    try
+                    {
+                        using (RegistryKey root = Reg.OpenKey(r[0], r[1], false))
+                        {
+                            if (root == null) continue;
+                            foreach (string sub in root.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (RegistryKey k = root.OpenSubKey(sub))
+                                    {
+                                        if (k == null) continue;
+                                        string name = Convert.ToString(k.GetValue("DisplayName"));
+                                        string cmd = Convert.ToString(k.GetValue("UninstallString"));
+                                        string loc = Convert.ToString(k.GetValue("InstallLocation"));
+                                        if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(cmd)) continue;
+                                        string exe = ExtractExePath(cmd);
+                                        if (exe == null || !exe.Contains("\\")) continue;
+                                        if (exe.ToLowerInvariant().Contains("msiexec")) continue;
+                                        if (ExistsAlt(exe)) continue;
+                                        if (!string.IsNullOrEmpty(loc) && Directory.Exists(loc.Trim().Trim('"'))) continue;
+                                        list.Add(new RegJunk { Category = "已安装的程序", Name = name,
+                                            Detail = "卸载程序不存在：" + exe, Hive = r[0],
+                                            ParentPath = r[1], KeyName = sub, IsValue = false });
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                // 2) 失效自启动项
+                string[][] runRoots = new string[][] {
+                    new string[] { "HKCU", @"Software\Microsoft\Windows\CurrentVersion\Run" },
+                    new string[] { "HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run" },
+                    new string[] { "HKLM", @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run" },
+                };
+                foreach (string[] r in runRoots)
+                {
+                    try
+                    {
+                        using (RegistryKey root = Reg.OpenKey(r[0], r[1], false))
+                        {
+                            if (root == null) continue;
+                            foreach (string vn in root.GetValueNames())
+                            {
+                                string cmd = Convert.ToString(root.GetValue(vn));
+                                string exe = ExtractExePath(cmd);
+                                if (exe == null || !exe.Contains("\\")) continue;
+                                if (ExistsAlt(exe)) continue;
+                                list.Add(new RegJunk { Category = "启动程序", Name = vn,
+                                    Detail = "启动文件不存在：" + exe, Hive = r[0],
+                                    ParentPath = r[1], ValueName = vn, IsValue = true });
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                // 3) 失效 SharedDLLs
+                try
+                {
+                    using (RegistryKey root = Reg.OpenKey("HKLM",
+                        @"SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs", false))
+                    {
+                        if (root != null)
+                            foreach (string vn in root.GetValueNames())
+                            {
+                                string path = NormalizeExePath(Environment.ExpandEnvironmentVariables(vn));
+                                if (path == null || File.Exists(path)) continue;
+                                list.Add(new RegJunk { Category = "共享的 DLL", Name = Path.GetFileName(path),
+                                    Detail = "文件不存在：" + path, Hive = "HKLM",
+                                    ParentPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs",
+                                    ValueName = vn, IsValue = true });
+                            }
+                    }
+                }
+                catch { }
+                // 4) 失效 App Paths
+                foreach (string hive in new string[] { "HKLM", "HKCU" })
+                {
+                    string basePath = hive == "HKLM"
+                        ? @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+                        : @"Software\Microsoft\Windows\CurrentVersion\App Paths";
+                    try
+                    {
+                        using (RegistryKey root = Reg.OpenKey(hive, basePath, false))
+                        {
+                            if (root == null) continue;
+                            foreach (string sub in root.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (RegistryKey k = root.OpenSubKey(sub))
+                                    {
+                                        if (k == null) continue;
+                                        string exe = ExtractExePath(Convert.ToString(k.GetValue("")));
+                                        if (exe == null || !exe.Contains("\\") || ExistsAlt(exe)) continue;
+                                        list.Add(new RegJunk { Category = "应用程序路径", Name = sub,
+                                            Detail = "程序不存在：" + exe, Hive = hive,
+                                            ParentPath = basePath, KeyName = sub, IsValue = false });
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                // 5) ActiveX/COM：CLSID 服务器文件不存在
+                string[][] clsidRoots = new string[][] {
+                    new string[] { "HKLM", @"SOFTWARE\Classes\CLSID" },
+                    new string[] { "HKLM", @"SOFTWARE\WOW6432Node\Classes\CLSID" },
+                    new string[] { "HKCU", @"Software\Classes\CLSID" },
+                };
+                foreach (string[] r in clsidRoots)
+                {
+                    try
+                    {
+                        using (RegistryKey root = Reg.OpenKey(r[0], r[1], false))
+                        {
+                            if (root == null) continue;
+                            foreach (string sub in root.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (RegistryKey k = root.OpenSubKey(sub))
+                                    {
+                                        if (k == null) continue;
+                                        string server = null;
+                                        foreach (string srv in new string[] { "InprocServer32", "LocalServer32" })
+                                        {
+                                            using (RegistryKey sk = k.OpenSubKey(srv))
+                                                if (sk != null) server = Convert.ToString(sk.GetValue(""));
+                                            if (!string.IsNullOrEmpty(server)) break;
+                                        }
+                                        string exe = ExtractExePath(server);
+                                        if (exe == null || !exe.Contains("\\")) continue;
+                                        if (ExistsAlt(exe)) continue;
+                                        string nm = Convert.ToString(k.GetValue(""));
+                                        list.Add(new RegJunk { Category = "ActiveX/COM 组件",
+                                            Name = string.IsNullOrEmpty(nm) ? sub : nm,
+                                            Detail = "组件文件不存在：" + exe, Hive = r[0],
+                                            ParentPath = r[1], KeyName = sub, IsValue = false });
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                // 6) 文件类型：扩展名指向不存在的 ProgId
+                try
+                {
+                    using (RegistryKey root = Reg.OpenKey("HKLM", @"SOFTWARE\Classes", false))
+                    {
+                        if (root != null)
+                            foreach (string sub in root.GetSubKeyNames())
+                            {
+                                if (!sub.StartsWith(".")) continue;
+                                try
+                                {
+                                    using (RegistryKey k = root.OpenSubKey(sub))
+                                    {
+                                        if (k == null) continue;
+                                        string progId = Convert.ToString(k.GetValue(""));
+                                        if (string.IsNullOrEmpty(progId) || !SafeNameSegment(progId)) continue;
+                                        bool progExists = false;
+                                        string[][] classRoots = new string[][] {
+                                            new string[] { "HKLM", @"SOFTWARE\Classes" },
+                                            new string[] { "HKLM", @"SOFTWARE\WOW6432Node\Classes" },
+                                            new string[] { "HKCU", @"Software\Classes" } };
+                                        foreach (string[] cr in classRoots)
+                                        {
+                                            try
+                                            {
+                                                using (RegistryKey crk = Reg.OpenKey(cr[0], cr[1] + @"\" + progId, false))
+                                                    if (crk != null) progExists = true;
+                                            }
+                                            catch { }
+                                            if (progExists) break;
+                                        }
+                                        if (progExists) continue;
+                                        using (RegistryKey ow = k.OpenSubKey("OpenWithProgids"))
+                                            if (ow != null && ow.GetValueNames().Length > 0) continue;
+                                        list.Add(new RegJunk { Category = "文件类型", Name = sub,
+                                            Detail = "关联程序不存在：" + progId, Hive = "HKLM",
+                                            ParentPath = @"SOFTWARE\Classes", KeyName = sub, IsValue = false });
+                                    }
+                                }
+                                catch { }
+                            }
+                    }
+                }
+                catch { }
+                // 7) 帮助文件
+                foreach (string hp in new string[] {
+                    @"SOFTWARE\Microsoft\Windows\Help", @"SOFTWARE\Microsoft\Windows\HtmlHelp" })
+                {
+                    try
+                    {
+                        using (RegistryKey root = Reg.OpenKey("HKLM", hp, false))
+                        {
+                            if (root == null) continue;
+                            foreach (string vn in root.GetValueNames())
+                            {
+                                string path = NormalizeExePath(Environment.ExpandEnvironmentVariables(
+                                    Convert.ToString(root.GetValue(vn))));
+                                if (path == null) continue;
+                                if (File.Exists(path) || Directory.Exists(path)) continue;
+                                list.Add(new RegJunk { Category = "帮助文件", Name = vn,
+                                    Detail = "帮助文件不存在：" + path, Hive = "HKLM",
+                                    ParentPath = hp, ValueName = vn, IsValue = true });
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                // 8) 历史记录列表（MuiCache 失效程序名缓存）
+                try
+                {
+                    string muiPath = @"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache";
+                    using (RegistryKey root = Reg.OpenKey("HKCU", muiPath, false))
+                    {
+                        if (root != null)
+                            foreach (string vn in root.GetValueNames())
+                            {
+                                string exe = ExtractExePath(vn);
+                                if (exe == null || !exe.Contains("\\") || ExistsAlt(exe)) continue;
+                                list.Add(new RegJunk { Category = "历史记录列表",
+                                    Name = Path.GetFileName(exe),
+                                    Detail = "程序不存在：" + exe, Hive = "HKCU",
+                                    ParentPath = muiPath, ValueName = vn, IsValue = true });
+                            }
+                    }
+                }
+                catch { }
+                // 9) 字体
+                try
+                {
+                    string fontsPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts";
+                    string fontsDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
+                    using (RegistryKey root = Reg.OpenKey("HKLM", fontsPath, false))
+                    {
+                        if (root != null)
+                            foreach (string vn in root.GetValueNames())
+                            {
+                                string file = Environment.ExpandEnvironmentVariables(
+                                    Convert.ToString(root.GetValue(vn)));
+                                if (string.IsNullOrEmpty(file)) continue;
+                                string full = file.Contains("\\") ? file : Path.Combine(fontsDir, file);
+                                if (File.Exists(full)) continue;
+                                list.Add(new RegJunk { Category = "字体", Name = vn,
+                                    Detail = "字体文件不存在：" + full, Hive = "HKLM",
+                                    ParentPath = fontsPath, ValueName = vn, IsValue = true });
+                            }
+                    }
+                }
+                catch { }
+                // 10) 防火墙规则（程序不存在）
+                try
+                {
+                    string fwPath = @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+                    using (RegistryKey root = Reg.OpenKey("HKLM", fwPath, false))
+                    {
+                        if (root != null)
+                            foreach (string vn in root.GetValueNames())
+                            {
+                                string rule = Convert.ToString(root.GetValue(vn));
+                                int appIdx = rule.IndexOf("App=", StringComparison.OrdinalIgnoreCase);
+                                if (appIdx < 0) continue;
+                                string rest = rule.Substring(appIdx + 4);
+                                int bar = rest.IndexOf('|');
+                                string app = NormalizeExePath(Environment.ExpandEnvironmentVariables(
+                                    (bar >= 0 ? rest.Substring(0, bar) : rest).Trim()));
+                                if (app == null || File.Exists(app)) continue;
+                                list.Add(new RegJunk { Category = "防火墙规则",
+                                    Name = Path.GetFileName(app),
+                                    Detail = "规则程序不存在：" + app, Hive = "HKLM",
+                                    ParentPath = fwPath, ValueName = vn, IsValue = true });
+                            }
+                    }
+                }
+                catch { }
+                // 11) 声音和应用程序事件
+                try
+                {
+                    string appsPath = @"AppEvents\Schemes\Apps";
+                    using (RegistryKey root = Reg.OpenKey("HKCU", appsPath, false))
+                    {
+                        if (root != null)
+                            foreach (string app in root.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (RegistryKey ak = root.OpenSubKey(app))
+                                    {
+                                        if (ak == null) continue;
+                                        foreach (string ev in ak.GetSubKeyNames())
+                                        {
+                                            try
+                                            {
+                                                using (RegistryKey ck = ak.OpenSubKey(ev + @"\.Current"))
+                                                {
+                                                    if (ck == null) continue;
+                                                    string wav = NormalizeExePath(Environment.ExpandEnvironmentVariables(
+                                                        Convert.ToString(ck.GetValue(""))));
+                                                    if (wav == null) continue;
+                                                    if (File.Exists(wav)) continue;
+                                                    list.Add(new RegJunk { Category = "声音和应用程序事件",
+                                                        Name = app + " / " + ev,
+                                                        Detail = "声音文件不存在：" + wav, Hive = "HKCU",
+                                                        ParentPath = appsPath + "\\" + app + "\\" + ev,
+                                                        KeyName = ".Current", IsValue = false });
+                                                }
+                                            }
+                                            catch { }
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                    }
+                }
+                catch { }
+                // 12) Windows 服务（ImagePath 程序不存在，仅用户态服务）
+                try
+                {
+                    string svcPath = @"SYSTEM\CurrentControlSet\Services";
+                    using (RegistryKey root = Reg.OpenKey("HKLM", svcPath, false))
+                    {
+                        if (root != null)
+                            foreach (string sub in root.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (RegistryKey k = root.OpenSubKey(sub))
+                                    {
+                                        if (k == null) continue;
+                                        int type = 0;
+                                        try { type = Convert.ToInt32(k.GetValue("Type")); } catch { }
+                                        if (type != 16 && type != 32) continue;
+                                        string img = Convert.ToString(k.GetValue("ImagePath"));
+                                        string exe = ExtractExePath(img);
+                                        if (exe == null || !exe.Contains("\\")) continue;
+                                        if (exe.ToLowerInvariant().Contains("svchost")) continue;
+                                        if (ExistsAlt(exe)) continue;
+                                        list.Add(new RegJunk { Category = "Windows 服务", Name = sub,
+                                            Detail = "服务程序不存在：" + exe, Hive = "HKLM",
+                                            ParentPath = svcPath, KeyName = sub, IsValue = false });
+                                    }
+                                }
+                                catch { }
+                            }
+                    }
+                }
+                catch { }
+                // 13) 右键菜单项（命令程序不存在）
+                string[][] shellRoots = new string[][] {
+                    new string[] { "HKLM", @"SOFTWARE\Classes\*\shell" },
+                    new string[] { "HKLM", @"SOFTWARE\Classes\Directory\shell" },
+                    new string[] { "HKLM", @"SOFTWARE\Classes\Directory\Background\shell" },
+                    new string[] { "HKLM", @"SOFTWARE\Classes\Drive\shell" },
+                    new string[] { "HKCU", @"Software\Classes\*\shell" },
+                    new string[] { "HKCU", @"Software\Classes\Directory\shell" },
+                };
+                foreach (string[] r in shellRoots)
+                {
+                    try
+                    {
+                        using (RegistryKey root = Reg.OpenKey(r[0], r[1], false))
+                        {
+                            if (root == null) continue;
+                            foreach (string sub in root.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (RegistryKey ck = root.OpenSubKey(sub + @"\command"))
+                                    {
+                                        if (ck == null) continue;
+                                        string exe = ExtractExePath(Convert.ToString(ck.GetValue("")));
+                                        if (exe == null || !exe.Contains("\\") || ExistsAlt(exe)) continue;
+                                        list.Add(new RegJunk { Category = "右键菜单项", Name = sub,
+                                            Detail = "菜单程序不存在：" + exe, Hive = r[0],
+                                            ParentPath = r[1], KeyName = sub, IsValue = false });
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                // 14) 映像文件执行（IFEO Debugger 劫持项，只删 Debugger 值）
+                try
+                {
+                    string ifeoPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+                    using (RegistryKey root = Reg.OpenKey("HKLM", ifeoPath, false))
+                    {
+                        if (root != null)
+                            foreach (string sub in root.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (RegistryKey k = root.OpenSubKey(sub))
+                                    {
+                                        if (k == null) continue;
+                                        string dbg = Convert.ToString(k.GetValue("Debugger"));
+                                        if (string.IsNullOrEmpty(dbg)) continue;
+                                        list.Add(new RegJunk { Category = "映像文件执行", Name = sub,
+                                            Detail = "Debugger 劫持：" + dbg, Hive = "HKLM",
+                                            ParentPath = ifeoPath + "\\" + sub,
+                                            ValueName = "Debugger", IsValue = true });
+                                    }
+                                }
+                                catch { }
+                            }
+                    }
+                }
+                catch { }
+                return list;
+            };
+
+            bool busy = false;
+            string cleanResultPrefix = null;
+            Button scanBtn = MakeButton("扫描", 0, 0);
+            scanBtn.BackColor = Color.FromArgb(0, 120, 110); scanBtn.ForeColor = Color.White;
+            Button checkAll = MakeButton("全选", 0, 0);
+            Button cleanBtn = MakeButton("清理所选", 0, 0);
+            cleanBtn.BackColor = Color.FromArgb(200, 60, 0); cleanBtn.ForeColor = Color.White;
+            content.Controls.Add(scanBtn); content.Controls.Add(checkAll); content.Controls.Add(cleanBtn);
+
+            Action doScan = null;
+            doScan = delegate
+            {
+                if (busy || applying) return;
+                if (!TryBeginLongTask("注册表扫描")) return;
+                busy = true; scanBtn.Enabled = false; cleanBtn.Enabled = false; checkAll.Enabled = false;
+                status.Text = "扫描中…";
+                Thread th = new Thread(delegate()
+                {
+                    List<RegJunk> items = new List<RegJunk>();
+                    string err = null;
+                    try { items = scan(); }
+                    catch (Exception ex) { err = ex.Message; }
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            try
+                            {
+                                HashSet<string> wantCats = new HashSet<string>();
+                                foreach (CheckBox cb in catBoxes) if (cb.Checked) wantCats.Add(cb.Text);
+                                items = items.FindAll(delegate(RegJunk j) { return wantCats.Contains(j.Category); });
+                                lv.BeginUpdate(); lv.Items.Clear(); lv.Groups.Clear();
+                                Dictionary<string, ListViewGroup> groups = new Dictionary<string, ListViewGroup>();
+                                Dictionary<string, int> catCounts = new Dictionary<string, int>();
+                                foreach (RegJunk j in items)
+                                {
+                                    int cc; catCounts.TryGetValue(j.Category, out cc);
+                                    catCounts[j.Category] = cc + 1;
+                                }
+                                foreach (RegJunk j in items)
+                                {
+                                    ListViewGroup grp;
+                                    if (!groups.TryGetValue(j.Category, out grp))
+                                    {
+                                        grp = new ListViewGroup(j.Category + "（" + catCounts[j.Category] + " 项）");
+                                        groups[j.Category] = grp;
+                                        lv.Groups.Add(grp);
+                                    }
+                                    ListViewItem li = new ListViewItem(j.Name);
+                                    li.Group = grp;
+                                    li.SubItems.Add(j.Detail);
+                                    li.SubItems.Add(j.Hive + @"\" + j.ParentPath + @"\"
+                                        + (j.IsValue ? j.ValueName : j.KeyName));
+                                    li.Checked = true;
+                                    li.Tag = j;
+                                    lv.Items.Add(li);
+                                }
+                                lv.EndUpdate();
+                                status.Text = (cleanResultPrefix != null ? cleanResultPrefix + " " : "")
+                                    + (err != null ? "扫描失败：" + err
+                                    : items.Count == 0 ? "没有发现失效残留，注册表很干净。"
+                                    : "发现 " + items.Count + " 项失效残留，已默认全选，确认后点「清理所选」（自动备份 .reg）。");
+                                cleanResultPrefix = null;
+                                Logger.Log("注册表扫描完成，失效残留 " + items.Count + " 项");
+                            }
+                            finally
+                            {
+                                busy = false;
+                                scanBtn.Enabled = true; cleanBtn.Enabled = true; checkAll.Enabled = true;
+                                EndLongTask();
+                            }
+                        });
+                    }
+                    catch (Exception ex) { Logger.Log("注册表扫描回调失败: " + ex.Message); }
+                });
+                th.IsBackground = true; th.Start();
+            };
+            scanBtn.Click += delegate { doScan(); };
+            checkAll.Click += delegate
+            {
+                if (busy) return;
+                bool all = lv.Items.Count > 0;
+                foreach (ListViewItem li in lv.Items) if (!li.Checked) { all = false; break; }
+                foreach (ListViewItem li in lv.Items) li.Checked = !all;
+                checkAll.Text = all ? "全选" : "取消";
+            };
+            cleanBtn.Click += delegate
+            {
+                if (busy || applying) return;
+                List<RegJunk> sel = new List<RegJunk>();
+                foreach (ListViewItem li in lv.Items)
+                    if (li.Checked && li.Tag is RegJunk) sel.Add((RegJunk)li.Tag);
+                if (sel.Count == 0) { status.Text = "先扫描并勾选要清理的项。"; return; }
+                if (MessageBox.Show("将删除 " + sel.Count + " 项失效注册表残留。\n删除前自动导出 .reg 备份，可双击恢复。确定清理？",
+                    "注册表清理", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                if (!TryBeginLongTask("注册表清理")) return;
+                busy = true; scanBtn.Enabled = false; cleanBtn.Enabled = false; checkAll.Enabled = false;
+                status.Text = "清理中（先备份）…";
+                Thread th = new Thread(delegate()
+                {
+                    int ok = 0, fail = 0;
+                    List<string> fails = new List<string>();
+                    string backupDir = null;
+                    string backupDirErr = null;
+                    try
+                    {
+                        backupDir = Path.Combine(Path.GetDirectoryName(AppPaths.BackupDir),
+                            "RegBackup", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                        Directory.CreateDirectory(backupDir);
+                    }
+                    catch (Exception ex) { backupDir = null; backupDirErr = ex.Message; }
+                    int idx = 0;
+                    foreach (RegJunk j in sel)
+                    {
+                        idx++;
+                        try
+                        {
+                            if (backupDir == null)
+                                throw new Exception("备份目录创建失败，未删除：" + backupDirErr);
+                            {
+                                // 键名注入防护：引号/换行不进命令行
+                                string fullPath = j.ParentPath + (j.IsValue ? "" : "\\" + j.KeyName);
+                                if (fullPath.IndexOf('"') >= 0 || fullPath.IndexOf('\n') >= 0
+                                    || fullPath.IndexOf('\r') >= 0)
+                                    throw new Exception("注册表路径含非法字符，未删除");
+                                string keyPath = (j.Hive == "HKLM" ? "HKLM\\"
+                                    : "HKU\\" + Reg.Sys.UserSid + "\\") + fullPath;
+                                string regFile = Path.Combine(backupDir, idx + ".reg");
+                                string outText;
+                                int ecode = Runner.Run("reg.exe export \"" + keyPath + "\" \""
+                                    + regFile + "\" /y", out outText, 60);
+                                if (ecode != 0 || !File.Exists(regFile) || new FileInfo(regFile).Length == 0)
+                                    throw new Exception("备份导出失败（退出码 " + ecode + "），未删除");
+                            }
+                            if (j.IsValue) Reg.DeleteValueForce(j.Hive, j.ParentPath, j.ValueName);
+                            else Reg.DeleteSubKeyTreeForce(j.Hive, j.ParentPath, j.KeyName);
+                            ok++;
+                            Logger.Log("注册表清理删除 " + j.Category + " " + j.Name);
+                        }
+                        catch (Exception ex)
+                        {
+                            fail++;
+                            fails.Add(j.Name + "：" + ex.Message);
+                            Logger.Log("注册表清理失败 " + j.Name + " : " + ex.Message);
+                        }
+                    }
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            busy = false;
+                            scanBtn.Enabled = true; cleanBtn.Enabled = true; checkAll.Enabled = true;
+                            EndLongTask();
+                            if (fail > 0)
+                                MessageBox.Show("删除 " + ok + " 项，失败 " + fail + " 项。\n\n"
+                                    + string.Join("\n", fails.ToArray()),
+                                    "注册表清理失败原因", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            cleanResultPrefix = "清理完成：删除 " + ok + " 项，失败 " + fail + " 项。"
+                                + (fails.Count > 0 ? " " + string.Join("；", fails.ToArray()) : "");
+                            status.Text = cleanResultPrefix
+                                + (backupDir != null ? "备份在 " + backupDir : "")
+                                + (fails.Count > 0 ? " " + string.Join("；", fails.ToArray()) : "");
+                            if (ok > 0)
+                                AskLogoffOrReboot(null,
+                                    "注册表清理完成。注销或重启后完全生效。");
+                            doScan();
+                        });
+                    }
+                    catch (Exception ex) { Logger.Log("注册表清理回调失败: " + ex.Message); }
+                });
+                th.IsBackground = true; th.Start();
+            };
+
+            Action layout = delegate
+            {
+                if (lv.Parent != content) return;
+                int cw = content.ClientSize.Width, ch = content.ClientSize.Height;
+                if (cw <= 0) cw = 988;
+                if (ch <= 0) ch = 714;
+                int inner = Math.Max(320, cw - 48);
+                desc.Width = inner;
+                int btnY = ch - 16 - BtnH;
+                int statusY = btnY - 30;
+                catPanel.Width = inner; catPanel.Height = 56;
+                lv.Location = new Point(24, 156);
+                lv.Width = inner;
+                lv.Height = Math.Max(140, statusY - 8 - 156);
+                lv.Columns[2].Width = Math.Max(140, inner - 300 - 340);
+                status.Location = new Point(24, statusY);
+                status.Width = inner;
+                RightAlignButtons(cw - 24, btnY, scanBtn, checkAll, cleanBtn);
+            };
+            content.Resize += delegate { layout(); };
+            layout();
+        }
+
+        // ---------- 蓝屏分析 ----------
+        static string BugCheckMeaning(string code)
+        {
+            switch ((code ?? "").ToLowerInvariant())
+            {
+                case "0x0000000a": return "IRQL_NOT_LESS_OR_EQUAL：驱动访问了不该访问的内存，多为驱动问题";
+                case "0x0000001a": return "MEMORY_MANAGEMENT：内存管理错误，查内存条/超频/驱动";
+                case "0x0000001e": return "KMODE_EXCEPTION_NOT_HANDLED：内核异常，多为驱动";
+                case "0x0000003b": return "SYSTEM_SERVICE_EXCEPTION：系统服务异常，多为驱动/杀毒";
+                case "0x00000050": return "PAGE_FAULT_IN_NONPAGED_AREA：内存/驱动/硬盘问题";
+                case "0x0000007a": return "KERNEL_DATA_INPAGE_ERROR：读硬盘数据失败，查硬盘/线缆";
+                case "0x0000007b": return "INACCESSIBLE_BOOT_DEVICE：启动盘驱动/接口模式问题";
+                case "0x0000007e": return "SYSTEM_THREAD_EXCEPTION_NOT_HANDLED：多为驱动";
+                case "0x0000007f": return "UNEXPECTED_KERNEL_MODE_TRAP：硬件/内存/超频";
+                case "0x0000009f": return "DRIVER_POWER_STATE_FAILURE：驱动电源状态，查睡眠唤醒相关驱动";
+                case "0x000000c2": return "BAD_POOL_CALLER：驱动内存池错误";
+                case "0x000000c4": return "DRIVER_VERIFIER_DETECTED_VIOLATION：驱动验证器检出驱动违规";
+                case "0x000000c5": return "DRIVER_CORRUPTED_EXPOOL：驱动损坏内存池";
+                case "0x000000d1": return "DRIVER_IRQL_NOT_LESS_OR_EQUAL：驱动问题（常见网卡/显卡驱动）";
+                case "0x000000e2": return "MANUALLY_INITIATED_CRASH：手动触发的蓝屏";
+                case "0x000000ef": return "CRITICAL_PROCESS_DIED：关键进程死亡，查系统文件/硬盘";
+                case "0x000000f4": return "CRITICAL_OBJECT_TERMINATION：关键进程/线程终止，查硬盘/系统文件";
+                case "0x00000101": return "CLOCK_WATCHDOG_TIMEOUT：CPU 核心无响应，查超频/主板/CPU";
+                case "0x00000109": return "CRITICAL_STRUCTURE_CORRUPTION：内核结构损坏，查驱动/内存";
+                case "0x00000116": return "VIDEO_TDR_FAILURE：显卡驱动超时，更新/回退显卡驱动";
+                case "0x00000117": return "VIDEO_TDR_TIMEOUT_DETECTED：显卡驱动超时";
+                case "0x00000119": return "VIDEO_SCHEDULER_INTERNAL_ERROR：显卡驱动/硬件";
+                case "0x00000124": return "WHEA_UNCORRECTABLE_ERROR：硬件错误，查 CPU/内存/主板/电源/超频";
+                case "0x00000133": return "DPC_WATCHDOG_VIOLATION：驱动延迟过高，常见存储/网卡驱动";
+                case "0x00000139": return "KERNEL_SECURITY_CHECK_FAILURE：内核安全检查，查驱动/内存";
+                case "0x00000154": return "UNEXPECTED_STORE_EXCEPTION：存储异常，查硬盘/驱动";
+                case "0x0000017e": return "MICROCODE_REVISION_MISMATCH：CPU 微码问题，更新 BIOS";
+                case "0x000001a2": return "WIN32K_POWER_WATCHDOG_TIMEOUT：显卡驱动电源问题";
+                case "0x000001e8": return "INVALID_KERNEL_HANDLE：驱动句柄错误";
+                case "0x000001ef": return "CRITICAL_PROCESS_DIED：关键进程死亡";
+                case "0x0000021a": return "STATUS_SYSTEM_PROCESS_TERMINATED：系统进程终止";
+                case "0x0000022a": return "MANUALLY_INITIATED_CRASH1：手动触发";
+                default: return "未知代码，结合下方驱动文件与时间排查";
+            }
+        }
+        void BuildBsodPage()
+        {
+            content.Controls.Add(MakeLabel("蓝屏分析", 24, 20, 16, true));
+            Label desc = MakeLabel("读取蓝屏转储（Minidump）和系统事件日志，列出蓝屏时间、停止代码与含义，并从转储中提取出现最多的驱动文件供排查。", 24, 52, 10, false);
+            desc.AutoSize = false; desc.Height = 28;
+            content.Controls.Add(desc);
+            ListView lv = new ListView();
+            lv.Location = new Point(24, 92); lv.Width = 940; lv.Height = 200;
+            lv.View = View.Details; lv.FullRowSelect = true; lv.GridLines = true;
+            lv.Columns.Add("转储文件", 360);
+            lv.Columns.Add("时间", 180);
+            lv.Columns.Add("大小", 120);
+            lv.Columns.Add("路径", 280);
+            content.Controls.Add(lv);
+            TextBox output = new TextBox();
+            output.Multiline = true; output.ReadOnly = true;
+            output.ScrollBars = ScrollBars.Vertical;
+            output.WordWrap = false;
+            output.Font = new Font("Consolas", 9.5f);
+            output.Location = new Point(24, 300); output.Width = 940; output.Height = 200;
+            content.Controls.Add(output);
+            Label status = MakeLabel("", 24, 508, 10, false);
+            status.AutoSize = false; status.Height = 22;
+            content.Controls.Add(status);
+
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            Func<List<FileInfo>> loadDumps = delegate
+            {
+                List<FileInfo> list = new List<FileInfo>();
+                try
+                {
+                    string dir = Path.Combine(winDir, "Minidump");
+                    if (Directory.Exists(dir))
+                        foreach (string f in Directory.GetFiles(dir, "*.dmp"))
+                            list.Add(new FileInfo(f));
+                }
+                catch { }
+                try
+                {
+                    string mem = Path.Combine(winDir, "MEMORY.DMP");
+                    if (File.Exists(mem)) list.Add(new FileInfo(mem));
+                }
+                catch { }
+                list.Sort(delegate(FileInfo a, FileInfo b) { return b.LastWriteTime.CompareTo(a.LastWriteTime); });
+                return list;
+            };
+            Action refresh = delegate
+            {
+                lv.BeginUpdate(); lv.Items.Clear();
+                List<FileInfo> dumps = loadDumps();
+                foreach (FileInfo fi in dumps)
+                {
+                    ListViewItem li = new ListViewItem(fi.Name);
+                    li.SubItems.Add(fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss"));
+                    li.SubItems.Add(fi.Length >= 1048576
+                        ? (fi.Length / 1048576.0).ToString("0.0") + " MB"
+                        : (fi.Length / 1024) + " KB");
+                    li.SubItems.Add(fi.FullName);
+                    lv.Items.Add(li);
+                }
+                lv.EndUpdate();
+                status.Text = dumps.Count > 0
+                    ? "共 " + dumps.Count + " 个转储文件，点「分析蓝屏」查看停止代码与可疑驱动。"
+                    : "没有找到蓝屏转储文件（可能没蓝屏过，或转储被清理/未开启）。仍可点「分析蓝屏」查事件日志。";
+            };
+            refresh();
+
+            bool busy = false;
+            Button analyze = MakeButton("分析蓝屏", 0, 0);
+            analyze.BackColor = Color.FromArgb(0, 120, 110); analyze.ForeColor = Color.White;
+            Button openFolder = MakeButton("打开转储文件夹", 0, 0);
+            Button copyBtn = MakeButton("复制报告", 0, 0);
+            Button refreshBtn = MakeButton("刷新", 0, 0);
+            content.Controls.Add(analyze); content.Controls.Add(openFolder);
+            content.Controls.Add(copyBtn); content.Controls.Add(refreshBtn);
+            openFolder.Click += delegate
+            {
+                try { System.Diagnostics.Process.Start("explorer.exe", Path.Combine(winDir, "Minidump")); }
+                catch { }
+            };
+            copyBtn.Click += delegate
+            {
+                if (output.Text.Length > 0)
+                {
+                    try { Clipboard.SetText(output.Text); status.Text = "报告已复制。"; } catch { }
+                }
+            };
+            refreshBtn.Click += delegate { if (!busy && !applying) refresh(); };
+            analyze.Click += delegate
+            {
+                if (busy || applying) return;
+                if (!TryBeginLongTask("蓝屏分析")) return;
+                busy = true;
+                analyze.Enabled = false; refreshBtn.Enabled = false;
+                status.Text = "分析中（读事件日志与转储）…";
+                Thread th = new Thread(delegate()
+                {
+                    StringBuilder sb = new StringBuilder();
+                    try
+                    {
+                        sb.AppendLine("=== 蓝屏分析报告 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===");
+                        string psOut;
+                        int code = Runner.Run(
+                            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                            + "$ErrorActionPreference='SilentlyContinue'; "
+                            + "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; Id=1001} -MaxEvents 20 | "
+                            + "ForEach-Object { $_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss') + ' | ' + $_.Message }\"",
+                            out psOut, 120);
+                        sb.AppendLine();
+                        sb.AppendLine("[事件日志蓝屏记录（最近 20 次）]");
+                        if (code == 0 && !string.IsNullOrEmpty(psOut) && psOut.Trim().Length > 0)
+                        {
+                            foreach (string raw in psOut.Replace("\r\n", "\n").Split('\n'))
+                            {
+                                string line = raw.Trim();
+                                if (line.Length == 0) continue;
+                                sb.AppendLine(line);
+                                System.Text.RegularExpressions.Match m =
+                                    System.Text.RegularExpressions.Regex.Match(line, @"0x[0-9a-fA-F]{8}");
+                                if (m.Success)
+                                    sb.AppendLine("  停止代码 " + m.Value + "：" + BugCheckMeaning(m.Value));
+                            }
+                        }
+                        else sb.AppendLine("（事件日志里没有蓝屏记录，或读取失败）");
+
+                        List<FileInfo> dumps = loadDumps();
+                        sb.AppendLine();
+                        sb.AppendLine("[转储文件 " + dumps.Count + " 个]");
+                        foreach (FileInfo fi in dumps)
+                            sb.AppendLine(fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss") + "  "
+                                + fi.Name + "  " + (fi.Length / 1024) + " KB");
+                        if (dumps.Count > 0)
+                        {
+                            // 从最新小转储提取 .sys 文件名出现次数（启发式排查，非精确堆栈）
+                            FileInfo latest = dumps[0];
+                            sb.AppendLine();
+                            sb.AppendLine("[最新转储中出现最多的驱动文件：" + latest.Name + "]");
+                            if (latest.Length > 64 * 1024 * 1024)
+                                sb.AppendLine("（完整转储过大，跳过提取；可用 WinDbg 打开分析）");
+                            else
+                            {
+                                Dictionary<string, int> freq = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                                byte[] data = File.ReadAllBytes(latest.FullName);
+                                StringBuilder cur = new StringBuilder();
+                                for (int i = 0; i < data.Length; i++)
+                                {
+                                    byte b = data[i];
+                                    if (b >= 32 && b < 127) cur.Append((char)b);
+                                    else
+                                    {
+                                        if (cur.Length >= 5)
+                                        {
+                                            string s = cur.ToString();
+                                            int idx = s.ToLowerInvariant().LastIndexOf(".sys");
+                                            if (idx > 0)
+                                            {
+                                                int start = idx;
+                                                while (start > 0 && (char.IsLetterOrDigit(s[start - 1])
+                                                    || s[start - 1] == '_' || s[start - 1] == '-')) start--;
+                                                string name = s.Substring(start, idx + 4 - start).ToLowerInvariant();
+                                                int n;
+                                                freq[name] = freq.TryGetValue(name, out n) ? n + 1 : 1;
+                                            }
+                                        }
+                                        cur.Length = 0;
+                                    }
+                                }
+                                List<KeyValuePair<string, int>> top = new List<KeyValuePair<string, int>>(freq);
+                                top.Sort(delegate(KeyValuePair<string, int> a, KeyValuePair<string, int> b)
+                                    { return b.Value.CompareTo(a.Value); });
+                                int shown = 0;
+                                foreach (KeyValuePair<string, int> kv in top)
+                                {
+                                    if (shown >= 15) break;
+                                    sb.AppendLine("  " + kv.Key + "  ×" + kv.Value);
+                                    shown++;
+                                }
+                                if (shown == 0) sb.AppendLine("  （未提取到驱动文件名）");
+                                sb.AppendLine("说明：次数多不等于元凶，优先怀疑第三方驱动（显卡/网卡/声卡/杀毒/虚拟化），");
+                                sb.AppendLine("结合蓝屏前最近安装/更新的驱动与软件排查；精确分析需 WinDbg 打开转储看 !analyze -v。");
+                            }
+                        }
+                        Logger.Log("蓝屏分析完成，转储 " + dumps.Count + " 个");
+                    }
+                    catch (Exception ex)
+                    {
+                        sb.AppendLine("分析异常：" + ex.Message);
+                        Logger.Log("蓝屏分析异常: " + ex.Message);
+                    }
+                    string text = sb.ToString();
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            try
+                            {
+                                output.Text = text;
+                                status.Text = "分析完成。";
+                            }
+                            finally
+                            {
+                                busy = false;
+                                analyze.Enabled = true; refreshBtn.Enabled = true;
+                                EndLongTask();
+                            }
+                        });
+                    }
+                    catch (Exception ex) { Logger.Log("蓝屏分析回调失败: " + ex.Message); }
+                });
+                th.IsBackground = true; th.Start();
+            };
+
+            Action layout = delegate
+            {
+                if (lv.Parent != content) return;
+                int cw = content.ClientSize.Width, ch = content.ClientSize.Height;
+                if (cw <= 0) cw = 988;
+                if (ch <= 0) ch = 714;
+                int inner = Math.Max(320, cw - 48);
+                desc.Width = inner;
+                int lvH = Math.Max(120, (ch - 92 - 40 - 16) * 2 / 5);
+                lv.Location = new Point(24, 92);
+                lv.Width = inner; lv.Height = lvH;
+                lv.Columns[3].Width = Math.Max(140, inner - 360 - 180 - 120);
+                int outY = 92 + lvH + 8;
+                int btnY = ch - 16 - BtnH;
+                int statusY = btnY - 30;
+                int outH = Math.Max(80, statusY - 8 - outY);
+                output.Location = new Point(24, outY);
+                output.Width = inner; output.Height = outH;
+                status.Location = new Point(24, statusY);
+                status.Width = inner;
+                RightAlignButtons(cw - 24, btnY,
+                    analyze, openFolder, copyBtn, refreshBtn);
+            };
+            content.Resize += delegate { layout(); };
+            layout();
+        }
+
+        // ---------- 右键管理 ----------
+        class CtxEntry
+        {
+            public string Name, Scope, Hive, ParentPath, KeyName, Kind;
+            public bool Enabled;
+        }
+        static void CopyRegKey(RegistryKey src, RegistryKey dst)
+        {
+            foreach (string vn in src.GetValueNames())
+                dst.SetValue(vn, src.GetValue(vn, null, RegistryValueOptions.DoNotExpandEnvironmentNames),
+                    src.GetValueKind(vn));
+            foreach (string sub in src.GetSubKeyNames())
+            {
+                using (RegistryKey s = src.OpenSubKey(sub))
+                using (RegistryKey d = dst.CreateSubKey(sub))
+                {
+                    if (s != null && d != null) CopyRegKey(s, d);
+                }
+            }
+        }
+        void BuildContextMenuPage()
+        {
+            content.Controls.Add(MakeLabel("右键管理", 24, 20, 16, true));
+            Label desc = MakeLabel("文件/文件夹/桌面等右键菜单项。勾选后点禁用/启用：普通项用 LegacyDisable，扩展项改名停用，都可随时恢复，不删除。", 24, 52, 10, false);
+            desc.AutoSize = false; desc.Height = 28;
+            content.Controls.Add(desc);
+            ListView lv = new ListView();
+            lv.Location = new Point(24, 92); lv.Width = 940; lv.Height = 420;
+            lv.View = View.Details; lv.CheckBoxes = true; lv.FullRowSelect = true; lv.GridLines = true;
+            lv.ShowGroups = true;
+            lv.Columns.Add("菜单名称", 300);
+            lv.Columns.Add("状态", 80);
+            lv.Columns.Add("类型", 90);
+            lv.Columns.Add("来源", 90);
+            lv.Columns.Add("注册表位置", 380);
+            content.Controls.Add(lv);
+
+            string[][] scopes = new string[][] {
+                new string[] { "文件", @"*" },
+                new string[] { "文件夹", "Directory" },
+                new string[] { "文件夹背景", @"Directory\Background" },
+                new string[] { "桌面背景", "DesktopBackground" },
+                new string[] { "驱动器", "Drive" },
+                new string[] { "所有文件和文件夹", "AllFilesystemObjects" },
+            };
+            Func<List<CtxEntry>> load = delegate
+            {
+                List<CtxEntry> list = new List<CtxEntry>();
+                foreach (string[] sc in scopes)
+                {
+                    foreach (string hive in new string[] { "HKLM", "HKCU" })
+                    {
+                        string basePath = (hive == "HKLM" ? @"SOFTWARE\Classes\" : @"Software\Classes\") + sc[1];
+                        // shell 普通菜单项
+                        try
+                        {
+                            using (RegistryKey root = Reg.OpenKey(hive, basePath + @"\shell", false))
+                            {
+                                if (root != null)
+                                    foreach (string sub in root.GetSubKeyNames())
+                                    {
+                                        try
+                                        {
+                                            using (RegistryKey k = root.OpenSubKey(sub))
+                                            {
+                                                if (k == null) continue;
+                                                string disp = Convert.ToString(k.GetValue("MUIVerb"));
+                                                if (string.IsNullOrEmpty(disp) || disp.StartsWith("@"))
+                                                    disp = Convert.ToString(k.GetValue(""));
+                                                if (string.IsNullOrEmpty(disp) || disp.StartsWith("@")) disp = sub;
+                                                list.Add(new CtxEntry {
+                                                    Name = disp.Replace("&", ""), Scope = sc[0], Hive = hive,
+                                                    ParentPath = basePath + @"\shell", KeyName = sub,
+                                                    Kind = "菜单项", Enabled = k.GetValue("LegacyDisable") == null });
+                                            }
+                                        }
+                                        catch { }
+                                    }
+                            }
+                        }
+                        catch { }
+                        // shellex 扩展菜单项（键名带 - 前缀为已禁用）
+                        try
+                        {
+                            using (RegistryKey root = Reg.OpenKey(hive, basePath + @"\shellex\ContextMenuHandlers", false))
+                            {
+                                if (root != null)
+                                    foreach (string sub in root.GetSubKeyNames())
+                                    {
+                                        bool en = !sub.StartsWith("-");
+                                        list.Add(new CtxEntry {
+                                            Name = en ? sub : sub.Substring(1), Scope = sc[0], Hive = hive,
+                                            ParentPath = basePath + @"\shellex\ContextMenuHandlers",
+                                            KeyName = sub, Kind = "扩展项", Enabled = en });
+                                    }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                list.Sort(delegate(CtxEntry a, CtxEntry b)
+                {
+                    int c = string.Compare(a.Scope, b.Scope, StringComparison.OrdinalIgnoreCase);
+                    if (c != 0) return c;
+                    return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                });
+                return list;
+            };
+            Action refresh = delegate
+            {
+                lv.BeginUpdate();
+                lv.Items.Clear(); lv.Groups.Clear();
+                Dictionary<string, ListViewGroup> groups = new Dictionary<string, ListViewGroup>();
+                foreach (CtxEntry e in load())
+                {
+                    ListViewGroup grp;
+                    if (!groups.TryGetValue(e.Scope, out grp))
+                    {
+                        grp = new ListViewGroup(e.Scope + "右键");
+                        groups[e.Scope] = grp;
+                        lv.Groups.Add(grp);
+                    }
+                    ListViewItem li = new ListViewItem(e.Name);
+                    li.Group = grp;
+                    li.SubItems.Add(e.Enabled ? "启用" : "已禁用");
+                    li.SubItems.Add(e.Kind);
+                    li.SubItems.Add(e.Hive == "HKLM" ? "所有用户" : "当前用户");
+                    li.SubItems.Add(e.Hive + @"\" + e.ParentPath + @"\" + e.KeyName);
+                    li.Tag = e;
+                    if (!e.Enabled) li.ForeColor = MintTheme.Muted;
+                    lv.Items.Add(li);
+                }
+                lv.EndUpdate();
+            };
+            refresh();
+
+            Action<bool> setEnabled = delegate(bool enable)
+            {
+                if (applying) return;
+                int ok = 0, fail = 0, checkedCount = 0;
+                List<string> failures = new List<string>();
+                foreach (ListViewItem li in lv.Items)
+                {
+                    if (!li.Checked || li.Tag == null) continue;
+                    checkedCount++;
+                    CtxEntry e = (CtxEntry)li.Tag;
+                    if (e.Enabled == enable) { ok++; continue; }
+                    try
+                    {
+                        if (e.Kind == "菜单项")
+                        {
+                            using (RegistryKey k = Reg.OpenKey(e.Hive, e.ParentPath + @"\" + e.KeyName, true))
+                            {
+                                if (k == null) throw new Exception("打开注册表键失败");
+                                if (enable) k.DeleteValue("LegacyDisable", false);
+                                else k.SetValue("LegacyDisable", "");
+                            }
+                        }
+                        else
+                        {
+                            if (enable && !e.KeyName.StartsWith("-"))
+                                throw new Exception("扩展项名称异常（无禁用前缀）：" + e.KeyName);
+                            if (!enable && e.KeyName.StartsWith("-"))
+                                throw new Exception("扩展项已是禁用状态：" + e.KeyName);
+                            string newName = enable ? e.KeyName.Substring(1) : "-" + e.KeyName;
+                            if (!SafeNameSegment(newName)) throw new Exception("目标键名不合法：" + newName);
+                            using (RegistryKey parent = Reg.OpenKey(e.Hive, e.ParentPath, true))
+                            {
+                                if (parent == null) throw new Exception("打开注册表键失败");
+                                using (RegistryKey exist = parent.OpenSubKey(newName))
+                                {
+                                    if (exist != null) throw new Exception("目标键已存在：" + newName);
+                                }
+                                using (RegistryKey src = parent.OpenSubKey(e.KeyName))
+                                {
+                                    if (src == null) throw new Exception("源键不存在：" + e.KeyName);
+                                    using (RegistryKey dst = parent.CreateSubKey(newName))
+                                    {
+                                        if (dst == null) throw new Exception("打开注册表键失败");
+                                        try { CopyRegKey(src, dst); }
+                                        catch
+                                        {
+                                            try { parent.DeleteSubKeyTree(newName, false); } catch { }
+                                            throw;
+                                        }
+                                    }
+                                }
+                                parent.DeleteSubKeyTree(e.KeyName, false);
+                                using (RegistryKey chk = parent.OpenSubKey(e.KeyName))
+                                    if (chk != null) throw new Exception("原键删除后仍存在");
+                            }
+                        }
+                        Logger.Log((enable ? "启用" : "禁用") + "右键菜单 " + e.Scope + " " + e.Name);
+                        ok++;
+                    }
+                    catch (Exception ex)
+                    {
+                        fail++;
+                        failures.Add(e.Name + "：" + ex.Message);
+                        Logger.Log("右键菜单修改失败 " + e.Name + " : " + ex.Message);
+                    }
+                }
+                refresh();
+                if (checkedCount == 0) { MessageBox.Show("先勾选右键菜单项。", "WinTune"); return; }
+                string msg = (enable ? "已启用 " : "已禁用 ") + ok + " 项，重新打开右键菜单生效。";
+                if (fail > 0)
+                    msg += "\n失败 " + fail + " 项：\n" + string.Join("\n", failures.ToArray());
+                MessageBox.Show(msg, "WinTune");
+                if (ok > 0)
+                    AskLogoffOrReboot(null, "右键菜单修改完成。注销或重启后完全生效。");
+            };
+
+            Button disable = MakeButton("禁用所选", 0, 528);
+            disable.BackColor = Color.FromArgb(0, 120, 110); disable.ForeColor = Color.White;
+            disable.Click += delegate { setEnabled(false); };
+            content.Controls.Add(disable);
+            Button enableBtn = MakeButton("启用所选", 0, 528);
+            enableBtn.Click += delegate { setEnabled(true); };
+            content.Controls.Add(enableBtn);
+            Button refreshBtn = MakeButton("刷新", 0, 528);
+            refreshBtn.Click += delegate { if (!applying) refresh(); };
+            content.Controls.Add(refreshBtn);
+
+            Action layout = delegate
+            {
+                if (lv.Parent != content) return;
+                int cw = content.ClientSize.Width, ch = content.ClientSize.Height;
+                if (cw <= 0) cw = 988;
+                if (ch <= 0) ch = 714;
+                int inner = Math.Max(320, cw - 48);
+                desc.Width = inner;
+                int lvH = Math.Max(140, ch - 92 - 40 - 16);
+                lv.Location = new Point(24, 92);
+                lv.Width = inner; lv.Height = lvH;
+                lv.Columns[4].Width = Math.Max(140, inner - 300 - 80 - 90 - 90);
+                RightAlignButtons(24 + inner, 92 + lvH + 8, disable, enableBtn, refreshBtn);
+            };
+            content.Resize += delegate { layout(); };
+            layout();
+        }
+
+        // 卸载后残留清理：只找与软件名/发布者精确同名的安装目录、
+        // AppData/ProgramData 文件夹和 Software 注册表键，列出后由用户勾选确认才删。
+        void OfferLeftoverCleanup(List<string[]> doneApps)
+        {
+            List<string[]> cands = new List<string[]>(); // 类型, 路径, 说明
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string, string, string, bool> add = delegate(string kind, string path, string note, bool defCheck)
+            {
+                if (string.IsNullOrEmpty(path)) return;
+                string key = kind + "|" + path;
+                if (!seen.Add(key)) return;
+                cands.Add(new string[] { kind, path, note, defCheck ? "1" : "0" });
+            };
+            string[] bases = new string[] {
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData) };
+            foreach (string[] a in doneApps)
+            {
+                string name = (a[0] ?? "").Trim();
+                string pub = (a[2] ?? "").Trim();
+                if (!SafeNameSegment(name)) name = "";
+                if (!SafeNameSegment(pub)) pub = "";
+                if (a.Length > 7 && !string.IsNullOrEmpty(a[7]))
+                {
+                    string loc = a[7].Trim().Trim('"');
+                    string locNorm = "";
+                    try { locNorm = Path.GetFullPath(loc).TrimEnd('\\'); } catch { }
+                    string[] sharedDirs = new string[] {
+                        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                        Environment.GetFolderPath(Environment.SpecialFolder.System),
+                        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) };
+                    bool shared = locNorm.Length <= 3;
+                    foreach (string sd in sharedDirs)
+                        if (!string.IsNullOrEmpty(sd) && string.Equals(locNorm,
+                            sd.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) shared = true;
+                    // 安装目录可能是共享目录，默认不勾选，用户确认后手动勾
+                    if (!shared && Directory.Exists(locNorm))
+                        add("文件夹", locNorm, name + " 安装目录残留（确认是该软件独占目录再勾）", false);
+                }
+                if (name.Length >= 3)
+                {
+                    foreach (string b in bases)
+                    {
+                        if (string.IsNullOrEmpty(b)) continue;
+                        string d1 = Path.Combine(b, name);
+                        if (Directory.Exists(d1)) add("文件夹", d1, name + " 数据文件夹", true);
+                        if (pub.Length >= 2)
+                        {
+                            string d2 = Path.Combine(b, pub, name);
+                            if (Directory.Exists(d2)) add("文件夹", d2, name + " 数据文件夹", true);
+                        }
+                    }
+                }
+                if (name.Length >= 3 && !pub.Equals("Microsoft", StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] hives = new string[] { "HKCU", "HKLM" };
+                    foreach (string hive in hives)
+                    {
+                        string[] paths = pub.Length >= 2
+                            ? new string[] { @"Software\" + pub + @"\" + name, @"Software\" + name }
+                            : new string[] { @"Software\" + name };
+                        foreach (string rp in paths)
+                        {
+                            try
+                            {
+                                using (RegistryKey k = Reg.OpenKey(hive, rp, false))
+                                {
+                                    if (k != null) add("注册表", hive + @"\" + rp, name + " 注册表残留", true);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+            if (cands.Count == 0)
+            {
+                Logger.Log("卸载残留扫描：未发现同名残留");
+                return;
+            }
+            using (Form f = new Form())
+            {
+                f.Text = "清理卸载残留";
+                f.Width = 860; f.Height = 520;
+                f.MinimumSize = new Size(680, 420);
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Font = new Font("Microsoft YaHei UI", 9.5f);
+                f.MinimizeBox = false; f.MaximizeBox = false;
+                Label desc = MakeLabel("发现以下同名残留（安装目录 / 数据文件夹 / 注册表键）。勾选要删除的，删除不可恢复，确认不再需要再删。", 24, 16, 10, false);
+                desc.AutoSize = false; desc.Height = 40;
+                f.Controls.Add(desc);
+                ListView lv = new ListView();
+                lv.Location = new Point(24, 62);
+                lv.View = View.Details; lv.CheckBoxes = true;
+                lv.FullRowSelect = true; lv.GridLines = true;
+                lv.Columns.Add("类型", 80);
+                lv.Columns.Add("路径", 560);
+                lv.Columns.Add("说明", 180);
+                foreach (string[] c in cands)
+                {
+                    ListViewItem li = new ListViewItem(c[0]);
+                    li.SubItems.Add(c[1]); li.SubItems.Add(c[2]);
+                    li.Checked = c.Length > 3 && c[3] == "1"; li.Tag = c;
+                    lv.Items.Add(li);
+                }
+                f.Controls.Add(lv);
+                Button del = MakeButton("删除所选残留", 0, 0);
+                del.BackColor = Color.FromArgb(200, 60, 0); del.ForeColor = Color.White;
+                Button skip = MakeButton("不清理", 0, 0);
+                skip.DialogResult = DialogResult.Cancel;
+                f.Controls.Add(del); f.Controls.Add(skip);
+                f.CancelButton = skip;
+                Action layout = delegate
+                {
+                    int cw = f.ClientSize.Width, ch = f.ClientSize.Height;
+                    if (cw <= 0 || ch <= 0) return;
+                    int inner = Math.Max(320, cw - 48);
+                    desc.Width = inner;
+                    lv.Width = inner;
+                    lv.Height = Math.Max(120, ch - 62 - BtnH - 32);
+                    lv.Columns[1].Width = Math.Max(200, inner - 80 - 180);
+                    RightAlignButtons(24 + inner, ch - 16 - BtnH, del, skip);
+                };
+                f.Resize += delegate { layout(); };
+                del.Click += delegate
+                {
+                    int okN = 0, failN = 0;
+                    List<string> fails = new List<string>();
+                    foreach (ListViewItem li in lv.Items)
+                    {
+                        if (!li.Checked) continue;
+                        string[] c = (string[])li.Tag;
+                        try
+                        {
+                            if (c[0] == "文件夹")
+                            {
+                                DeleteTreeSafe(c[1]);
+                            }
+                            else
+                            {
+                                int bs = c[1].IndexOf('\\');
+                                string hive = c[1].Substring(0, bs);
+                                string rp = c[1].Substring(bs + 1);
+                                int last = rp.LastIndexOf('\\');
+                                using (RegistryKey parent = Reg.OpenKey(hive, rp.Substring(0, last), true))
+                                {
+                                    if (parent != null) parent.DeleteSubKeyTree(rp.Substring(last + 1), false);
+                                }
+                            }
+                            if (c[0] == "文件夹" && Directory.Exists(c[1]))
+                                throw new Exception("删除后仍存在");
+                            okN++;
+                            Logger.Log("删除卸载残留 " + c[0] + " " + c[1]);
+                        }
+                        catch (Exception ex)
+                        {
+                            failN++;
+                            fails.Add(c[1] + "：" + ex.Message);
+                            Logger.Log("删除卸载残留失败 " + c[1] + " : " + ex.Message);
+                        }
+                    }
+                    MessageBox.Show(f, "残留清理完成：删除 " + okN + " 项，失败 " + failN + " 项。"
+                        + (fails.Count > 0 ? "\n" + string.Join("\n", fails.ToArray()) : ""),
+                        "清理卸载残留");
+                    if (okN > 0)
+                        AskLogoffOrReboot(f, "卸载残留清理完成。注销或重启后完全生效。");
+                    f.DialogResult = DialogResult.OK;
+                    f.Close();
+                };
+                MintTheme.Apply(f);
+                layout();
+                f.ShowDialog(this);
+            }
+        }
+
+
+
+        // 软件分类（按名称/发布者关键词归类，卸载列表分组用）
+        static string AppCategory(string name, string publisher)
+        {
+            // 分类原则：默认用户软件；只有明确是运行库/驱动/系统组件才分出去。
+            // 只按软件名称判断（发布者仅用于微软系统组件），避免发布者名误伤：
+            // 如 OpenVPN 发布者含 Technologies、TAP-Windows 名称含 Windows。
+            string n = (name ?? "").ToLowerInvariant();
+            string pub = (publisher ?? "").ToLowerInvariant();
+            Func<string[], bool> has = delegate(string[] kws)
+            {
+                foreach (string kw in kws) if (n.Contains(kw)) return true;
+                return false;
+            };
+            // 1) 运行库/公用组件
+            if (has(new string[] {
+                "visual c++", "vcredist", ".net framework", ".net runtime", ".net core",
+                "asp.net", "directx", "webview2", "xna framework", "silverlight",
+                "java runtime", "java(tm)", "jre ", "jdk ", "openjdk",
+                "运行库", "运行时", "redistributable", "runtime library",
+                "microsoft edge webview", "windows desktop runtime", "dotnet" }))
+                return "运行库/公用组件";
+            // 2) 驱动/硬件：名称明确是驱动、显卡/声卡/网卡等硬件组件
+            if (has(new string[] {
+                "driver", "驱动", "graphics", "显卡", "display audio", "hd audio",
+                "high definition audio", "audio driver", "声卡", "网卡", "network adapter",
+                "ethernet", "wi-fi", "wireless", "bluetooth", "蓝牙", "chipset", "芯片组",
+                "tap-windows", "tap adapter", "wintun", "vpn adapter", "虚拟网卡",
+                "printer driver", "打印机驱动", "scanner", "扫描仪",
+                "nvidia", "geforce", "radeon", "amd software", "amd chipset",
+                "intel graphics", "intel(r) graphics", "intel display", "intel audio",
+                "intel chipset", "intel network", "intel wireless", "intel bluetooth",
+                "realtek", "qualcomm", "broadcom", "mediatek", "联发科",
+                "synaptics", "elan touchpad", "触摸板", "fingerprint", "指纹",
+                "card reader", "读卡器", "usb driver", "serial driver", "串口驱动",
+                "主板", "motherboard", "bios", "firmware", "固件",
+                "logitech gaming", "razer synapse", "corsair icue" }))
+                return "驱动/硬件";
+            // 3) 微软/系统组件：发布者微软 + 名称是系统组件（应用类已在默认用户软件）
+            bool msPub = pub.Contains("microsoft") || pub.Contains("微软");
+            if (msPub && has(new string[] {
+                "microsoft windows", "windows sdk", "windows kits", "windows driver kit",
+                "windows assessment", "windows deployment", "windows update",
+                "microsoft update health", "update health tools", "pc health check",
+                "microsoft edge update", "microsoft visual studio installer",
+                "visual studio installer", "microsoft .net", "microsoft asp.net",
+                "microsoft silverlight", "microsoft xna", "microsoft sql server compact",
+                "sql server compact", "microsoft system clr", "system clr types",
+                "microsoft report viewer", "microsoft vss", "windows mobile device",
+                "windows live", "windows essentials", "microsoft security essentials",
+                "windows defender", "microsoft defender", "windows firewall",
+                "系统组件", "系统更新", "更新助手" }))
+                return "微软/系统组件";
+            if (msPub && (n.StartsWith("microsoft windows") || n.StartsWith("windows ")))
+                return "微软/系统组件";
+            // 4) 其余全部是用户自己安装的软件/工具（含 Office、Edge、OpenVPN、QQ、微信等）
+            return "用户软件";
+        }
+        static int AppCategoryOrder(string cat)
+        {
+            string[] order = new string[] { "用户软件", "驱动/硬件", "运行库/公用组件", "微软/系统组件" };
+            int i = Array.IndexOf(order, cat);
+            return i < 0 ? order.Length : i;
+        }
+        // ---------- 软件卸载扩展管理（安装监视/商店/公用组件/补丁/浏览器扩展） ----------
+        void ShowUninstallManager(string kind)
+        {
+            string title = kind + "管理";
+            string descText = "";
+            string actionText = "卸载所选";
+            string[] cols = new string[] { "名称", "版本/说明", "发布者/位置" };
+            if (kind == "安装监视") { descText = "先点「保存快照」记录当前已装软件；装完新软件后再打开这里，列表显示快照后新增的软件，可勾选卸载。"; actionText = "卸载所选新增"; }
+            else if (kind == "应用商店组件") descText = "Microsoft Store 应用（当前用户）。勾选后卸载，系统关键组件不在此列。";
+            else if (kind == "公用组件") descText = "VC++ 运行库、.NET、DirectX 等程序公用组件。很多软件依赖它们，卸载前确认不再需要。";
+            else if (kind == "系统补丁") descText = "已安装的 Windows 更新补丁（KB）。卸载补丁可能降低安全性且需重启。";
+            else if (kind == "浏览器扩展") descText = "Chrome/Edge 扩展。删除前请先关闭对应浏览器，否则可能删不干净或被浏览器恢复。";
+
+            using (Form f = new Form())
+            {
+                f.Text = title;
+                f.Width = 920; f.Height = 620;
+                f.MinimumSize = new Size(760, 500);
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Font = new Font("Microsoft YaHei UI", 9.5f);
+                f.MinimizeBox = false; f.MaximizeBox = false;
+                Label titleL = MakeLabel(title, 24, 16, 16, true);
+                f.Controls.Add(titleL);
+                Label desc = MakeLabel(descText, 24, 48, 10, false);
+                desc.AutoSize = false; desc.Height = 40;
+                f.Controls.Add(desc);
+                ListView lv = new ListView();
+                lv.Location = new Point(24, 92);
+                lv.View = View.Details; lv.CheckBoxes = true;
+                lv.FullRowSelect = true; lv.GridLines = true;
+                lv.Columns.Add(cols[0], 380);
+                lv.Columns.Add(cols[1], 200);
+                lv.Columns.Add(cols[2], 280);
+                f.Controls.Add(lv);
+                Label status = MakeLabel("读取中…", 24, 0, 10, false);
+                status.AutoSize = false; status.Height = 22;
+                f.Controls.Add(status);
+                Button snapshot = MakeButton("保存快照", 0, 0);
+                snapshot.Visible = kind == "安装监视";
+                Button action = MakeButton(actionText, 0, 0);
+                action.BackColor = Color.FromArgb(200, 60, 0); action.ForeColor = Color.White;
+                Button close = MakeButton("关闭", 0, 0);
+                close.DialogResult = DialogResult.Cancel;
+                f.Controls.Add(snapshot); f.Controls.Add(action); f.Controls.Add(close);
+                f.CancelButton = close;
+                Action layout = delegate
+                {
+                    int cw = f.ClientSize.Width, ch = f.ClientSize.Height;
+                    if (cw <= 0 || ch <= 0) return;
+                    int inner = Math.Max(320, cw - 48);
+                    desc.Width = inner;
+                    int btnY = ch - 16 - BtnH;
+                    status.Location = new Point(24, btnY - 30);
+                    status.Width = inner;
+                    lv.Width = inner;
+                    lv.Height = Math.Max(140, btnY - 30 - 8 - 92);
+                    lv.Columns[2].Width = Math.Max(140, inner - 380 - 200);
+                    if (snapshot.Visible) RightAlignButtons(24 + inner, btnY, snapshot, action, close);
+                    else RightAlignButtons(24 + inner, btnY, action, close);
+                };
+                f.Resize += delegate { layout(); };
+
+                bool busy = false;
+                GuardDialogClose(f, delegate { return busy; },
+                    delegate { status.Text = "任务进行中，完成后才能关闭此窗口…"; });
+                Func<List<string[]>> load = delegate
+                {
+                    List<string[]> list = new List<string[]>();
+                    if (kind == "应用商店组件")
+                    {
+                        string outText;
+                        Runner.Run("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                            + "Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.IsResourcePackage } | "
+                            + "ForEach-Object { $_.Name + '|' + $_.Version + '|' + $_.Publisher + '|' + $_.PackageFullName }\"",
+                            out outText, 180);
+                        foreach (string line in (outText ?? "").Replace("\r\n", "\n").Split('\n'))
+                        {
+                            string[] parts = line.Trim().Split('|');
+                            if (parts.Length == 4 && parts[0].Length > 0) list.Add(parts);
+                        }
+                    }
+                    else if (kind == "系统补丁")
+                    {
+                        string outText;
+                        Runner.Run("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                            + "Get-HotFix | ForEach-Object { $_.HotFixID + '|' + $_.Description + '|' + $_.InstalledOn }\"",
+                            out outText, 180);
+                        foreach (string line in (outText ?? "").Replace("\r\n", "\n").Split('\n'))
+                        {
+                            string[] parts = line.Trim().Split('|');
+                            if (parts.Length >= 2 && parts[0].StartsWith("KB"))
+                                list.Add(new string[] { parts[0], parts[1], parts.Length > 2 ? parts[2] : "", parts[0] });
+                        }
+                    }
+                    else if (kind == "浏览器扩展")
+                    {
+                        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                        string[][] browsers = new string[][] {
+                            new string[] { "Chrome", Path.Combine(local, @"Google\Chrome\User Data") },
+                            new string[] { "Edge", Path.Combine(local, @"Microsoft\Edge\User Data") },
+                        };
+                        foreach (string[] br in browsers)
+                        {
+                            try
+                            {
+                                if (!Directory.Exists(br[1])) continue;
+                                foreach (string profile in Directory.GetDirectories(br[1]))
+                                {
+                                    if (IsReparse(profile)) continue;
+                                    string extDir = Path.Combine(profile, "Extensions");
+                                    if (!Directory.Exists(extDir)) continue;
+                                    foreach (string idDir in Directory.GetDirectories(extDir))
+                                    {
+                                        if (IsReparse(idDir)) continue;
+                                        string id = Path.GetFileName(idDir);
+                                        if (id.Length < 20) continue;
+                                        string name = id, ver = "";
+                                        try
+                                        {
+                                            foreach (string vDir in Directory.GetDirectories(idDir))
+                                            {
+                                                ver = Path.GetFileName(vDir);
+                                                string manifest = Path.Combine(vDir, "manifest.json");
+                                                if (File.Exists(manifest))
+                                                {
+                                                    string json = File.ReadAllText(manifest);
+                                                    System.Text.RegularExpressions.Match m =
+                                                        System.Text.RegularExpressions.Regex.Match(json,
+                                                            "\"name\"\\s*:\\s*\"([^\"]+)\"");
+                                                    if (m.Success && !m.Groups[1].Value.StartsWith("__MSG"))
+                                                        name = m.Groups[1].Value;
+                                                }
+                                            }
+                                        }
+                                        catch { }
+                                        list.Add(new string[] { name, ver,
+                                            br[0] + " / " + Path.GetFileName(profile), idDir });
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    else
+                    {
+                        // 公用组件 / 安装监视：读卸载注册表
+                        string[][] roots = new string[][] {
+                            new string[] { "HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" },
+                            new string[] { "HKLM", @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" },
+                            new string[] { "HKCU", @"Software\Microsoft\Windows\CurrentVersion\Uninstall" },
+                        };
+                        HashSet<string> snap = null;
+                        if (kind == "安装监视")
+                        {
+                            snap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            string snapFile = Path.Combine(Path.GetDirectoryName(AppPaths.BackupDir), "install-snapshot.txt");
+                            if (File.Exists(snapFile))
+                                foreach (string s in File.ReadAllLines(snapFile)) snap.Add(s.Trim());
+                        }
+                        string[] keywords = new string[] { "Visual C++", "Microsoft .NET", ".NET Runtime",
+                            ".NET Framework", "DirectX", "Java", "WebView2", "Windows SDK", "运行时", "运行库" };
+                        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (string[] r in roots)
+                        {
+                            try
+                            {
+                                using (RegistryKey root = Reg.OpenKey(r[0], r[1], false))
+                                {
+                                    if (root == null) continue;
+                                    foreach (string sub in root.GetSubKeyNames())
+                                    {
+                                        try
+                                        {
+                                            using (RegistryKey k = root.OpenSubKey(sub))
+                                            {
+                                                if (k == null) continue;
+                                                string name = Convert.ToString(k.GetValue("DisplayName"));
+                                                string cmd = Convert.ToString(k.GetValue("UninstallString"));
+                                                if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(cmd)) continue;
+                                                if (!seen.Add(name)) continue;
+                                                if (kind == "公用组件")
+                                                {
+                                                    bool hit = false;
+                                                    foreach (string kw in keywords)
+                                                        if (name.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) { hit = true; break; }
+                                                    if (!hit) continue;
+                                                }
+                                                else if (snap != null && snap.Count > 0 && snap.Contains(name)) continue;
+                                                list.Add(new string[] { name,
+                                                    Convert.ToString(k.GetValue("DisplayVersion")),
+                                                    Convert.ToString(k.GetValue("Publisher")), cmd });
+                                            }
+                                        }
+                                        catch { }
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    list.Sort(delegate(string[] a, string[] b) { return string.Compare(a[0], b[0], true); });
+                    return list;
+                };
+                Action doLoad = null;
+                doLoad = delegate
+                {
+                    if (busy) return;
+                    busy = true; action.Enabled = false; snapshot.Enabled = false;
+                    status.Text = "读取中…";
+                    Thread th = new Thread(delegate()
+                    {
+                        List<string[]> items = new List<string[]>();
+                        string err = null;
+                        try { items = load(); }
+                        catch (Exception ex) { err = ex.Message; }
+                        try
+                        {
+                            f.BeginInvoke((MethodInvoker)delegate
+                            {
+                                lv.BeginUpdate(); lv.Items.Clear();
+                                foreach (string[] a in items)
+                                {
+                                    ListViewItem li = new ListViewItem(a[0]);
+                                    li.SubItems.Add(a.Length > 1 ? a[1] : "");
+                                    li.SubItems.Add(a.Length > 2 ? a[2] : "");
+                                    li.Tag = a;
+                                    lv.Items.Add(li);
+                                }
+                                lv.EndUpdate();
+                                status.Text = err != null ? "读取失败：" + err
+                                    : kind == "安装监视" && items.Count == 0
+                                        ? "没有新增软件（或尚未保存快照，先点「保存快照」）。"
+                                        : "共 " + items.Count + " 项，勾选后点「" + actionText + "」。";
+                                busy = false; action.Enabled = true; snapshot.Enabled = true;
+                            });
+                        }
+                        catch { }
+                    });
+                    th.IsBackground = true; th.Start();
+                };
+                snapshot.Click += delegate
+                {
+                    if (busy) return;
+                    try
+                    {
+                        // 快照存全部已装软件名（不经列表筛选）
+                        List<string> names = new List<string>();
+                        string[][] roots = new string[][] {
+                            new string[] { "HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" },
+                            new string[] { "HKLM", @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" },
+                            new string[] { "HKCU", @"Software\Microsoft\Windows\CurrentVersion\Uninstall" },
+                        };
+                        foreach (string[] r in roots)
+                        {
+                            try
+                            {
+                                using (RegistryKey root = Reg.OpenKey(r[0], r[1], false))
+                                {
+                                    if (root == null) continue;
+                                    foreach (string sub in root.GetSubKeyNames())
+                                    {
+                                        try
+                                        {
+                                            using (RegistryKey k = root.OpenSubKey(sub))
+                                            {
+                                                string name = k == null ? "" : Convert.ToString(k.GetValue("DisplayName"));
+                                                if (!string.IsNullOrEmpty(name) && !names.Contains(name)) names.Add(name);
+                                            }
+                                        }
+                                        catch { }
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                        string snapFile = Path.Combine(Path.GetDirectoryName(AppPaths.BackupDir), "install-snapshot.txt");
+                        Directory.CreateDirectory(Path.GetDirectoryName(snapFile));
+                        File.WriteAllLines(snapFile, names.ToArray());
+                        Logger.Log("安装监视快照已保存，共 " + names.Count + " 个软件");
+                        status.Text = "快照已保存（" + names.Count + " 个软件）。装完新软件后重新打开本页查看新增。";
+                        doLoad();
+                    }
+                    catch (Exception ex) { status.Text = "保存快照失败：" + ex.Message; }
+                };
+                action.Click += delegate
+                {
+                    if (busy) return;
+                    List<string[]> sel = new List<string[]>();
+                    foreach (ListViewItem li in lv.Items)
+                        if (li.Checked && li.Tag is string[]) sel.Add((string[])li.Tag);
+                    if (sel.Count == 0) { status.Text = "先勾选要卸载的项。"; return; }
+                    StringBuilder confirm = new StringBuilder();
+                    confirm.AppendLine("将卸载以下 " + sel.Count + " 项：");
+                    foreach (string[] a in sel) confirm.AppendLine("· " + a[0]);
+                    confirm.AppendLine();
+                    confirm.AppendLine("确定继续？");
+                    if (MessageBox.Show(f, confirm.ToString(), title,
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                    if (!TryBeginLongTask(title)) return;
+                    busy = true; action.Enabled = false; snapshot.Enabled = false; lv.Enabled = false;
+                    status.Text = "卸载中…";
+                    Thread th = new Thread(delegate()
+                    {
+                        int ok = 0, fail = 0;
+                        List<string> fails = new List<string>();
+                        foreach (string[] a in sel)
+                        {
+                            try
+                            {
+                                string outText; int code;
+                                if (kind == "应用商店组件")
+                                {
+                                    if (!System.Text.RegularExpressions.Regex.IsMatch(a[3], @"^[A-Za-z0-9._\-]+$"))
+                                        throw new Exception("包名不合法");
+                                    code = Runner.Run("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                                        + "Remove-AppxPackage -Package '" + a[3] + "'\"", out outText, 300);
+                                }
+                                else if (kind == "系统补丁")
+                                {
+                                    string kb = a[3].Replace("KB", "").Replace("kb", "");
+                                    if (!System.Text.RegularExpressions.Regex.IsMatch(kb, @"^\d+$"))
+                                        throw new Exception("KB 编号不合法");
+                                    code = Runner.Run("wusa.exe /uninstall /kb:" + kb + " /quiet /norestart",
+                                        out outText, 1800);
+                                }
+                                else if (kind == "浏览器扩展")
+                                {
+                                    DeleteTreeSafe(a[3]);
+                                    if (Directory.Exists(a[3])) throw new Exception("扩展目录删除后仍存在");
+                                    code = 0; outText = "";
+                                }
+                                else
+                                {
+                                    using (System.Diagnostics.Process proc = System.Diagnostics.Process.Start(
+                                        new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c " + a[3])
+                                        { UseShellExecute = false, CreateNoWindow = true }))
+                                    {
+                                        if (proc == null) throw new Exception("卸载程序启动失败");
+                                        proc.WaitForExit();
+                                        code = proc.ExitCode;
+                                    }
+                                    outText = "";
+                                }
+                                if (code == 0 || code == 3010 || code == 1641) ok++;
+                                else { fail++; fails.Add(a[0] + "：退出码 " + code); }
+                                Logger.Log(title + "卸载 " + a[0] + " 退出码 " + code);
+                            }
+                            catch (Exception ex)
+                            {
+                                fail++; fails.Add(a[0] + "：" + ex.Message);
+                                Logger.Log(title + "卸载失败 " + a[0] + " : " + ex.Message);
+                            }
+                        }
+                        try
+                        {
+                            f.BeginInvoke((MethodInvoker)delegate
+                            {
+                                busy = false; action.Enabled = true; snapshot.Enabled = true; lv.Enabled = true;
+                                EndLongTask();
+                                status.Text = "卸载完成：成功 " + ok + " 项，失败 " + fail + " 项。"
+                                    + (fails.Count > 0 ? " " + string.Join("；", fails.ToArray()) : "");
+                                if (ok > 0)
+                                    AskLogoffOrReboot(f,
+                                        title + "卸载完成。注销或重启后完全移除。");
+                                doLoad();
+                            });
+                        }
+                        catch { EndLongTaskFromWorker(); }
+                    });
+                    th.IsBackground = true; th.Start();
+                };
+                MintTheme.Apply(f);
+                layout();
+                f.Shown += delegate { doLoad(); };
+                f.ShowDialog(this);
+            }
+        }
+
         // ---------- 软件卸载 ----------
         void BuildUninstallPage()
         {
@@ -3223,7 +5797,7 @@ namespace WinTune
             // 列宽必须百分比：不设时按内容自适应，内容宽于窗口会把靠右按钮推出右边缘。
             page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             page.Margin = new Padding(0); page.Padding = new Padding(0);
-            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 88));
             page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             page.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
             content.Controls.Add(page);
@@ -3231,7 +5805,7 @@ namespace WinTune
             Panel bar = new Panel(); bar.Dock = DockStyle.Fill;
             // 搜索占位提示在框内，无框外标签；圆角等高 32
             MintSearchPanel searchWrap = new MintSearchPanel();
-            searchWrap.Location = new Point(12, 6);
+            searchWrap.Location = new Point(12, 44);
             searchWrap.Width = 320; searchWrap.Height = BtnH;
             TextBox search = new TextBox();
             search.BorderStyle = BorderStyle.None;
@@ -3243,6 +5817,25 @@ namespace WinTune
             searchWrap.Controls.Add(search);
             searchWrap.Click += delegate { search.Focus(); };
             bar.Controls.Add(searchWrap);
+            string[] mgrNames = new string[] { "应用商店组件", "公用组件", "系统补丁", "浏览器扩展" };
+            List<Button> mgrButtons = new List<Button>();
+            for (int mi = 0; mi < mgrNames.Length; mi++)
+            {
+                Button mb = MakeButton(mgrNames[mi], 0, 44);
+                mb.Width = 110;
+                string mgr = mgrNames[mi];
+                mb.Click += delegate { if (!applying) ShowUninstallManager(mgr); };
+                bar.Controls.Add(mb);
+                mgrButtons.Add(mb);
+            }
+            Action layoutBar = delegate
+            {
+                int right = bar.ClientSize.Width - 12;
+                if (right <= 0) return;
+                RightAlignButtons(right, 44, mgrButtons.ToArray());
+            };
+            bar.Resize += delegate { layoutBar(); };
+            layoutBar();
             page.Controls.Add(bar, 0, 0);
 
             ListView lv = new ListView();
@@ -3251,9 +5844,18 @@ namespace WinTune
             lv.CheckBoxes = true;
             lv.FullRowSelect = true;
             lv.GridLines = true;
-            lv.Columns.Add("软件名称", 420);
+            lv.ShowGroups = true;
+            lv.Columns.Add("软件名称", 380);
+            lv.Columns.Add("分类", 130);
             lv.Columns.Add("版本", 120);
-            lv.Columns.Add("发布者", 260);
+            lv.Columns.Add("发布者", 220);
+            // 发布者列拉满剩余宽度，不留右侧空白栏
+            lv.Resize += delegate
+            {
+                int w = lv.ClientSize.Width - 380 - 130 - 120
+                    - SystemInformation.VerticalScrollBarWidth - 4;
+                if (w > 120) lv.Columns[3].Width = w;
+            };
             page.Controls.Add(lv, 0, 1);
 
             // 条目: 名称/版本/发布者/卸载命令/注册表 hive/路径/子键名，
@@ -3291,7 +5893,8 @@ namespace WinTune
                                         string dedupKey = (name + "|" + version + "|" + publisher)
                                             .ToLowerInvariant();
                                         if (!seen.Add(dedupKey)) continue;
-                                        list.Add(new string[] { name, version, publisher, cmd, r[0], r[1], sub });
+                                        string installLoc = Convert.ToString(k.GetValue("InstallLocation"));
+                                        list.Add(new string[] { name, version, publisher, cmd, r[0], r[1], sub, installLoc });
                                     }
                                 }
                                 catch { }
@@ -3324,13 +5927,32 @@ namespace WinTune
 
             Action fill = delegate
             {
-                lv.BeginUpdate(); lv.Items.Clear();
+                lv.BeginUpdate(); lv.Items.Clear(); lv.Groups.Clear();
                 string kw = search.Text.Trim();
-                foreach (string[] a in apps)
+                List<string[]> sorted = new List<string[]>(apps);
+                sorted.Sort(delegate(string[] a, string[] b)
                 {
-                    if (kw.Length > 0 && a[0].IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    int c = AppCategoryOrder(AppCategory(a[0], a[2]))
+                        .CompareTo(AppCategoryOrder(AppCategory(b[0], b[2])));
+                    if (c != 0) return c;
+                    return string.Compare(a[0], b[0], true);
+                });
+                Dictionary<string, ListViewGroup> groups = new Dictionary<string, ListViewGroup>();
+                foreach (string[] a in sorted)
+                {
+                    string cat = AppCategory(a[0], a[2]);
+                    if (kw.Length > 0 && a[0].IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0
+                        && cat.IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    ListViewGroup grp;
+                    if (!groups.TryGetValue(cat, out grp))
+                    {
+                        grp = new ListViewGroup(cat);
+                        groups[cat] = grp;
+                        lv.Groups.Add(grp);
+                    }
                     ListViewItem li = new ListViewItem(a[0]);
-                    li.SubItems.Add(a[1]); li.SubItems.Add(a[2]);
+                    li.Group = grp;
+                    li.SubItems.Add(cat); li.SubItems.Add(a[1]); li.SubItems.Add(a[2]);
                     li.Tag = a;
                     lv.Items.Add(li);
                 }
@@ -3374,6 +5996,7 @@ namespace WinTune
                     bool needReboot = false;
                     List<string> failures = new List<string>();
                     List<string> notes = new List<string>();
+                    List<string[]> doneApps = new List<string[]>();
                     try
                     {
                     foreach (string[] a in sel)
@@ -3418,10 +6041,10 @@ namespace WinTune
                                     still = stillRegistered(a);
                                 }
                             }
-                            if (!still && codeOk) ok++;
+                            if (!still && codeOk) { ok++; doneApps.Add(a); }
                             else if (!still && !codeOk)
                             {
-                                ok++;
+                                ok++; doneApps.Add(a);
                                 notes.Add(a[0] + "：退出码 " + exitCode + "，但注册表项已消失，按已卸载计");
                                 Logger.Log("卸载复查 " + a[0] + " 退出码 " + exitCode + " 但注册表项已消失");
                             }
@@ -3492,6 +6115,11 @@ namespace WinTune
                                     EndLongTask();
                                 }
                                 MessageBox.Show(msg, "卸载结果");
+                                if (doneApps.Count > 0) OfferLeftoverCleanup(doneApps);
+                                if (ok > 0)
+                                    AskLogoffOrReboot(null, needReboot
+                                        ? "软件卸载完成，有软件需要重启后完全移除。"
+                                        : "软件卸载完成。注销或重启后完全生效。");
                             });
                         }
                         catch (Exception ex) { Logger.Log("软件卸载回调失败: " + ex.Message); }
@@ -3683,7 +6311,10 @@ namespace WinTune
                     try
                     {
                         if (!Directory.Exists(dir)) continue;
-                        lnks = Directory.GetFiles(dir, "*.lnk", SearchOption.AllDirectories);
+                        List<string> lnkList = new List<string>();
+                        foreach (string fp in EnumerateFilesRecursive(dir, null))
+                            if (fp.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) lnkList.Add(fp);
+                        lnks = lnkList.ToArray();
                     }
                     catch { continue; }
                     foreach (string lnk in lnks)

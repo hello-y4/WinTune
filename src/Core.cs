@@ -9,6 +9,7 @@ using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using Microsoft.Win32;
+using System.Security.AccessControl;
 
 namespace WinTune
 {
@@ -74,7 +75,27 @@ namespace WinTune
             try
             {
                 if (!Directory.Exists(oldDir)) return;
-                foreach (string f in Directory.GetFiles(oldDir, "*", SearchOption.AllDirectories))
+                if ((File.GetAttributes(oldDir) & FileAttributes.ReparsePoint) != 0) return;
+                List<string> migFiles = new List<string>();
+                List<string> migDirs = new List<string>();
+                Stack<string> migStack = new Stack<string>();
+                migStack.Push(oldDir);
+                while (migStack.Count > 0)
+                {
+                    string md = migStack.Pop();
+                    try { migFiles.AddRange(Directory.GetFiles(md)); } catch { }
+                    try
+                    {
+                        foreach (string sub in Directory.GetDirectories(md))
+                        {
+                            try { if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue; }
+                            catch { continue; }
+                            migDirs.Add(sub); migStack.Push(sub);
+                        }
+                    }
+                    catch { }
+                }
+                foreach (string f in migFiles)
                 {
                     try
                     {
@@ -87,8 +108,7 @@ namespace WinTune
                     catch { /* 该文件留在旧目录，不删 */ }
                 }
                 // 自底向上只删空目录；还有冲突/失败文件的目录保留。
-                string[] dirs = Directory.GetDirectories(oldDir, "*",
-                    SearchOption.AllDirectories);
+                string[] dirs = migDirs.ToArray();
                 Array.Sort(dirs, delegate(string a, string b)
                 { return b.Length.CompareTo(a.Length); });
                 foreach (string d in dirs)
@@ -182,7 +202,6 @@ namespace WinTune
         {
             // Prefer the explorer in our own session (multi-user / RDP:
             // the first explorer overall may belong to another desktop).
-            string fallback = "";
             try
             {
                 int mySession = System.Diagnostics.Process.GetCurrentProcess().SessionId;
@@ -198,12 +217,11 @@ namespace WinTune
                         int session = -1;
                         try { session = Convert.ToInt32(mo["SessionId"]); } catch { }
                         if (session == mySession) return sid;
-                        if (fallback.Length == 0) fallback = sid;
                     }
                 }
             }
             catch { }
-            return fallback;
+            return "";
         }
 
         static void DetectMachine(SysInfo s)
@@ -255,6 +273,187 @@ namespace WinTune
             if (hive == "HKCU" && Sys != null && !string.IsNullOrEmpty(Sys.UserSid) && Sys.UserSid != Sys.CurrentSid)
                 return Sys.UserSid + "\\" + path;
             return path;
+        }
+
+        // ---- 强制删除：HKLM 下系统键归 TrustedInstaller 所有，管理员直接删
+        // 会被 ACL 拒绝。先启用 SeTakeOwnershipPrivilege，递归取所有权并
+        // 授予管理员完全控制，再删。删后回读，仍存在抛异常如实报告。 ----
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool OpenProcessToken(IntPtr h, int access, out IntPtr token);
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+        static extern bool LookupPrivilegeValue(string sys, string name, out long luid);
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct TokenPrivileges { public int Count; public long Luid; public int Attr; }
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll,
+            ref TokenPrivileges newState, int len, IntPtr prev, IntPtr retLen);
+
+        static void EnableTakeOwnership()
+        {
+            try
+            {
+                IntPtr token;
+                if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle,
+                        0x0020 | 0x0008, out token)) return;
+                long luid;
+                if (!LookupPrivilegeValue(null, "SeTakeOwnershipPrivilege", out luid)) return;
+                TokenPrivileges tp = new TokenPrivileges();
+                tp.Count = 1; tp.Luid = luid; tp.Attr = 0x00000002; // SE_PRIVILEGE_ENABLED
+                AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+            }
+            catch { }
+        }
+
+        static string OwnTree(RegistryKey baseKey, string path, int depth)
+        {
+            if (depth > 8) return null;
+            string[] subs = null;
+            try
+            {
+                using (RegistryKey k = baseKey.OpenSubKey(path,
+                    RegistryKeyPermissionCheck.ReadWriteSubTree,
+                    RegistryRights.TakeOwnership | RegistryRights.ChangePermissions | RegistryRights.ReadKey))
+                {
+                    if (k == null) return "键不存在";
+                    SecurityIdentifier admins = new SecurityIdentifier("S-1-5-32-544");
+                    RegistrySecurity sec = k.GetAccessControl();
+                    sec.SetOwner(admins);
+                    k.SetAccessControl(sec);
+                    sec = k.GetAccessControl();
+                    sec.AddAccessRule(new RegistryAccessRule(admins, RegistryRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None, AccessControlType.Allow));
+                    k.SetAccessControl(sec);
+                    subs = k.GetSubKeyNames();
+                }
+            }
+            catch (Exception ex) { return ex.GetType().Name + ": " + ex.Message; }
+            if (subs != null)
+                foreach (string s in subs)
+                {
+                    string e = OwnTree(baseKey, path + "\\" + s, depth + 1);
+                    if (e != null) return e;
+                }
+            return null;
+        }
+
+        static string lastDeleteDiag;
+        public static void DeleteSubKeyTreeForce(string hive, string parentPath, string keyName)
+        {
+            lastDeleteDiag = "64bit=" + Environment.Is64BitProcess;
+            bool stillThere = false;
+            try
+            {
+                using (RegistryKey parent = OpenKey(hive, parentPath, true))
+                {
+                    parent.DeleteSubKeyTree(keyName, false);
+                    using (RegistryKey k = parent.OpenSubKey(keyName, false))
+                        stillThere = k != null;
+                }
+                lastDeleteDiag += " firstDeleteStill=" + stillThere;
+                if (!stillThere) return;
+                throw new Exception("first delete no-op");
+            }
+            catch (Exception firstEx)
+            {
+                lastDeleteDiag += " first=" + firstEx.GetType().Name + ": " + firstEx.Message;
+                EnableTakeOwnership();
+                RegistryKey baseKey = BaseKey(hive);
+                string ownErr = OwnTree(baseKey, FullPath(hive, parentPath + "\\" + keyName), 0);
+                string ownParentErr = OwnTree(baseKey, FullPath(hive, parentPath), 8);
+                lastDeleteDiag += " own=" + (ownErr ?? "ok") + " parent=" + (ownParentErr ?? "ok")
+                    + " 64bit=" + Environment.Is64BitProcess;
+                try
+                {
+                    using (RegistryKey parent = OpenKey(hive, parentPath, true))
+                    {
+                        parent.DeleteSubKeyTree(keyName, false);
+                        using (RegistryKey k = parent.OpenSubKey(keyName, false))
+                            if (k != null) throw new Exception("second delete no-op");
+                    }
+                }
+                catch
+                {
+                    // 仍删不掉（TrustedInstaller ACL）：以 SYSTEM 计划任务跑
+                    // PowerShell 脚本取所有权再删（reg.exe 引号嵌套易碎，改脚本文件）
+                    string full = (hive == "HKLM" ? "Registry::HKEY_LOCAL_MACHINE\\"
+                        : "Registry::HKEY_CURRENT_USER\\") + parentPath + "\\" + keyName;
+                    string uid = Guid.NewGuid().ToString("N").Substring(0, 12);
+                    string tn = "WinTuneRegClean-" + uid;
+                    string sp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp", tn + ".ps1");
+                    string script =
+                        "$ErrorActionPreference='Continue'\n"
+                        + "$sid=[System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'\n"
+                        + "$RR=[System.Security.AccessControl.RegistryRights]\n"
+                        + "$rights=$RR::TakeOwnership -bor $RR::ChangePermissions -bor $RR::ReadKey\n"
+                        + "$rule=New-Object System.Security.AccessControl.RegistryAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow')\n"
+                        + "function OwnRec($h,$r,$d){try{$k=$h.OpenSubKey($r,2,$rights);if($null -eq $k){return};$subs=@();"
+                        + "try{$a=$k.GetAccessControl();$a.SetOwner($sid);$k.SetAccessControl($a);"
+                        + "$a=$k.GetAccessControl();$a.AddAccessRule($rule);$k.SetAccessControl($a);"
+                        + "$subs=@($k.GetSubKeyNames())}finally{$k.Close()};"
+                        + "if($d -lt 8){foreach($x in $subs){OwnRec $h ($r+'\\'+$x) ($d+1)}}}catch{}}\n"
+                        + "OwnRec ([Microsoft.Win32.Registry]::" + (hive == "HKLM" ? "LocalMachine" : "CurrentUser")
+                        + ") '" + (parentPath + "\\" + keyName).Replace("'", "''") + "' 0\n"
+                        + "Remove-Item -LiteralPath '" + full.Replace("'", "''") + "' -Recurse -Force -ea SilentlyContinue\n";
+                    string rp = sp + ".result";
+                    script += "try{ if(Test-Path -LiteralPath '" + full.Replace("'", "''")
+                        + "'){ 'still' } else { 'gone' } }catch{ 'err '+$_ } | Set-Content -LiteralPath '"
+                        + rp.Replace("'", "''") + "' -Encoding ASCII\n";
+                    File.WriteAllText(sp, script, Encoding.ASCII);
+                    string outText;
+                    int rc = Runner.Run("sc.exe create " + tn
+                        + " binPath= \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File " + sp + "\""
+                        + " type= own start= demand obj= LocalSystem", out outText, 60);
+                    string diag = "own=" + (ownErr ?? "ok") + " parent=" + (ownParentErr ?? "ok")
+                        + " create rc=" + rc + " " + outText.Trim();
+                    Logger.Log("SYSTEM 任务创建 " + tn + " " + diag);
+                    rc = Runner.Run("sc.exe start " + tn, out outText, 60);
+                    diag += " run rc=" + rc + " " + outText.Trim();
+                    Logger.Log("SYSTEM 任务启动 " + tn + " rc=" + rc + " " + outText.Trim());
+                    for (int i = 0; i < 10; i++)
+                    {
+                        System.Threading.Thread.Sleep(500);
+                        bool gone = false;
+                        using (RegistryKey parent = OpenKey(hive, parentPath, false))
+                        {
+                            if (parent == null) gone = true;
+                            else using (RegistryKey k = parent.OpenSubKey(keyName, false))
+                                gone = k == null;
+                        }
+                        if (gone || File.Exists(rp)) break;
+                    }
+                    string scriptResult = "";
+                    try { if (File.Exists(rp)) scriptResult = File.ReadAllText(rp).Trim(); } catch { }
+                    diag += " script=" + (scriptResult.Length > 0 ? scriptResult : "无结果文件");
+                    Logger.Log("注册表强制删除诊断 " + full + " " + diag);
+                    lastDeleteDiag = diag;
+                    Runner.Run("sc.exe delete " + tn, out outText, 60);
+                    try { File.Delete(sp); File.Delete(rp); } catch { }
+                }
+            }
+            using (RegistryKey parent = OpenKey(hive, parentPath, false))
+            {
+                if (parent != null)
+                    using (RegistryKey k = parent.OpenSubKey(keyName, false))
+                        if (k != null) throw new Exception("删后仍存在 " + (lastDeleteDiag ?? ""));
+            }
+        }
+
+        public static void DeleteValueForce(string hive, string parentPath, string valueName)
+        {
+            try
+            {
+                using (RegistryKey parent = OpenKey(hive, parentPath, true))
+                    parent.DeleteValue(valueName, false);
+            }
+            catch
+            {
+                EnableTakeOwnership();
+                RegistryKey baseKey = BaseKey(hive);
+                OwnTree(baseKey, FullPath(hive, parentPath), 0);
+                using (RegistryKey parent = OpenKey(hive, parentPath, true))
+                    parent.DeleteValue(valueName, false);
+            }
         }
 
         public static RegistryKey OpenKey(string hive, string path, bool writable)
@@ -921,6 +1120,7 @@ namespace WinTune
             // 超时下限加大到 30 分钟，仍超时也不强杀，等它自然结束。
             bool dism = IsDism(command);
             if (dism && timeoutSec < 1800) timeoutSec = 1800;
+            if (dism && timeoutSec > 3600) timeoutSec = 3600; // 上限 1 小时，防无限等待
             try
             {
                 System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
@@ -937,6 +1137,7 @@ namespace WinTune
                     { try { outBytes = ReadAll(proc.StandardOutput.BaseStream); } catch { } });
                     System.Threading.Thread t2 = new System.Threading.Thread((System.Threading.ThreadStart)delegate
                     { try { errBytes = ReadAll(proc.StandardError.BaseStream); } catch { } });
+                    t1.IsBackground = true; t2.IsBackground = true;
                     t1.Start(); t2.Start();
                     if (!proc.WaitForExit(timeoutSec * 1000))
                     {
@@ -944,7 +1145,13 @@ namespace WinTune
                         {
                             Logger.Log("DISM 超过 " + timeoutSec
                                 + " 秒未结束，不强杀，继续等待 [" + command + "]");
-                            proc.WaitForExit(); // 等终态，不杀进程树
+                            if (!proc.WaitForExit(1800 * 1000))
+                            {
+                                t1.Join(2000); t2.Join(2000);
+                                output = "DISM 超时（已等待上限，未强杀，进程可能仍在后台运行）";
+                                Logger.Log("DISM 等待超时上限 [" + command + "]");
+                                return -1;
+                            }
                         }
                         else
                         {
@@ -956,7 +1163,8 @@ namespace WinTune
                         return -1;
                         }
                     }
-                    t1.Join(3000); t2.Join(3000);
+                    if (!t1.Join(3000) || !t2.Join(3000))
+                        Logger.Log("命令输出读取线程未及时结束，使用已读部分 [" + command + "]");
                     output = (Decode(outBytes) + Decode(errBytes)).Trim();
                     int code = proc.ExitCode;
                     // sc start on an already-running service: exit 1056 /
@@ -2360,6 +2568,15 @@ namespace WinTune
                 case "guest_off": return GuestState();
                 case "lockout": return LockoutState();
                 case "bitlocker_decrypt": return BitlockerState();
+                case "boot_autochk_off":
+                    {
+                        string v = Reg.Read(new RegEntry("HKLM",
+                            @"SYSTEM\CurrentControlSet\Control\Session Manager",
+                            "BootExecute", "MULTI_SZ", "", null)) ?? "";
+                        if (v.IndexOf("/k:", StringComparison.OrdinalIgnoreCase) >= 0) return "已优化";
+                        if (v.IndexOf("autocheck autochk *", StringComparison.OrdinalIgnoreCase) >= 0) return "默认";
+                        return "自定义";
+                    }
                 case "restore_point_off": return RestorePointState();
                 case "homegroup_off":
                     return ServicesStartState(new string[] { "HomeGroupListener", "HomeGroupProvider" }, 4);
@@ -2687,8 +2904,8 @@ namespace WinTune
             string counts = Ipv6BindingCounts();
             int on, total;
             if (!ParseIpv6Counts(counts, out on, out total)) return "自定义";
-            if (regOpt && total > 0 && on == 0) return "已优化";
-            if (regDef && total > 0 && on == total) return "默认";
+            if (regOpt && on == 0) return "已优化"; // total=0 无网卡绑定时以注册表为准
+            if (regDef && on == total) return "默认";
             return "自定义";
         }
         static bool ParseIpv6Counts(string counts, out int on, out int total)
@@ -3740,6 +3957,13 @@ namespace WinTune
 
         public static void Apply(TuneItem t, bool restoreToDefault)
         {
+            // 清理组织管理：执行前按当前已优化状态重新生成命令，
+            // 已优化项自己写的策略值自动跳过保留（目录构建期的
+            // 命令只是占位，候选表那时还没就绪）。
+            if (!restoreToDefault && t.Id == "org_clean_policy")
+                t.Command = OrgPolicy.PolicyCleanCommand(true);
+            else if (!restoreToDefault && t.Id == "org_clean_edge_policy")
+                t.Command = OrgPolicy.EdgeCleanCommand(true);
             DismRebootItems.Remove(t.Id);
             CmdSnapshot snap = CaptureSnapshot(t, restoreToDefault);
             if (snap != null) Snapshots[t.Id] = snap;

@@ -140,7 +140,7 @@ namespace WinTune
                 // Default already auto: an entry with Optimized==Default would
                 // always read 已优化 and the start command would never run.
                 // Command-only item; restore re-asserts auto, never stops it.
-                t = I(id, "共享服务", name, desc + "（默认已是自动启动，本项确保自动并立即启动；取消勾选不停止服务。）",
+                t = I(id, "共享服务", name, desc + "（默认已是自动启动，本项确保自动并立即启动；还原时不停止服务。）",
                     RiskLevel.Safe, OsScope.All, EffectKind.Immediate, presets);
                 // 等终态回读 Auto|Running，已运行时不假失败（旧 sc
                 // start 返回 1056 靠吞退出码，pending 时又假成功）。
@@ -149,7 +149,7 @@ namespace WinTune
             }
             else
             {
-                t = I(id, "共享服务", name, desc + "（取消勾选恢复手动启动并停止服务。）",
+                t = I(id, "共享服务", name, desc + "（还原时恢复手动启动并停止服务。）",
                     RiskLevel.Safe, OsScope.All, EffectKind.Immediate, presets,
                     D("HKLM", @"SYSTEM\CurrentControlSet\Services\" + svc, "Start", 2, defStart));
                 // 同上：启动/停止都等终态回读，探针再验 Auto|Running。
@@ -288,7 +288,7 @@ namespace WinTune
                 S("HKCU", DESK + @"\WindowMetrics", "ScrollHeight", "-375", "-255")));
             L.Add(I("ui_hover_time", "桌面/窗口/外观", "鼠标悬停延迟调低", "悬停触发时间 400ms 降到 100ms。", OP, A, LO, "gaming", S("HKCU", MOUSE, "MouseHoverTime", "100", "400")));
             L.Add(I("ui_wallpaper_quality", "桌面/窗口/外观", "壁纸 JPEG 质量设为最高", "设置壁纸时不再压缩到 85% 质量。", OP, A, LO, "", D("HKCU", DESK, "JPEGImportQuality", 100, null)));
-            L.Add(Any(I("ui_cleartype", "桌面/窗口/外观", "启用 ClearType 字体平滑", "开启字体平滑与 ClearType 渲染。系统默认即开启，本项用于修复被改掉的值；取消勾选删除显式值、恢复系统默认。", SF, A, LO, "conservative",
+            L.Add(Any(I("ui_cleartype", "桌面/窗口/外观", "启用 ClearType 字体平滑", "开启字体平滑与 ClearType 渲染。系统默认即开启，本项用于修复被改掉的值；还原时删除显式值、恢复系统默认。", SF, A, LO, "conservative",
                 Abs(S("HKCU", DESK, "FontSmoothing", "2", null)), Abs(D("HKCU", DESK, "FontSmoothingType", 2, null)))));
             // ---------- 鼠标/键盘/输入 ----------
             L.Add(I("mouse_no_accel", "鼠标/键盘/输入", "关闭鼠标加速", "关闭「提高指针精确度」，指针移动与手部 1:1，游戏必备。", OP, A, IM, "gaming",
@@ -308,7 +308,7 @@ namespace WinTune
                 S("HKCU", @"Control Panel\Accessibility\Keyboard Response", "Flags", "122", "126")));
             L.Add(I("kb_no_toggle_hotkey", "鼠标/键盘/输入", "关闭切换键快捷键", "长按 NumLock 不再弹出切换键提示。", OP, A, IM, "gaming",
                 S("HKCU", @"Control Panel\Accessibility\ToggleKeys", "Flags", "58", "62")));
-            L.Add(Irr(I("kb_caps_to_ctrl", "鼠标/键盘/输入", "CapsLock 改为 Ctrl", "键位重映射，重启生效。不可逆/覆盖原值：会覆盖已有的 Scancode Map 自定义映射，取消勾选直接删除映射（原映射只能从应用前备份恢复）。", CA, A, RB, "",
+            L.Add(Irr(I("kb_caps_to_ctrl", "鼠标/键盘/输入", "CapsLock 改为 Ctrl", "键位重映射，重启生效。不可逆/覆盖原值：会覆盖已有的 Scancode Map 自定义映射，还原时直接删除映射（原映射只能从应用前备份恢复）。", CA, A, RB, "",
                 B("HKLM", @"SYSTEM\CurrentControlSet\Control\Keyboard Layout", "Scancode Map",
                   "0000000000000000020000001D003A0000000000", null))));
             L.Add(I("input_printscreen_snip", "鼠标/键盘/输入", "PrintScreen 打开截图工具", "按 PrintScreen 直接区域截图。", OP, A, IM, "", D("HKCU", KB, "PrintScreenKeyForSnippingEnabled", 1, 0)));
@@ -372,7 +372,7 @@ namespace WinTune
             L.Add(I("game_no_dvr", "响应/游戏/电源", "关闭游戏录制后台（Game DVR）", "关闭后台录制，减少游戏帧率损耗。", OP, A, IM, "gaming",
                 D("HKCU", @"System\GameConfigStore", "GameDVR_Enabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0, 1)));
-            L.Add(Any(I("game_mode_on", "响应/游戏/电源", "开启游戏模式", "游戏时系统优先保障游戏资源。系统默认开启，本项用于修复被关闭的值；取消勾选删除显式值、恢复系统默认。", OP, A, IM, "gaming",
+            L.Add(Any(I("game_mode_on", "响应/游戏/电源", "开启游戏模式", "游戏时系统优先保障游戏资源。系统默认开启，本项用于修复被关闭的值；还原时删除显式值、恢复系统默认。", OP, A, IM, "gaming",
                 Abs(D("HKCU", @"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1, null)),
                 Abs(D("HKCU", @"Software\Microsoft\GameBar", "AllowAutoGameMode", 1, null)))));
             L.Add(I("game_no_bar_panel", "响应/游戏/电源", "关闭 Game Bar 启动提示", "游戏启动不再弹 Game Bar 提示面板。", OP, A, IM, "gaming",
@@ -386,7 +386,7 @@ namespace WinTune
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1, 0))));
             L.Add(I("power_no_fast_startup", "响应/游戏/电源", "关闭快速启动", "关机为真关机，避免驱动/双系统/唤醒异常，开机略慢。", OP, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Session Manager\Power", "HiberbootEnabled", 0, 1)));
-            L.Add(Cmd(I("power_no_hibernate", "响应/游戏/电源", "关闭休眠释放磁盘空间", "powercfg 禁用休眠并释放 hiberfil.sys 占用（快速启动同时失效）；取消勾选重新开启。与磁盘优化「关闭休眠释放磁盘空间」为同一设置，二选一，不要重复勾选。", CA, A, IM, ""),
+            L.Add(Cmd(I("power_no_hibernate", "响应/游戏/电源", "关闭休眠释放磁盘空间", "powercfg 禁用休眠并释放 hiberfil.sys 占用（快速启动同时失效）；还原时重新开启。与磁盘优化「关闭休眠释放磁盘空间」为同一设置，二选一，不要重复勾选。", CA, A, IM, ""),
                 "powercfg.exe /hibernate off", "powercfg.exe /hibernate on"));
             L.Add(I("perf_shutdown_fast", "响应/游戏/电源", "关机等待时间缩短", "无响应程序等待从 20 秒降到 5 秒并自动结束。", CA, A, LO, "",
                 S("HKCU", DESK, "WaitToKillAppTimeout", "5000", "20000"),
@@ -402,7 +402,7 @@ namespace WinTune
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "LongPathsEnabled", 1, 0)));
             L.Add(I("fs_no_last_access", "文件系统/应用默认", "关闭 NTFS 最后访问时间更新", "减少磁盘元数据写入，SSD 友好。", CA, A, RB, "",
                 new RegEntry("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableLastAccessUpdate", "DWORD", "2147483651", "2147483650")));
-            L.Add(I("fs_no_8dot3", "文件系统/应用默认", "关闭 8.3 短文件名生成", "减少目录项开销，老软件可能依赖短文件名。与磁盘优化同名项为同一设置，二选一。取消勾选恢复默认 2（按卷决定）。", CA, A, RB, "",
+            L.Add(I("fs_no_8dot3", "文件系统/应用默认", "关闭 8.3 短文件名生成", "减少目录项开销，老软件可能依赖短文件名。与磁盘优化同名项为同一设置，二选一。还原时恢复默认 2（按卷决定）。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisable8dot3NameCreation", 1, 2)));
             L.Add(I("app_photo_viewer", "文件系统/应用默认", "恢复 Windows 照片查看器关联", "jpg/png/bmp/gif 等图片可用经典照片查看器打开。", OP, A, IM, "",
                 S("HKCU", @"Software\Microsoft\Windows Photo Viewer\Capabilities\FileAssociations", ".jpg", "PhotoViewer.FileAssoc.Jpeg", null),
@@ -426,7 +426,7 @@ namespace WinTune
             L.Add(Cmd(Lan(I("lan_fw_discovery", "网络发现", "防火墙放行网络发现", "启用防火墙「网络发现」规则组全部配置文件（含公用网络），资源管理器才能看到局域网电脑。在不可信网络上会暴露发现服务，谨慎。", CA, A, IM, "lanfix")),
                 "netsh.exe advfirewall firewall set rule group=\"@FirewallAPI.dll,-32752\" new enable=Yes",
                 "netsh.exe advfirewall firewall set rule group=\"@FirewallAPI.dll,-32752\" new enable=No"));
-            L.Add(Cmd(Lan(I("lan_fw_sharing", "网络发现", "防火墙放行文件和打印机共享", "启用防火墙「文件和打印机共享」规则组全部配置文件（含公用网络，SMB 445 等端口）。在不可信网络上会暴露共享端口，谨慎。", CA, A, IM, "lanfix")),
+            L.Add(Cmd(Lan(I("lan_fw_sharing", "网络发现", "防火墙放行文件和打印机共享（0x80070035/0x00000002）", "找不到网络路径报 0x80070035/0x00000002 时先查这里。启用防火墙「文件和打印机共享」规则组全部配置文件（含公用网络，SMB 445 等端口）。在不可信网络上会暴露共享端口，谨慎。", CA, A, IM, "lanfix")),
                 "netsh.exe advfirewall firewall set rule group=\"@FirewallAPI.dll,-28502\" new enable=Yes",
                 "netsh.exe advfirewall firewall set rule group=\"@FirewallAPI.dll,-28502\" new enable=No"));
             L.Add(Svc("lan_svc_fdrespub", "Function Discovery 资源发布服务", "发布本机到局域网，其它电脑才能发现这台机器。", "FDResPub", 3));
@@ -441,7 +441,7 @@ namespace WinTune
             L.Add(Svc("lan_svc_spooler", "Print Spooler 打印服务", "共享打印机必需服务。不在一键修复预设内，需共享打印机时手动勾选。", "Spooler", 2, ""));
             // No registry entry: SMB2 default is already enabled, an
             // Optimized==Default entry would never let the command run.
-            L.Add(Cmd(Lan(I("lan_smb2", "SMB 协议", "启用 SMB2 协议", "确保 SMB2/3 开启（现代共享协议）。系统默认开启，本项用于修复被关闭的值；取消勾选不关闭 SMB2。", SF, A, RB, "lanfix")),
+            L.Add(Cmd(Lan(I("lan_smb2", "SMB 协议", "启用 SMB2 协议", "确保 SMB2/3 开启（现代共享协议）。系统默认开启，本项用于修复被关闭的值；还原时不关闭 SMB2。", SF, A, RB, "lanfix")),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force\"",
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force\""));
             L.Add(CmdT(Lan(I("lan_smb1", "SMB 协议", "启用 SMB1 协议（老 NAS/老打印机）", "SMB1 已过时且有安全风险，仅老设备连不上时开启，需重启。", CA, A, RB, "")),
@@ -455,7 +455,7 @@ namespace WinTune
             // AllowInsecureGuestAuth alone still cannot connect. Apply
             // therefore also clears RequireSecuritySignature (explicit
             // 0); restore deletes it back to the system default.
-            L.Add(Probe(Lan(I("lan_guest_auth", "访问权限", "允许不安全来宾登录（无密码 NAS）", "访问无密码的 NAS/共享时报「不允许来宾访问」用这个。Win11 24H2 起专业版默认阻止来宾登录、且默认要求 SMB 客户端签名（来宾不支持签名），本项同时允许来宾登录并关闭 SMB 签名要求，取消勾选恢复默认。降低安全性。", CA, A, IM, "",
+            L.Add(Probe(Lan(I("lan_guest_auth", "访问权限", "允许不安全来宾登录（无密码 NAS）", "访问无密码的 NAS/共享时报「不允许来宾访问」用这个。Win11 24H2 起专业版默认阻止来宾登录、且默认要求 SMB 客户端签名（来宾不支持签名），本项同时允许来宾登录并关闭 SMB 签名要求，还原时恢复默认。降低安全性。", CA, A, IM, "",
                 D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth", 1, 0),
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1, 0),
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature", 0, null))), "lan_guest_auth"));
@@ -463,7 +463,7 @@ namespace WinTune
             // RestrictAnonymousSAM=1, EveryoneIncludesAnonymous=0.
             // Secpol/other tools often set only SAM=0 / Everyone=1 and
             // leave RestrictAnonymous absent; probe uses effective values.
-            L.Add(Probe(Lan(I("lan_anonymous", "访问权限", "允许匿名访问共享", "放宽匿名枚举与访问，解决无账户共享访问被拒。降低安全性。", CA, A, RB, "",
+            L.Add(Probe(Lan(I("lan_anonymous", "访问权限", "允许匿名访问共享（0x00000005/0x00000006）", "拒绝访问报 0x00000005/0x00000006 时用。放宽匿名枚举与访问，解决无账户共享访问被拒。降低安全性。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymous", 0, 1),
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "restrictanonymoussam", 0, 1),
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "everyoneincludesanonymous", 1, 0))), "lan_anonymous"));
@@ -474,15 +474,23 @@ namespace WinTune
             // that as optimized when LimitBlankPasswordUse is absent.
             L.Add(Probe(Lan(I("lan_blank_password", "访问权限", "允许空密码账户网络登录", "本机账户没设密码时，局域网也能登录访问。降低安全性。", CA, A, IM, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse", 0, 1))), "lan_blank_password"));
-            L.Add(Lan(I("lan_admin_shares", "访问权限", "启用管理共享 C$ / ADMIN$", "恢复默认管理共享，管理员可远程访问各盘。系统默认（值不存在）即启用，本项用于修复被设为 0 的值；取消勾选删除显式值、恢复系统默认。", OP, A, RB, "",
+            L.Add(Lan(I("lan_admin_shares", "访问权限", "启用管理共享 C$ / ADMIN$", "恢复默认管理共享，管理员可远程访问各盘。系统默认（值不存在）即启用，本项用于修复被设为 0 的值；还原时删除显式值、恢复系统默认。", OP, A, RB, "",
                 Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "AutoShareWks", 1, null)),
                 Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "AutoShareServer", 1, null)))));
             L.Add(Lan(I("lan_irp_stack", "常见错误修复", "修复 IRPStackSize（共享内存不足错误）", "访问共享报「服务器存储空间不足」时把 IRPStackSize 设为 30。", OP, A, RB, "lanfix",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "IRPStackSize", 30, null))));
-            L.Add(Lan(I("lan_printer_pointprint", "打印机共享", "修复共享打印机驱动安装被拦", "非管理员也能安装共享打印机驱动（Point and Print 限制放宽，降安全）。不在一键修复预设内，需手动勾选。", CA, A, IM, "",
-                D("HKLM", @"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "RestrictDriverInstallationToAdministrators", 0, 1))));
-            L.Add(Lan(I("lan_printer_11b", "打印机共享", "修复打印机 0x0000011b 错误", "关闭打印 RPC 隐私认证（降安全），解决共享打印机连接报错 0x0000011b。不在一键修复预设内，需手动勾选。", CA, A, RB, "",
+            L.Add(Lan(I("lan_printer_pointprint", "打印机共享", "修复共享打印机驱动安装被拦（0x0000007c/0x0000001f）", "驱动问题报 0x0000007c/0x0000001f 时用。非管理员也能安装共享打印机驱动（Point and Print 限制放宽，降安全）。不在一键修复预设内，需手动勾选。", CA, A, IM, "",
+                D("HKLM", @"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "RestrictDriverInstallationToAdministrators", 0, 1),
+                D("HKLM", @"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "NoWarningNoElevationOnInstall", 1, null),
+                D("HKLM", @"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "UpdatePromptSettings", 2, null))));
+            L.Add(Lan(I("lan_printer_11b", "打印机共享", "修复打印机 0x0000011b 错误", "安全更新/RPC 策略后跨电脑连接失败。关闭打印 RPC 隐私认证（降安全），解决共享打印机连接报错 0x0000011b。不在一键修复预设内，需手动勾选。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0, 1))));
+            L.Add(Lan(I("lan_printer_709", "打印机共享", "修复打印机 0x00000709 错误", "连接共享打印机报 0x00000709（打印机名无效/无法设默认）时，改回命名管道 RPC 协议。降安全，不在一键修复预设内，需手动勾选。", CA, A, RB, "",
+                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Print", "RpcUseNamedPipeProtocol", 1, null))));
+            L.Add(Cmd(Lan(I("lan_printer_spool_clear", "打印机共享", "重启打印服务并清空打印队列（0x0000007a/0x000003e3）", "队列/端口通信异常报 0x0000007a/0x000003e3、打印卡住/队列删不掉时：停 Print Spooler、清空 spool 队列文件、再启动服务。未打印的任务会被删除。", OP, A, IM, "")),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Stop-Service -Name Spooler -Force; Remove-Item -Path (Join-Path $env:SystemRoot 'System32\\spool\\PRINTERS\\*') -Force -ErrorAction SilentlyContinue; Start-Service -Name Spooler; (Get-Service -Name Spooler).WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); Write-Output 'Print Spooler 已重启，打印队列已清空'\"", null));
+            L.Add(Cmd(Lan(I("lan_guest_account", "访问权限", "启用 Guest 来宾账户（0x00000005/0x00000006）", "共享主机拒绝访问、Guest 被禁用时启用本机 Guest 账户。降低安全性，不在一键修复预设内，需手动勾选；还原时禁用 Guest。", CA, A, IM, "")),
+                "net.exe user guest /active:yes", "net.exe user guest /active:no"));
             L.Add(Cmd(Lan(I("lan_restart_services", "常见错误修复", "重启共享相关服务", "重启 Server/Workstation/发现类服务，刷新共享状态。", OP, A, IM, "")),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); foreach($n in @('LanmanServer','LanmanWorkstation','FDResPub','fdPHost')){ try{ $s=Get-Service -Name $n -ErrorAction Stop; if($s.Status -eq 'Running'){ Restart-Service -Name $n -Force -ErrorAction Stop } else { Start-Service -Name $n -ErrorAction Stop }; $s.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $s.Refresh(); Write-Output ($n+' 状态='+$s.Status); if($s.Status -ne 'Running'){ $fail+=($n+' 回读未运行') } }catch{ $fail+=($n+': '+$_.Exception.Message) } }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
             L.Add(Cmd(Lan(I("lan_clear_credentials", "常见错误修复", "清除已保存的网络凭据", "删除全部已保存的网络凭据（共享、远程桌面、映射盘等所有目标，不可逆），解决密码改了还用旧密码连不上。执行后所有已保存登录都要重新输入密码。", CA, A, IM, "")),
@@ -554,6 +562,7 @@ namespace WinTune
                     && probes.TryGetValue(t.Id, out probe))
                     t.StateProbe = probe;
             }
+            OrgPolicy.RegisterCatalog(L);
             return L;
 
         }
