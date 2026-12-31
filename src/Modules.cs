@@ -112,6 +112,35 @@ namespace WinTune
                 + "if($fail.Count -gt 0){ Write-Output ('NetBIOS 设置失败: '+($fail -join '; ')); exit 1 }; exit 0\"";
         }
 
+
+        // 长路径文件枚举/删除（PS 版）：更新下载缓存等深层目录
+        // >260 时 Get-ChildItem/Remove-Item 逐个失败且
+        // SilentlyContinue 吞掉残留计数。改 [IO.Directory] +
+        // \\?\ 前缀逐目录枚举（不跟随 junction），[IO.File]
+        // 长路径删除；枚举错误计数到 $global:enumErr 并留首例，
+        // 调用方聚合报告，不逐文件刷日志。
+        static string PsLongHelper()
+        {
+            return "$global:enumErr=0; $global:enumFirst=''; "
+                + "function StripLong($f){ if($f.StartsWith('\\\\?\\')){ return $f.Substring(4) }; return $f }; "
+                + "function LongFiles($p){ $files=New-Object Collections.ArrayList; $filter='*'; $root=$p; "
+                + "if($p -match '^(.*)\\\\([^\\\\]*\\*[^\\\\]*)$'){ $root=$Matches[1]; $filter=$Matches[2] }; "
+                + "if(-not [IO.Directory]::Exists('\\\\?\\'+$root)){ "
+                + "if([IO.File]::Exists('\\\\?\\'+$p)){ return @($p) }; return @() }; "
+                + "$stack=New-Object Collections.Stack; $stack.Push($root); "
+                + "while($stack.Count -gt 0){ $d=[string]$stack.Pop(); "
+                + "try{ foreach($f in [IO.Directory]::GetFiles('\\\\?\\'+$d,$filter)){ [void]$files.Add((StripLong $f)) } } "
+                + "catch{ $global:enumErr++; if(-not $global:enumFirst){ $global:enumFirst=$_.Exception.Message } }; "
+                + "try{ foreach($sub in [IO.Directory]::GetDirectories('\\\\?\\'+$d)){ "
+                + "$a=[IO.File]::GetAttributes($sub); "
+                + "if(($a -band [IO.FileAttributes]::ReparsePoint) -eq 0){ $stack.Push((StripLong $sub)) } } } "
+                + "catch{ $global:enumErr++; if(-not $global:enumFirst){ $global:enumFirst=$_.Exception.Message } } }; "
+                + "return $files.ToArray() }; "
+                + "function LongDel($f){ try{ [IO.File]::SetAttributes('\\\\?\\'+$f,[IO.FileAttributes]::Normal) }catch{}; "
+                + "[IO.File]::Delete('\\\\?\\'+$f); "
+                + "if([IO.File]::Exists('\\\\?\\'+$f)){ throw '删除后仍存在' } }; ";
+        }
+
         // 服务链（停服务→清文件/改目录→恢复服务）：先快照命名服务
         // 及正在运行的依赖服务（启动类型含延迟自动 + 运行状态），
         // 停时先停依赖、恢复时按原状态恢复（原停止的保持停止、原
@@ -153,13 +182,16 @@ namespace WinTune
                 + "catch{ $fail+=('停 '+$n+': '+$_.Exception.Message) } } }; "
                 + "if($fail.Count -eq $failBefore){ ";
             if (deletePaths != null)
-                ps += "foreach($p in " + deletePaths + "){ "
-                    + "$before=@(Get-ChildItem $p -Recurse -Force -File -ErrorAction SilentlyContinue); "
-                    + "foreach($f in $before){ try{ Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop } "
-                    + "catch{ if($fail.Count -lt 20){ $fail+=('删 '+$f.FullName+': '+$_.Exception.Message) } } }; "
-                    + "$after=@(Get-ChildItem $p -Recurse -Force -File -ErrorAction SilentlyContinue); "
+                ps += PsLongHelper()
+                    + "foreach($p in " + deletePaths + "){ "
+                    + "$before=@(LongFiles $p); $delFail=0; $delFirst=''; "
+                    + "foreach($f in $before){ try{ LongDel $f } "
+                    + "catch{ $delFail++; if(-not $delFirst){ $delFirst=($f+': '+$_.Exception.Message) } } }; "
+                    + "$after=@(LongFiles $p); "
                     + "Write-Output ($p+' 清理前 '+$before.Count+' 个文件，残留 '+$after.Count+' 个'); "
-                    + "if($after.Count -gt 0){ $fail+=($p+' 残留 '+$after.Count+' 个文件（可能被占用）') } }; ";
+                    + "if($delFail -gt 0){ $fail+=($p+' 删除失败 '+$delFail+' 个，例：'+$delFirst) }; "
+                    + "if($after.Count -gt 0){ $fail+=($p+' 残留 '+$after.Count+' 个文件（可能被占用）') } }; "
+                    + "if($enumErr -gt 0){ $fail+=('枚举无法读取 '+$enumErr+' 处，例：'+$enumFirst) }; ";
             if (renameCode != null) ps += renameCode + " ";
             ps += "} else { Write-Output '服务未全部停下，跳过删除/重命名，直接恢复快照' }; "
                 + "$restoreOrder=@(); foreach($n in @(" + QuoteList(startServices) + ")){ if($restoreOrder -notcontains $n){ $restoreOrder+=$n } }; "
@@ -182,22 +214,24 @@ namespace WinTune
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
         }
 
-        // 文件清理：逐文件删除收集失败（清单封顶 20 条），删后残留
+        // 文件清理：长路径逐文件删除，失败聚合计数+首例，删后残留
         // 回读，仍有残留文件即 exit 1。旧版 del >nul 2>&1 & exit /b 0
         // 恒成功，一个没删掉也报清理完成。targets 为 PS 数组字面量，
         // 元素是路径/通配表达式（如 @($env:TEMP+'\*')）。
         static string CleanCmd(string targets)
         {
-            string ps = "$fail=@(); $failCount=0; $deleted=0; "
+            string ps = "$fail=@(); $failCount=0; $deleted=0; " + PsLongHelper()
                 + "foreach($p in " + targets + "){ "
-                + "$before=@(Get-ChildItem $p -Recurse -Force -File -ErrorAction SilentlyContinue); "
-                + "foreach($f in $before){ try{ Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $deleted++ } "
-                + "catch{ $failCount++; if($fail.Count -lt 20){ $fail+=($f.FullName+': '+$_.Exception.Message) } } }; "
-                + "$after=@(Get-ChildItem $p -Recurse -Force -File -ErrorAction SilentlyContinue); "
+                + "$before=@(LongFiles $p); $delFail=0; $delFirst=''; "
+                + "foreach($f in $before){ try{ LongDel $f; $deleted++ } "
+                + "catch{ $delFail++; if(-not $delFirst){ $delFirst=($f+': '+$_.Exception.Message) } } }; "
+                + "$after=@(LongFiles $p); "
                 + "Write-Output ($p+' 清理前 '+$before.Count+' 个文件，残留 '+$after.Count+' 个'); "
+                + "if($delFail -gt 0){ $failCount+=$delFail; $fail+=($p+' 删除失败 '+$delFail+' 个，例：'+$delFirst) }; "
                 + "if($after.Count -gt 0){ $failCount++; $fail+=($p+' 残留 '+$after.Count+' 个文件（可能被占用，请关闭相关程序后重试）') } }; "
+                + "if($enumErr -gt 0){ $failCount+=$enumErr; $fail+=('枚举无法读取 '+$enumErr+' 处，例：'+$enumFirst) }; "
                 + "Write-Output ('共删除 '+$deleted+' 个文件'); "
-                + "if($failCount -gt 0){ Write-Output ('清理未完全成功，失败/残留 '+$failCount+' 处:'); "
+                + "if($failCount -gt 0){ Write-Output ('清理未完全成功，失败/残留 '+$failCount+' 处（聚合，例见下）:'); "
                 + "$fail | ForEach-Object { Write-Output $_ }; exit 1 }; exit 0";
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"";
         }
@@ -422,7 +456,7 @@ namespace WinTune
             L.Add(SvcOpt("svc_remoteaccess", "远程相关", "禁用路由和远程访问服务", "不用 VPN 服务器/路由功能可禁用。", "RemoteAccess", 4, 3, OP, "privacy"));
             L.Add(SvcOpt("svc_printnotify", "打印相关", "禁用打印机通知服务", "不用打印机可禁用，打印相关弹窗消失。", "PrintNotify", 4, 3, OP, ""));
             L.Add(SvcOpt("svc_spooler_off", "打印相关", "禁用打印后台处理服务", "完全不用打印机/虚拟打印机时禁用，省资源。需要打印时勿关。", "Spooler", 4, 2, CA, ""));
-            L.Add(SvcOpt("svc_wsearch_manual", "性能相关", "Windows Search 改为手动", "文件索引改为按需启动，减少后台磁盘占用，搜索变慢；搜索页索引状态可能显示未运行。与磁盘优化「关闭磁盘索引服务」（禁用）互斥，二选一。", "WSearch", 3, 2, OP, "gaming"));
+            L.Add(SvcOpt("svc_wsearch_manual", "性能相关", "Windows Search 改为手动", "文件索引改为按需启动，减少后台磁盘占用，搜索变慢；隐私和安全性>搜索页索引状态显示未运行、可能显示组织管理提示（组织清理不会恢复服务，还原此项恢复自动后消失）。与磁盘优化「关闭磁盘索引服务」（禁用）互斥，二选一。", "WSearch", 3, 2, OP, "gaming"));
             L.Add(SvcOpt("svc_bits_manual", "更新相关", "立即停止 BITS 后台传输", "更新下载按需启动，减少后台占用。", "BITS", 3, 3, OP, ""));
             L.Add(SvcOpt("svc_dosvc_manual", "更新相关", "传递优化服务改为手动", "减少更新分发占用的带宽与后台活动。", "DoSvc", 3, 2, OP, "gaming"));
             L.Add(SvcOpt("svc_wuauserv_manual", "更新相关", "立即停止 Windows Update 服务", "更新不再自动后台运行，需手动检查更新。注意及时打补丁。", "wuauserv", 3, 3, CA, ""));
@@ -659,8 +693,21 @@ namespace WinTune
                 CleanCmd("@($env:TEMP+'\\*')"), null, 600));
             L.Add(CmdT(I(CLN, "cln_win_temp", "临时文件", "清理 Windows 临时文件", "删除 C:\\Windows\\Temp 下临时文件。占用中的会残留并报告失败。", SF, A, IM, "conservative"),
                 CleanCmd("@($env:SystemRoot+'\\Temp\\*')"), null, 600));
-            L.Add(Cmd(I(CLN, "cln_recycle", "回收站", "清空回收站", "永久删除回收站全部内容，不可恢复。", CA, A, IM, ""),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); try{ Clear-RecycleBin -Force -ErrorAction Stop }catch{ if($_.Exception.Message -notmatch 'empty|为空'){ $fail+=('清空回收站失败: '+$_.Exception.Message) } }; try{ $left=@(Get-ChildItem ($env:SystemDrive+'\\$Recycle.Bin') -Recurse -Force -File -ErrorAction Stop).Count }catch{ $left=-1; $fail+=('回收站残留回读失败: '+$_.Exception.Message) }; Write-Output ('回收站残留文件 '+$left+' 个'); if($left -gt 0){ $fail+=('回收站残留 '+$left+' 个文件') }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
+            // Clear-RecycleBin 失败（如 HRESULT 0x8000FFFF）或仍残留时
+            // 兜底逐文件删各固定盘 $Recycle.Bin 内容（保留 desktop.ini），
+            // 删后回读残留如实报，不再只报接口失败就停。
+            L.Add(Cmd(I(CLN, "cln_recycle", "回收站", "清空回收站", "永久删除回收站全部内容，不可恢复。系统接口失败时自动兜底逐文件删除并回读残留。", CA, A, IM, ""),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + PsLongHelper()
+                + "$fail=@(); $apiErr=''; try{ Clear-RecycleBin -Force -ErrorAction Stop }catch{ if($_.Exception.Message -notmatch 'empty|为空'){ $apiErr=$_.Exception.Message } }; "
+                + "$roots=@(); foreach($d in [IO.DriveInfo]::GetDrives()){ try{ if($d.IsReady -and $d.DriveType -eq 'Fixed'){ $r=$d.RootDirectory.FullName+'$Recycle.Bin'; if([IO.Directory]::Exists('\\\\?\\'+$r)){ $roots+=$r } } }catch{} }; "
+                + "function RecycleLeft(){ $n=0; foreach($r in $roots){ foreach($f in @(LongFiles ($r+'\\*'))){ if([IO.Path]::GetFileName($f) -ne 'desktop.ini'){ $n++ } } }; return $n }; "
+                + "$left=RecycleLeft; $fbDel=0; $fbFail=0; $fbFirst=''; "
+                + "if($apiErr -or $left -gt 0){ foreach($r in $roots){ foreach($f in @(LongFiles ($r+'\\*'))){ if([IO.Path]::GetFileName($f) -eq 'desktop.ini'){ continue }; try{ LongDel $f; $fbDel++ }catch{ $fbFail++; if(-not $fbFirst){ $fbFirst=($f+': '+$_.Exception.Message) } } } }; "
+                + "Write-Output ('回收站接口'+$(if($apiErr){'失败: '+$apiErr}else{'后仍残留'})+'，已兜底逐文件删除 '+$fbDel+' 个，失败 '+$fbFail+' 个'+$(if($fbFirst){'，例：'+$fbFirst}else{''})); $global:enumErr=0; $global:enumFirst=''; $left=RecycleLeft }; "
+                + "Write-Output ('回收站残留文件 '+$left+' 个'); "
+                + "if($left -gt 0){ $fail+=('回收站残留 '+$left+' 个文件') }; "
+                + "if($enumErr -gt 0){ $fail+=('回收站枚举无法读取 '+$enumErr+' 处，例：'+$enumFirst) }; "
+                + "if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
             L.Add(Cmd(I(CLN, "cln_thumb_cache", "缓存", "清理缩略图缓存", "删除资源管理器缩略图缓存，之后自动重建。占用中残留会报告失败。", SF, A, EX, "conservative"),
                 CleanCmd("@($env:LocalAppData+'\\Microsoft\\Windows\\Explorer\\thumbcache_*.db')"), null));
             L.Add(Cmd(I(CLN, "cln_icon_cache", "缓存", "清理图标缓存", "删除图标缓存，解决图标白板/错乱，之后自动重建。占用中残留会报告失败。", SF, A, EX, ""),
@@ -784,7 +831,7 @@ namespace WinTune
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig")));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
             // 顺序为策略键（含本地组策略文件）-> Edge -> MDM，完成后注销/重启生效。
-            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略组织", "删除 Policies 策略键（Microsoft 与其它厂商，含 WOW6432Node）与本地组策略文件（Registry.pol 等），解除组织管理；已优化项自己写的策略值自动跳过保留。受影响页：任务栏/开始菜单、搜索、应用（高级应用设置）、传递优化、查找我的设备、设备安装、Windows 更新、个性化、隐私等。不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略组织", "删除 Policies 策略键（Microsoft 与其它厂商，含 WOW6432Node 与 CurrentVersion\\Policies 镜像）与本地组策略文件（Registry.pol 等），解除组织管理；已优化项自己写的策略值自动跳过保留。管理员删不掉的残留（如 Printers\\DriverRanking）自动攒批用 SYSTEM 计划任务兜底删除并回读验证，空骨架键算成功。受影响页：任务栏/开始菜单、搜索、应用（高级应用设置）、传递优化、查找我的设备、设备安装、Windows 更新、个性化、隐私等。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.PolicyCleanCommand(), null, 600));
             L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理Edge组织", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理；已优化项自己写的策略值自动跳过保留。受影响页：Edge 设置页组织提示。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.EdgeCleanCommand(), null, 300));
@@ -861,7 +908,7 @@ namespace WinTune
             // 同 Catalog 搜索关闭联网结果：搜索要点/搜索历史等旧策略
             // 残留（EnableDynamicContentInWSB/DisableSearchHistory 等）
             // 存在就触发搜索权限页组织管理提示，须全删，普通键保持关闭。
-            L.Add(I(SYS, "sys_no_search_ad", "搜索", "关闭搜索框广告", "关闭搜索框建议与 Bing 联网结果、搜索要点与搜索历史，Win10/Win11 通用。还原时恢复默认。写普通配置键并删除旧策略残留，搜索权限页不再提示组织管理。", SF, A, EX, "conservative",
+            L.Add(I(SYS, "sys_no_search_ad", "搜索", "关闭搜索框广告", "关闭搜索框建议与 Bing 联网结果、搜索要点、搜索历史与云内容搜索，Win10/Win11 通用。还原时恢复默认。写普通配置键并删除旧策略残留；本地策略清完搜索页仍提示组织管理，多为微软账户云端/家庭管理，见组织清理页检测残留的搜索页专项。", SF, A, EX, "conservative",
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchHistory"),
@@ -880,7 +927,16 @@ namespace WinTune
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowSearchToUseLocation"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortanaAboveLock"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortanaAboveLock"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchPrivacy"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchPrivacy"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWebOverMeteredConnections"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWebOverMeteredConnections"),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsMSACloudSearchEnabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsAADCloudSearchEnabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsWebSuggestionsEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1)));
             L.Add(Probe(Cmd(I(SYS, "sys_no_search_index", "磁盘", "禁用索引服务", "禁用 Windows Search 索引服务并立即停止，减少后台磁盘占用；文件搜索变慢，隐私和安全性>搜索页索引状态显示未运行、可能显示组织管理提示（组织清理不会恢复服务）。还原时恢复自动并启动，提示随之消失。与磁盘优化「关闭磁盘索引服务」为同一设置，二选一。", OP, A, IM, ""),

@@ -74,6 +74,14 @@ namespace WinTune
             if (string.IsNullOrEmpty(sid) || sid == Reg.Sys.CurrentSid) return "";
             return sid;
         }
+        // 桌面用户实际 SID（与当前账户相同时也返回）：SYSTEM 计划
+        // 任务里 HKCU 是 SYSTEM 的 profile，兜底删 HKCU 残留必须
+        // 拼 HKEY_USERS\<SID>，不能用 DesktopSid 的空串口径。
+        static string ActualDesktopSid()
+        {
+            if (Reg.Sys == null || string.IsNullOrEmpty(Reg.Sys.UserSid)) return "";
+            return Reg.Sys.UserSid;
+        }
 
         static void AddPsPaths(List<string> dst, string[] relRoots, bool bothHives)
         {
@@ -273,6 +281,13 @@ namespace WinTune
             string pre =
                 "$ErrorActionPreference='Continue';$fails=@();" + keepLoad
                 + @"function Fail($m){$global:fails+=$m};"
+                // 删不掉的残留值/键攒批（Stub），结尾只起一次 SYSTEM
+                // 计划任务批量兜底（参考注册表清理 SYSTEM 批）：如
+                // Printers\DriverRanking 归 spooler/SYSTEM，管理员
+                // 取所有权+reg delete 仍 Access denied，只有 SYSTEM
+                // 本人删得掉。受保护值/$cvkeep 不进 Stub（DelVal 先跳过）。
+                + @"$global:stub=@();$global:dsid='" + ActualDesktopSid() + @"';"
+                + @"function Stub($t,$k,$n){$global:stub+=($t+[char]9+$k+[char]9+$n)};"
                 // 取所有权+授予管理员完全控制（PolicyManager/Enrollments 等键归
                 // SYSTEM 所有，管理员直接删会被 ACL 拒绝）。递归有预算上限，
                 // 大树（如 PolicyManager 2 万值）靠 MDM 的 SYSTEM 任务兜底。
@@ -297,13 +312,16 @@ namespace WinTune
                 + @"function HasKeep($k){$p=$k.ToLower();foreach($x in $keep.Keys){"
                 + @"if($x.StartsWith($p+'|') -or $x.StartsWith($p+'\')){return $true}};return $false};"
                 + @"function CleanKey($k){try{$i=gi $k -ea Stop}"
-                + @"catch{Fail('读失败未删 '+$k+':'+$_);return};"
+                + @"catch{if(-not(HasKeep $k)){Stub 'K' $k ''};Fail('读失败未删 '+$k+':'+$_);return};"
                 + @"foreach($s in @($i.GetSubKeyNames())){CleanKey ($k+'\'+$s)};"
                 + @"foreach($v in @($i.GetValueNames())){DelVal $k $v};"
                 + @"try{$i=gi $k -ea Stop;"
                 + @"if($i.GetValueNames().Count -eq 0 -and $i.GetSubKeyNames().Count -eq 0){"
                 + @"try{ri $k -Force -ea Stop}catch{OwnKey $k;ri $k -Force -ea Stop}}}"
-                + @"catch{if(Test-Path $k -ea 0){Fail($k+':空键删除失败 '+$_)}}};"
+                // 空骨架删不掉算成功（系统重建的骨架键无策略值，
+                // 不触发组织提示），不记失败、不重复计数；非空才
+                // 记失败并进 SYSTEM 兜底批。
+                + @"catch{if((Test-Path $k -ea 0) -and -not(KeyEmpty $k)){Stub 'K' $k '';Fail($k+':空键删除失败 '+$_)}}};"
                 // DelKey: ri 删不掉（如 Printers 键报 subkey does not exist）
                 // 时 OwnKey 后再 ri、最后 reg.exe delete 兜底；删后键被系统
                 // 重建成空骨架（无值无子键，如 spooler 重建 Printers）算成功；
@@ -317,7 +335,7 @@ namespace WinTune
                 + @"foreach($s in @($i.GetSubKeyNames())){if(-not(KeyEmpty ($k+'\'+$s))){return $false}};"
                 + @"return $true}catch{return $false}};"
                 + @"function DelKey($k){try{$e=Test-Path $k -ea Stop}"
-                + @"catch{Fail('读失败未删 '+$k+':'+$_);return};"
+                + @"catch{if(-not(HasKeep $k)){Stub 'K' $k ''};Fail('读失败未删 '+$k+':'+$_);return};"
                 + @"if(-not $e){return};"
                 + @"if(HasKeep $k){CleanKey $k;return};"
                 + @"$err='';try{ri $k -Recurse -Force -ea Stop}catch{$err=''+$_;"
@@ -331,8 +349,8 @@ namespace WinTune
                 + @"if(-not(Test-Path $k -ea 0) -or (KeyEmpty $k)){"
                 + @"if($global:fails.Count -gt $fb){if($fb -eq 0){$global:fails=@()}"
                 + @"else{$global:fails=@($global:fails[0..($fb-1)])}};return};"
-                + @"Fail($k+':删后仍存在 '+$err)}}"
-                + @"catch{Fail($k+':删后回读失败 '+$_)}};"
+                + @"Stub 'K' $k '';Fail($k+':删后仍存在 '+$err)}}"
+                + @"catch{Stub 'K' $k '';Fail($k+':删后回读失败 '+$_)}};"
                 // DelVal 直接删值，不备份。受保护值与 CurrentVersion\\Policies
                 // 普通系统值（$cvkeep，UAC 等）跳过。rp 被 ACL 拒绝时（如
                 // Printers\\DriverRanking 归 spooler/SYSTEM，普通删除一直
@@ -348,10 +366,81 @@ namespace WinTune
                 + @"try{rp $k -Name $n -Force -ea Stop}catch{"
                 + @"if($n -eq ''){& reg.exe delete (RegPath $k) /ve /f 2>&1|Out-Null}"
                 + @"else{& reg.exe delete (RegPath $k) /v $n /f 2>&1|Out-Null}}};"
-                + @"if((Names $k) -contains $n){Fail($k+'\'+$n+':删后仍存在')}}"
-                + @"catch{Fail($k+'\'+$n+':'+$_)}};";
-            string post =
-                "if($fails.Count){Write-Output ('清理失败 '+$fails.Count+' 项:');"
+                + @"if((Names $k) -contains $n){Stub 'V' $k $n;Fail($k+'\'+$n+':删后仍存在')}}"
+                + @"catch{Stub 'V' $k $n;Fail($k+'\'+$n+':'+$_)}};";
+            // 结尾 SYSTEM 计划任务兜底：Stub 攒批的残留值/键先去重
+            // 并回读过滤（已消失/空骨架算成功，清对应失败不重复
+            // 计数），仍残留的写子脚本+清单，注册 SYSTEM 计划任务
+            // 批量删（Register-ScheduledTask 失败再 schtasks 兜底），
+            // 等结果文件（上限 90 秒），注销任务删临时文件，最后
+            // 逐项回读验证：值消失/键消失或空骨架才清失败记录，
+            // 仍残留如实保留失败。HKCU 残留转桌面用户 SID 路径。
+            string sysFallback =
+                @"function PruneFail($t,$k,$n){$prefix=if($t -eq 'V'){$k+'\'+$n+':'}else{$k+':'};"
+                + @"$global:fails=@($global:fails|?{-not $_.StartsWith($prefix)})};"
+                + @"function StillThere($t,$k,$n){try{"
+                + @"if($t -eq 'V'){return ((Test-Path $k -ea Stop) -and ((Names $k) -contains $n))};"
+                + @"return ((Test-Path $k -ea Stop) -and -not(KeyEmpty $k))}catch{return $true}};"
+                + @"function SysFallback{if($global:stub.Count -eq 0){return};"
+                + @"$targets=@();$seen=@{};"
+                + @"foreach($line in $global:stub){if($seen.ContainsKey($line)){continue};$seen[$line]=$true;"
+                + @"$p=$line.Split([char]9);if($p.Count -lt 2){continue};"
+                + @"$n='';if($p.Count -gt 2){$n=$p[2]};"
+                + @"if(StillThere $p[0] $p[1] $n){$targets+=$line}else{PruneFail $p[0] $p[1] $n}};"
+                + @"if($targets.Count -eq 0){return};"
+                + @"Write-Output ('普通删除残留 '+$targets.Count+' 项，SYSTEM 计划任务兜底批量删除');"
+                + @"$uid=[guid]::NewGuid().ToString('N').Substring(0,12);$tn='WinTuneOrgClean-'+$uid;"
+                + @"$dir=$env:SystemRoot+'\Temp';$sp=$dir+'\'+$tn+'.ps1';$dp=$dir+'\'+$tn+'.txt';$rp=$sp+'.result';"
+                + @"$lines=@();$skipHkcu=0;"
+                + @"foreach($line in $targets){$p=$line.Split([char]9);$k=$p[1];"
+                + @"if($k.StartsWith('HKCU:\')){if($global:dsid){$k='Registry::HKEY_USERS\'+$global:dsid+'\'+$k.Substring(6)}"
+                + @"else{$skipHkcu++;continue}};"
+                + @"$n='';if($p.Count -gt 2){$n=$p[2]};$lines+=($p[0]+[char]9+$k+[char]9+$n)};"
+                + @"if($skipHkcu -gt 0){Fail('SYSTEM兜底跳过 HKCU 残留 '+$skipHkcu+' 项（桌面用户 SID 未知）')};"
+                + @"if($lines.Count -gt 0){try{"
+                + @"[IO.File]::WriteAllLines($dp,$lines);"
+                + @"$loop='foreach($line in @(gc '''+$dp+''')){$p=$line.Split([char]9);if($p.Count -lt 2){continue};"
+                + @"$k=$p[1];$n='''';if($p.Count -gt 2){$n=$p[2]};OwnKey $k;"
+                + @"if($p[0] -eq ''V''){try{rp $k -Name $n -Force -ea Stop}catch{"
+                + @"if($n -eq ''''){& reg.exe delete (RegPath $k) /ve /f 2>&1|Out-Null}"
+                + @"else{& reg.exe delete (RegPath $k) /v $n /f 2>&1|Out-Null}}}"
+                + @"else{try{ri $k -Recurse -Force -ea Stop}catch{& reg.exe delete (RegPath $k) /f 2>&1|Out-Null}}}';"
+                + @"$child=@('$ErrorActionPreference=''Continue''',"
+                + @"'$keep=@{};$global:fails=@();function Fail($m){};',"
+                + @"'$sid=[System.Security.Principal.SecurityIdentifier]''S-1-5-32-544'';',"
+                + @"'$RR=[System.Security.AccessControl.RegistryRights];',"
+                + @"'$rights=$RR::TakeOwnership -bor $RR::ChangePermissions -bor $RR::ReadKey;',"
+                + @"'$rule=New-Object System.Security.AccessControl.RegistryAccessRule($sid,''FullControl'',''ContainerInherit,ObjectInherit'',''None'',''Allow'');',"
+                + @"('function OwnRec{'+${function:OwnRec}+'}'),"
+                + @"('function OwnKey{'+${function:OwnKey}+'}'),"
+                + @"('function RegPath{'+${function:RegPath}+'}'),"
+                + @"('function Names{'+${function:Names}+'}'),"
+                + @"$loop,"
+                + @"('''done''|Set-Content -LiteralPath '''+$rp+''' -Encoding ASCII'));"
+                + @"[IO.File]::WriteAllLines($sp,$child);"
+                + @"$q=[char]34;$registered=$false;$taskErr='';"
+                + @"try{$act=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File '+$q+$sp+$q);"
+                + @"$prin=New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest;"
+                + @"Register-ScheduledTask -TaskName $tn -Action $act -Principal $prin -Force -ea Stop|Out-Null;"
+                + @"Start-ScheduledTask -TaskName $tn -ea Stop;$registered=$true}catch{$taskErr=''+$_};"
+                + @"if(-not $registered){"
+                + @"& schtasks.exe /create /tn $tn /tr ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File '+$q+$sp+$q) /ru SYSTEM /rl HIGHEST /sc ONCE /st 00:00 /f 2>&1|Out-Null;"
+                + @"if($LASTEXITCODE -eq 0){& schtasks.exe /run /tn $tn 2>&1|Out-Null;$registered=($LASTEXITCODE -eq 0)}};"
+                + @"if(-not $registered){Fail('SYSTEM计划任务注册/启动失败: '+$taskErr)}"
+                + @"else{$waited=0;while($waited -lt 90000 -and -not(Test-Path $rp)){Start-Sleep -Milliseconds 500;$waited+=500};"
+                + @"if(-not(Test-Path $rp)){Fail('SYSTEM计划任务兜底超时未完成（90秒）')}}"
+                + @"}catch{Fail('SYSTEM计划任务兜底异常: '+$_)}"
+                + @"finally{try{Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ea Stop}"
+                + @"catch{& schtasks.exe /delete /tn $tn /f 2>&1|Out-Null};ri $sp,$dp,$rp -Force -ea 0}};"
+                + @"$okCount=0;$leftCount=0;"
+                + @"foreach($line in $targets){$p=$line.Split([char]9);"
+                + @"$n='';if($p.Count -gt 2){$n=$p[2]};"
+                + @"if(StillThere $p[0] $p[1] $n){$leftCount++}else{$okCount++;PruneFail $p[0] $p[1] $n}};"
+                + @"Write-Output ('SYSTEM兜底回读：成功 '+$okCount+' 项，仍残留 '+$leftCount+' 项')};"
+                + @"SysFallback;";
+            string post = sysFallback
+                + "$fails=@($fails|Select-Object -Unique);"
+                + "if($fails.Count){Write-Output ('清理失败 '+$fails.Count+' 项:');"
                 + "$fails|%{Write-Output $_};exit 1};"
                 + "Write-Output '清理完成';exit 0";
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
@@ -378,10 +467,19 @@ namespace WinTune
                 roots.Add(@"Registry::HKEY_USERS\" + sid + @"\Software\WOW6432Node\Policies\Microsoft");
             List<string> cvRoots = new List<string>();
             foreach (string h in hives)
+            {
                 cvRoots.Add(h + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies");
+                // WOW6432 镜像同口径：旧版漏清，32 位策略残留（如搜索
+                // DisableSearchHistory 写在 WOW 下）检测/清理都看不到
+                cvRoots.Add(h + @"\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Policies");
+            }
             if (sid.Length > 0)
+            {
                 cvRoots.Add(@"Registry::HKEY_USERS\" + sid
                     + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies");
+                cvRoots.Add(@"Registry::HKEY_USERS\" + sid
+                    + @"\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Policies");
+            }
             List<string> cvKeep = new List<string>();
             foreach (string kv in CvKeepValues)
                 cvKeep.Add(@"\currentversion\policies\" + kv);
@@ -956,6 +1054,9 @@ namespace WinTune
                         n = AddCount(n, CountKeyValues(h.Kind,
                             @"Software\WOW6432Node\Policies",
                             new string[] { "Microsoft" }));
+                        n = AddCount(n, CountKeyValues(h.Kind,
+                            @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Policies",
+                            (string[])null));
                     }
                     n = AddCount(n, CountListedValues("HKLM",
                         @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", UxSettingsValues));
@@ -1185,6 +1286,83 @@ namespace WinTune
             return count;
         }
 
+        // 搜索页专项列举：把某个键下的值逐项列出（存在才列），
+        // 受保护的已优化策略值标注「清理保留」——它同样可能触发
+        // 设置页组织提示，只是残留计数跳过它，专项必须露出来。
+        // nameFilter 非空时只列值名含该子串的值。返回列出个数。
+        static int ListKeyValues(StringBuilder sb, string kind, string path,
+            string display, string nameFilter)
+        {
+            int count = 0;
+            try
+            {
+                using (RegistryKey k = OpenOrgKey(kind, path))
+                {
+                    if (k == null) return 0;
+                    foreach (string name in k.GetValueNames())
+                    {
+                        if (nameFilter != null)
+                        {
+                            bool hit = false;
+                            foreach (string f in nameFilter.Split('|'))
+                                if (name.IndexOf(f,
+                                    StringComparison.OrdinalIgnoreCase) >= 0) hit = true;
+                            if (!hit) continue;
+                        }
+                        object raw = k.GetValue(name, null,
+                            RegistryValueOptions.DoNotExpandEnvironmentNames);
+                        count++;
+                        sb.AppendLine("  " + display + "  "
+                            + (name.Length == 0 ? "(默认)" : name)
+                            + " = " + FormatValue(raw)
+                            + (IsProtected(kind, path, name, raw)
+                                ? "（WinTune 已优化项策略值，残留计数跳过、组织清理保留；若它触发提示，还原对应优化项）"
+                                : IsCvKeep(path, name) ? "（普通系统值，清理保留）" : ""));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                scanReadFailed = true;
+                sb.AppendLine("  " + display + " 读取失败（未知）: " + ex.Message);
+            }
+            return count;
+        }
+        // 普通键全列（SearchSettings/Search 等设置开关本身的位置）：
+        // 含历史/要点/云搜索/SafeSearch 全部普通值，标注非策略。
+        static int ListOrdinaryKey(StringBuilder sb, string kind, string path,
+            string display)
+        {
+            int count = 0;
+            try
+            {
+                using (RegistryKey k = OpenOrgKey(kind, path))
+                {
+                    if (k == null)
+                    {
+                        sb.AppendLine("  " + display + "：键不存在（全部默认）");
+                        return 0;
+                    }
+                    foreach (string name in k.GetValueNames())
+                    {
+                        object raw = k.GetValue(name, null,
+                            RegistryValueOptions.DoNotExpandEnvironmentNames);
+                        count++;
+                        sb.AppendLine("  " + display + "  "
+                            + (name.Length == 0 ? "(默认)" : name)
+                            + " = " + FormatValue(raw) + "（普通键，非组织策略）");
+                    }
+                    if (count == 0) sb.AppendLine("  " + display + "：无值（全部默认）");
+                }
+            }
+            catch (Exception ex)
+            {
+                scanReadFailed = true;
+                sb.AppendLine("  " + display + " 读取失败（未知）: " + ex.Message);
+            }
+            return count;
+        }
+
         public static string Scan()
         {
             EnsureCatalog();
@@ -1337,6 +1515,10 @@ namespace WinTune
                 ScanKey(sb, h.Kind, @"Software\WOW6432Node\Policies",
                     h.Label + @"\Software\WOW6432Node\Policies（非Microsoft厂商）", 20, ref omitted,
                     new string[] { "Microsoft" });
+                ScanKey(sb, h.Kind,
+                    @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Policies",
+                    h.Label + @"\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Policies",
+                    20, ref omitted);
             }
             ScanValues(sb, "HKLM", @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings",
                 UxSettingsValues, "HKLM");
@@ -1410,12 +1592,18 @@ namespace WinTune
             else if (polCount < 0) sb.AppendLine("  读取失败，未知（不算无文件）");
             sb.AppendLine();
 
-            // 搜索页专项：隐私和安全性>搜索 的组织提示除策略值外，
-            // 还可能来自 WSearch 索引服务被禁用/手动（索引状态未运行，
-            // 本工具「禁用索引服务」优化即如此）——组织清理不会擅自
-            // 恢复服务，须还原该项恢复自动。普通键值一并列出对照。
+            // 搜索页专项：隐私和安全性>搜索（搜索权限）的组织提示
+            // 真来源逐项列：Windows Search/Explorer/CloudContent
+            // 策略键（HKLM+桌面 HKU+管理员 HKCU，含 WOW6432 与
+            // CurrentVersion\Policies）、PolicyManager\current 的
+            // Search/Experience/AboveLock、Edge 搜索策略；普通键
+            // （SearchSettings 历史/要点/云搜索/SafeSearch、Search
+            // Bing/任务栏模式）全列对照；WSearch 服务状态与
+            // SearchHost 包设置存储一并列。索引已恢复、历史/要点
+            // 已关而提示还在时，靠本节区分本地策略残留与云端管理。
             sb.AppendLine("[搜索页专项（隐私和安全性>搜索）]");
             int wsearchStart = -1;
+            int wsearchDelayed = -1;
             try
             {
                 using (RegistryKey k = Reg.OpenKey("HKLM",
@@ -1423,29 +1611,162 @@ namespace WinTune
                 {
                     if (k != null && k.GetValue("Start") != null)
                         wsearchStart = Convert.ToInt32(k.GetValue("Start"));
+                    if (k != null && k.GetValue("DelayedAutoStart") != null)
+                        wsearchDelayed = Convert.ToInt32(k.GetValue("DelayedAutoStart"));
                 }
             }
             catch { scanReadFailed = true; }
-            sb.AppendLine("  WSearch 索引服务启动类型: " + (wsearchStart == 2 ? "自动"
-                : wsearchStart == 3 ? "手动（索引可能未运行）"
-                : wsearchStart == 4 ? "禁用（索引未运行；多为本工具「禁用索引服务」优化，搜索页可能因此显示组织管理/灰显，还原该项恢复自动后消失，组织清理不会改服务）"
-                : "未知（" + wsearchStart + "）"));
-            string[][] searchVals = new string[][] {
-                new string[] { @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled" },
-                new string[] { @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled" },
-                new string[] { @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled" },
-                new string[] { @"Software\Microsoft\Windows\CurrentVersion\Search", "SearchboxTaskbarMode" },
-            };
-            foreach (string[] sv in searchVals)
+            string wsearchRunning = "未知";
+            try
             {
-                object v = null;
-                try { using (RegistryKey k = Reg.OpenKey("HKCU", sv[0], false))
-                    { if (k != null) v = k.GetValue(sv[1]); } }
-                catch { scanReadFailed = true; }
-                sb.AppendLine("  HKCU\\" + sv[0] + "  " + sv[1] + " = "
-                    + (v == null ? "(未设置，默认)" : FormatValue(v)) + "（普通键，非组织策略）");
+                string qOut;
+                Runner.Run("sc.exe query WSearch", out qOut, 15);
+                if (qOut != null && qOut.IndexOf("RUNNING",
+                    StringComparison.OrdinalIgnoreCase) >= 0) wsearchRunning = "运行中";
+                else if (qOut != null && qOut.IndexOf("STOPPED",
+                    StringComparison.OrdinalIgnoreCase) >= 0) wsearchRunning = "已停止";
             }
-            sb.AppendLine("  任务栏搜索/开始菜单/搜索要点等受影响页与本页同源：策略残留清掉后注销再看。");
+            catch { }
+            sb.AppendLine("  WSearch 索引服务: 启动类型 "
+                + (wsearchStart == 2 ? "自动" + (wsearchDelayed == 1 ? "（延迟）" : "")
+                : wsearchStart == 3 ? "手动"
+                : wsearchStart == 4 ? "禁用"
+                : "未知（" + wsearchStart + "）")
+                + "，当前" + wsearchRunning
+                + (wsearchStart == 4
+                    ? "（索引未运行多为本工具「禁用索引服务」优化，搜索页可能因此灰显/提示，还原该项恢复自动，组织清理不会改服务）"
+                    : wsearchStart == 3
+                    ? "（手动可能未运行，多为「Windows Search 改为手动」优化，还原恢复自动）"
+                    : "（索引正常，搜索页提示与 WSearch 无关，继续看下方策略来源）"));
+            int searchPolicyHits = 0;
+            sb.AppendLine("  -- 搜索相关策略值（存在即可能触发提示，清理可删）--");
+            string[][] searchPolicyPaths = new string[][] {
+                new string[] { @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", null },
+                new string[] { @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "Search" },
+                new string[] { @"SOFTWARE\Policies\Microsoft\Windows\CloudContent", null },
+                new string[] { @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Windows Search", null },
+                new string[] { @"SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\Explorer", "Search" },
+                new string[] { @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "Search" },
+                new string[] { @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Policies\Explorer", "Search" },
+            };
+            foreach (HiveRef h in PolicyHives())
+                foreach (string[] pp in searchPolicyPaths)
+                    searchPolicyHits += ListKeyValues(sb, h.Kind, pp[0],
+                        h.Label + "\\" + pp[0], pp[1]);
+            foreach (HiveRef h in PolicyHives())
+                searchPolicyHits += ListKeyValues(sb, h.Kind,
+                    @"SOFTWARE\Policies\Microsoft\Edge",
+                    h.Label + @"\SOFTWARE\Policies\Microsoft\Edge", "Search|Bing");
+            searchPolicyHits += ListKeyValues(sb, "HKLM",
+                @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge",
+                @"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", "Search|Bing");
+            string[] pmPaths = new string[] {
+                @"SOFTWARE\Microsoft\PolicyManager\current\device\Search",
+                @"SOFTWARE\Microsoft\PolicyManager\current\user\Search",
+                @"SOFTWARE\Microsoft\PolicyManager\current\device\Experience",
+                @"SOFTWARE\Microsoft\PolicyManager\current\user\Experience",
+                @"SOFTWARE\Microsoft\PolicyManager\current\device\AboveLock",
+                @"SOFTWARE\Microsoft\PolicyManager\current\user\AboveLock",
+            };
+            foreach (string pp in pmPaths)
+                searchPolicyHits += ListKeyValues(sb, "HKLM", pp, "HKLM\\" + pp, null);
+            // PolicyManager\current 下其它含 Search 的策略区一并列
+            foreach (string scope in new string[] { "device", "user" })
+            {
+                try
+                {
+                    using (RegistryKey k = Reg.OpenKey("HKLM",
+                        @"SOFTWARE\Microsoft\PolicyManager\current\" + scope, false))
+                    {
+                        if (k != null)
+                            foreach (string sub in k.GetSubKeyNames())
+                                if (sub.IndexOf("Search",
+                                    StringComparison.OrdinalIgnoreCase) >= 0
+                                    && sub != "Search")
+                                    searchPolicyHits += ListKeyValues(sb, "HKLM",
+                                        @"SOFTWARE\Microsoft\PolicyManager\current\"
+                                            + scope + "\\" + sub,
+                                        @"HKLM\SOFTWARE\Microsoft\PolicyManager\current\"
+                                            + scope + "\\" + sub, null);
+                    }
+                }
+                catch { scanReadFailed = true; }
+            }
+            if (searchPolicyHits == 0)
+                sb.AppendLine("  无搜索相关策略值（Windows Search/Explorer/CloudContent/Edge 策略键、"
+                    + "CurrentVersion\\Policies、PolicyManager\\current 均无，含 WOW6432 与桌面用户 HKU）");
+            sb.AppendLine("  -- 搜索普通键（设置开关本身，非组织策略）--");
+            foreach (HiveRef h in UserHives())
+            {
+                ListOrdinaryKey(sb, h.Kind,
+                    @"Software\Microsoft\Windows\CurrentVersion\SearchSettings",
+                    h.Label + @"\Software\Microsoft\Windows\CurrentVersion\SearchSettings");
+                ListOrdinaryKey(sb, h.Kind,
+                    @"Software\Microsoft\Windows\CurrentVersion\Search",
+                    h.Label + @"\Software\Microsoft\Windows\CurrentVersion\Search");
+            }
+            ListOrdinaryKey(sb, "HKLM",
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\SearchSettings",
+                @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\SearchSettings");
+            ListOrdinaryKey(sb, "HKLM",
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Search",
+                @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Search");
+            sb.AppendLine("  普通键对照：IsDeviceSearchHistoryEnabled=搜索历史、"
+                + "IsDynamicSearchBoxEnabled=搜索要点、IsMSACloudSearchEnabled/"
+                + "IsAADCloudSearchEnabled=云内容搜索、SafeSearchMode=SafeSearch、"
+                + "IsWebSuggestionsEnabled=联网建议、BingSearchEnabled=Bing 结果；"
+                + "为 0 是开关已关，本身不触发组织提示。");
+            // SearchHost/SearchUI 包设置存储：只列存在性，非策略来源，
+            // 组织清理不删（重置包会丢搜索界面设置）。
+            try
+            {
+                string profile = null;
+                string dsid = ActualDesktopSid();
+                if (dsid.Length > 0)
+                    using (RegistryKey k = Reg.OpenKey("HKLM",
+                        @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\"
+                            + dsid, false))
+                    {
+                        if (k != null)
+                            profile = Convert.ToString(k.GetValue("ProfileImagePath"));
+                    }
+                if (string.IsNullOrEmpty(profile))
+                    profile = Environment.GetFolderPath(
+                        Environment.SpecialFolder.UserProfile);
+                foreach (string pkg in new string[] {
+                    "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
+                    "Microsoft.Windows.Search_cw5n1h2txyewy" })
+                {
+                    string settingsDat = Path.Combine(profile,
+                        @"AppData\Local\Packages\" + pkg + @"\Settings\settings.dat");
+                    sb.AppendLine("  SearchHost 包 " + pkg + " 设置存储: "
+                        + (File.Exists(settingsDat)
+                            ? "存在（" + new FileInfo(settingsDat).Length + " 字节，"
+                                + new FileInfo(settingsDat).LastWriteTime
+                                    .ToString("yyyy-MM-dd HH:mm")
+                                + "；界面设置存储，非组织策略来源，清理不删）"
+                            : "不存在"));
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("  SearchHost 包设置存储读取失败（未知）: " + ex.Message);
+            }
+            if (searchPolicyHits > 0)
+                sb.AppendLine("  搜索页判定：上方 " + searchPolicyHits
+                    + " 个搜索策略值即提示来源，勾选「清理组策略组织」"
+                    + "（PolicyManager 的勾「清理MDM组织」、Edge 的勾「清理Edge组织」）"
+                    + "点优化可删；标注「清理保留」的须还原对应优化项。删后注销再看。");
+            else if (wsearchStart == 4 || wsearchStart == 3)
+                sb.AppendLine("  搜索页判定：本地无搜索策略残留，首要嫌疑是 WSearch "
+                    + (wsearchStart == 4 ? "被禁用" : "手动未运行")
+                    + "，还原索引服务优化项恢复自动并启动后复查。");
+            else
+                sb.AppendLine("  搜索页判定：本地无搜索策略残留且索引正常，提示更可能来自"
+                    + "微软账户云端 Consumer Cloud Policy / 家庭安全（SafeSearch 强制）"
+                    + "或清理后未注销刷新；Printers 残留与被跳过的 AllowTelemetry "
+                    + "与搜索页无关。云端策略组织清理删不到：注销/重启后仍提示且"
+                    + "历史/要点开关灰显，即云端/家庭管理证据，需在微软账户/家庭设置里解除。");
             sb.AppendLine();
 
             sb.AppendLine("[结论]");
@@ -1457,6 +1778,12 @@ namespace WinTune
                     foreach (string line in scanSkippedLines)
                         sb.AppendLine("  跳过 " + line);
             }
+            if (searchPolicyHits > 0)
+                sb.AppendLine("搜索页提示来源：上方搜索页专项列出的 " + searchPolicyHits
+                    + " 个搜索策略值，清理对应项可删（标注保留的还原对应优化项）。");
+            else if (wsearchStart != 4 && wsearchStart != 3)
+                sb.AppendLine("搜索页提示：本地无搜索策略残留且索引正常，若仍提示多为"
+                    + "微软账户云端/家庭管理或未注销刷新，组织清理删不到云端策略。");
             if (total < 0 || polCount < 0 || scanReadFailed)
             {
                 sb.AppendLine("检测中有读取失败，残留状态未知，不能判定已清理干净。");

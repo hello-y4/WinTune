@@ -265,7 +265,7 @@ namespace WinTune
             // 只删了 DisableSearchBoxSuggestions 一项，残留清不掉。
             // 现普通键保持关闭（Bing/搜索要点/搜索历史），策略残留全删；
             // 残留存在时状态显示自定义，勾选优化即可清掉。
-            L.Add(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议、搜索要点与搜索历史）。写普通配置键并删除旧策略残留，搜索权限页不再提示组织管理。", SF, A, EX, "conservative,privacy",
+            L.Add(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议、搜索要点、搜索历史与云内容搜索）。写普通配置键并删除旧策略残留（含 AllowSearchToUseLocation/ConnectedSearch/AllowCloudSearch 等）；本地策略清完搜索页仍提示组织管理，多为微软账户云端/家庭管理，见组织清理页检测残留的搜索页专项。", SF, A, EX, "conservative,privacy",
                 DelPol("HKCU", POL_EXP, "DisableSearchBoxSuggestions"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions"),
                 DelPol("HKCU", POL_EXP, "DisableSearchHistory"),
@@ -284,7 +284,16 @@ namespace WinTune
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowSearchToUseLocation"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
                 DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortana"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "AllowCortanaAboveLock"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "AllowCortanaAboveLock"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchPrivacy"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchPrivacy"),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWebOverMeteredConnections"),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\Windows Search", "ConnectedSearchUseWebOverMeteredConnections"),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsMSACloudSearchEnabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsAADCloudSearchEnabled", 0, 1),
+                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsWebSuggestionsEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", 0, 1)));
             L.Add(I("alttab_no_edge", "任务栏/开始/搜索", "Alt+Tab 不显示 Edge 标签页", "Alt+Tab 只切换窗口，不混入浏览器标签。", OP, A, IM, "", D("HKCU", ADV, "MultiTaskingAltTabFilter", 3, 0)));

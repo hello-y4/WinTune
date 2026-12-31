@@ -97,8 +97,94 @@ namespace WinTune
         }
         static bool IsReparse(string path)
         {
+            uint attr = GetFileAttributesW(ToLongPath(path));
+            if (attr != 0xFFFFFFFF) return (attr & 0x400) != 0; // FILE_ATTRIBUTE_REPARSE_POINT
             try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
             catch { return false; }
+        }
+
+        // ---- 长路径（>260）：更新下载缓存等目录层级深，普通
+        // FileInfo/Directory.GetFiles 在 .NET Framework 下逐个抛
+        // PathTooLong（实测 539 个文件读不到大小、551 个跳过删不掉、
+        // 日志逐文件刷屏）。枚举/大小/删除统一走 Win32 + \\?\
+        // 前缀绕过 MAX_PATH；对外仍返回普通路径，显示/相对路径
+        // 计算不受前缀影响。UNC 走 \\?\UNC\ 形式。
+        static string ToLongPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return path;
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
+            if (path.StartsWith(@"\\", StringComparison.Ordinal))
+                return @"\\?\UNC\" + path.Substring(2);
+            if (path.Length >= 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
+                return @"\\?\" + path.Replace('/', '\\');
+            return path;
+        }
+        static string StripLongPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return path;
+            if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                return @"\\" + path.Substring(8);
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path.Substring(4);
+            return path;
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFileAttributesW(string lpFileName);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetFileAttributesW(string lpFileName, uint dwFileAttributes);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool DeleteFileW(string lpFileName);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool RemoveDirectoryW(string lpPathName);
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct Win32FileAttributeData
+        {
+            public uint dwFileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetFileAttributesExW(string lpFileName, int fInfoLevelId,
+            out Win32FileAttributeData lpFileInformation);
+        static bool LongExists(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            return GetFileAttributesW(ToLongPath(path)) != 0xFFFFFFFF;
+        }
+        static bool LongIsDirectory(string path)
+        {
+            uint attr = GetFileAttributesW(ToLongPath(path));
+            return attr != 0xFFFFFFFF && (attr & 0x10) != 0; // FILE_ATTRIBUTE_DIRECTORY
+        }
+        // 长路径读大小：失败抛 Win32 错误码供调用方聚合计数
+        static long LongFileSize(string path)
+        {
+            Win32FileAttributeData data;
+            if (!GetFileAttributesExW(ToLongPath(path), 0, out data))
+                throw new IOException("Win32 错误 " + Marshal.GetLastWin32Error());
+            return ((long)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+        }
+        // 长路径删文件：先清只读/系统属性再删，删后回读确认；
+        // 返回 0=已删（或本不存在），否则 Win32 错误码
+        // （5 拒绝访问 / 32 占用 / 33 锁定等，调用方分类跳过/失败）。
+        static int DeleteFileLong(string path)
+        {
+            string lp = ToLongPath(path);
+            if (GetFileAttributesW(lp) == 0xFFFFFFFF)
+            {
+                int e = Marshal.GetLastWin32Error();
+                return (e == 2 || e == 3) ? 0 : e; // 不存在算已删
+            }
+            SetFileAttributesW(lp, 0x80); // FILE_ATTRIBUTE_NORMAL
+            if (DeleteFileW(lp)) return LongExists(path) ? -1 : 0;
+            int err = Marshal.GetLastWin32Error();
+            return LongExists(path) ? err : 0;
+        }
+        static bool RemoveDirLong(string path)
+        {
+            return RemoveDirectoryW(ToLongPath(path)) || !LongExists(path);
         }
         // 递归删除但不跟随 junction/符号链接：链接本身只删链接，不删目标
         static void DeleteTreeSafe(string path)
@@ -366,43 +452,87 @@ namespace WinTune
         {
             return EnumerateFilesRecursive(root, errors, null);
         }
-        // onProgress(已枚举文件数) 每目录回调一次，调用方节流刷 UI
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct Win32FindData
+        {
+            public uint dwFileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr FindFirstFileW(string lpFileName, out Win32FindData lpFindFileData);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool FindNextFileW(IntPtr hFindFile, out Win32FindData lpFindFileData);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool FindClose(IntPtr hFindFile);
+
+        // onProgress(已枚举文件数) 每目录回调一次，调用方节流刷 UI。
+        // 枚举走 FindFirstFileW + \\?\ 前缀：深层长路径（更新下载
+        // 缓存 >260）也能列全；返回普通路径（无前缀）。
+        // junction/符号链接目录不跟随（防循环/越界），但记未完成：
+        // 静默跳过会报迁移/清理成功、链接内容却留在原处。
         static List<string> EnumerateFilesRecursive(string root, List<string> errors,
             Action<int> onProgress)
         {
             List<string> files = new List<string>();
-            if (!Directory.Exists(root)) return files;
+            if (!LongIsDirectory(root)) return files;
             Stack<string> stack = new Stack<string>();
-            stack.Push(root);
+            stack.Push(StripLongPath(root).TrimEnd('\\'));
             while (stack.Count > 0)
             {
                 string dir = stack.Pop();
-                try { files.AddRange(Directory.GetFiles(dir)); }
-                catch (Exception ex)
+                Win32FindData fd;
+                IntPtr h = FindFirstFileW(ToLongPath(dir) + @"\*", out fd);
+                if (h == new IntPtr(-1))
                 {
-                    if (errors != null) errors.Add("无法读取目录 " + dir + "：" + ex.Message);
+                    int err = Marshal.GetLastWin32Error();
+                    // 空目录 FindFirst 报 FILE_NOT_FOUND，不算读失败
+                    if (err != 2 && err != 3 && errors != null)
+                        errors.Add("无法读取目录 " + dir + "：Win32 错误 " + err);
+                    if (onProgress != null) onProgress(files.Count);
+                    continue;
                 }
                 try
                 {
-                    foreach (string sub in Directory.GetDirectories(dir))
+                    do
                     {
-                        if (IsReparse(sub))
+                        string name = fd.cFileName;
+                        if (name == "." || name == ".." || string.IsNullOrEmpty(name)) continue;
+                        string full = dir + "\\" + name;
+                        bool isDir = (fd.dwFileAttributes & 0x10) != 0;
+                        if (isDir)
                         {
-                            // junction/符号链接不跟随（防循环/越界），
-                            // 但必须记未完成：静默跳过会报迁移成功、
-                            // 链接内容却留在旧位置。
-                            if (errors != null) errors.Add("链接目录未迁移（junction/符号链接）: " + sub);
+                            if ((fd.dwFileAttributes & 0x400) != 0)
+                            {
+                                if (errors != null)
+                                    errors.Add("链接目录未跟随（junction/符号链接）: " + full);
+                            }
+                            else stack.Push(full);
                         }
-                        else stack.Push(sub);
-                    }
+                        else files.Add(full);
+                    } while (FindNextFileW(h, out fd));
                 }
-                catch (Exception ex)
-                {
-                    if (errors != null) errors.Add("无法列子目录 " + dir + "：" + ex.Message);
-                }
+                finally { FindClose(h); }
                 if (onProgress != null) onProgress(files.Count);
             }
             return files;
+        }
+        // 日志聚合：逐文件错误只记一条汇总（计数 + 首例），
+        // 不再几百行刷屏；errors 列表本身仍逐条计数供 UI 显示。
+        static void LogAggregated(string prefix, List<string> errors)
+        {
+            if (errors == null || errors.Count == 0) return;
+            Logger.Log(prefix + " 共 " + errors.Count + " 处，例：" + errors[0]
+                + (errors.Count > 1 ? "（其余 " + (errors.Count - 1) + " 处同类，已聚合不逐条记）" : ""));
         }
 
         // 移动一棵目录树：目标同名文件先改名备份（.wintune-bak-时间戳）不直接覆盖；
@@ -434,7 +564,7 @@ namespace WinTune
                     // 调用方不切换指向，未枚举到的文件留在源处。
                     r.Failed += enumErrors.Count;
                     if (errors != null) errors.AddRange(enumErrors);
-                    foreach (string e in enumErrors) Logger.Log("迁移枚举不完整 " + e);
+                    LogAggregated("迁移枚举不完整", enumErrors);
                 }
             }
             string srcTrim = src.TrimEnd('\\');
@@ -3210,7 +3340,9 @@ namespace WinTune
             { Name = n; Note = note; DefaultCheck = def; Paths = paths; }
         }
 
-        // 回收站用系统接口清空（逐文件删 $Recycle.Bin 会留下元数据/权限问题）
+        // 回收站先用系统接口清空；接口失败（HRESULT 非 0，如
+        // 0x8000FFFF）或仍有残留时兜底逐文件删 $Recycle.Bin 内容
+        // （保留 desktop.ini 元数据），删后回读如实报残留。
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         static extern int SHEmptyRecycleBin(IntPtr hwnd, string pszRootPath, uint dwFlags);
 
@@ -3231,8 +3363,30 @@ namespace WinTune
                     {
                         string dir = Path.GetDirectoryName(p);
                         string pat = Path.GetFileName(p);
-                        if (Directory.Exists(dir))
-                            list.AddRange(Directory.GetFiles(dir, pat));
+                        if (LongIsDirectory(dir))
+                        {
+                            Win32FindData fd;
+                            IntPtr h = FindFirstFileW(ToLongPath(dir) + "\\" + pat, out fd);
+                            if (h != new IntPtr(-1))
+                            {
+                                try
+                                {
+                                    do
+                                    {
+                                        if ((fd.dwFileAttributes & 0x10) == 0
+                                            && fd.cFileName != "." && fd.cFileName != "..")
+                                            list.Add(dir + "\\" + fd.cFileName);
+                                    } while (FindNextFileW(h, out fd));
+                                }
+                                finally { FindClose(h); }
+                            }
+                            else
+                            {
+                                int err = Marshal.GetLastWin32Error();
+                                if (err != 2 && err != 3 && errors != null)
+                                    errors.Add("无法展开 " + p + "：Win32 错误 " + err);
+                            }
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -3252,20 +3406,20 @@ namespace WinTune
         {
             try
             {
-                if (File.Exists(path))
+                if (LongExists(path) && !LongIsDirectory(path))
                 {
                     files++;
-                    try { bytes += new FileInfo(path).Length; }
+                    try { bytes += LongFileSize(path); }
                     catch (Exception ex)
                     { if (errors != null) errors.Add("无法读取大小 " + path + "：" + ex.Message); }
                     return;
                 }
-                if (!Directory.Exists(path)) return;
+                if (!LongIsDirectory(path)) return;
                 List<string> found = EnumerateFilesRecursive(path, errors, onProgress);
                 foreach (string fp in found)
                 {
                     files++;
-                    try { bytes += new FileInfo(fp).Length; }
+                    try { bytes += LongFileSize(fp); }
                     catch (Exception ex)
                     { if (errors != null) errors.Add("无法读取大小 " + fp + "：" + ex.Message); }
                 }
@@ -3278,6 +3432,90 @@ namespace WinTune
         static void ScanPath(string path, ref int files, ref long bytes, List<string> errors)
         {
             ScanPath(path, ref files, ref bytes, errors, null);
+        }
+
+        // 回收站残留回读：desktop.ini 是元数据，清空后仍在不算残留；
+        // 其余文件数 + 总大小（长路径枚举/大小）。
+        static int CountRecycleRemain(string[] roots, out long remainBytes,
+            List<string> errors)
+        {
+            remainBytes = 0;
+            int remain = 0;
+            foreach (string p in roots)
+            {
+                if (!LongIsDirectory(p)) continue;
+                foreach (string fp in EnumerateFilesRecursive(p, errors))
+                {
+                    if (string.Equals(Path.GetFileName(fp), "desktop.ini",
+                        StringComparison.OrdinalIgnoreCase)) continue;
+                    remain++;
+                    try { remainBytes += LongFileSize(fp); }
+                    catch (Exception ex)
+                    { if (errors != null) errors.Add("无法读取大小 " + fp + "：" + ex.Message); }
+                }
+            }
+            return remain;
+        }
+        // SHEmptyRecycleBin 失败兜底：逐文件删各盘 $Recycle.Bin 内容
+        // （$I/$R 文件，长路径删除；保留 desktop.ini），再删空的
+        // SID 子目录（根目录保留）。占用/拒绝计跳过，其余计失败，
+        // 只回首例错误供聚合日志，不逐文件刷。
+        static void FallbackEmptyRecycle(string[] roots, out int deleted,
+            out int skipped, out int failed, out string firstError)
+        {
+            deleted = 0; skipped = 0; failed = 0; firstError = null;
+            foreach (string p in roots)
+            {
+                if (!LongIsDirectory(p)) continue;
+                List<string> enumErrors = new List<string>();
+                foreach (string fp in EnumerateFilesRecursive(p, enumErrors))
+                {
+                    if (string.Equals(Path.GetFileName(fp), "desktop.ini",
+                        StringComparison.OrdinalIgnoreCase)) continue;
+                    int err = DeleteFileLong(fp);
+                    if (err == 0) deleted++;
+                    else
+                    {
+                        if (err == 5 || err == 32 || err == 33) skipped++;
+                        else failed++;
+                        if (firstError == null)
+                            firstError = fp + " Win32 错误 " + err;
+                    }
+                }
+                if (enumErrors.Count > 0)
+                {
+                    skipped += enumErrors.Count;
+                    if (firstError == null) firstError = enumErrors[0];
+                }
+                // 空子目录自深到浅删（非空 RemoveDirectory 自动失败，不强删）
+                List<string> dirs = new List<string>();
+                Stack<string> stack = new Stack<string>();
+                stack.Push(StripLongPath(p).TrimEnd('\\'));
+                while (stack.Count > 0)
+                {
+                    string dir = stack.Pop();
+                    Win32FindData fd;
+                    IntPtr h = FindFirstFileW(ToLongPath(dir) + @"\*", out fd);
+                    if (h == new IntPtr(-1)) continue;
+                    try
+                    {
+                        do
+                        {
+                            if ((fd.dwFileAttributes & 0x10) != 0
+                                && (fd.dwFileAttributes & 0x400) == 0
+                                && fd.cFileName != "." && fd.cFileName != "..")
+                            {
+                                string sub = dir + "\\" + fd.cFileName;
+                                dirs.Add(sub);
+                                stack.Push(sub);
+                            }
+                        } while (FindNextFileW(h, out fd));
+                    }
+                    finally { FindClose(h); }
+                }
+                dirs.Sort(delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
+                foreach (string d in dirs) RemoveDirLong(d);
+            }
         }
 
         void BuildCleanPage()
@@ -3475,7 +3713,7 @@ namespace WinTune
                             c.Scanned = true; c.ScannedBytes = bytes;
                             c.ScanErrors = errors.Count;
                             totalScanErrors += errors.Count;
-                            foreach (string e in errors) Logger.Log("垃圾扫描无法读取 " + c.Name + " " + e);
+                            LogAggregated("垃圾扫描无法读取 " + c.Name, errors);
                             int idx = i, f2 = files, e2 = errors.Count; long b2 = bytes;
                             try
                             {
@@ -3580,35 +3818,58 @@ namespace WinTune
                                 foreach (string p in ExpandPaths(c.Paths, beforeErrors))
                                     ScanPath(p, ref bf, ref before, beforeErrors);
                             }
+                            string[] recycleRoots = ExpandPaths(c.Paths, null);
                             int hr = SHEmptyRecycleBin(IntPtr.Zero, null, 0x1 | 0x2 | 0x4);
-                            int remainF = 0; long remainB = 0;
+                            long remainB;
                             List<string> remainErrors = new List<string>();
-                            foreach (string p in ExpandPaths(c.Paths, remainErrors))
-                                ScanPath(p, ref remainF, ref remainB, remainErrors);
-                            // $Recycle.Bin 里 desktop.ini 是元数据，清空后仍在，
-                            // 不算残留；其余文件才是未清空的证据
-                            int realRemain = 0;
-                            foreach (string p in ExpandPaths(c.Paths, null))
-                                if (Directory.Exists(p))
-                                    foreach (string fp in EnumerateFilesRecursive(p, null))
-                                        if (!string.Equals(Path.GetFileName(fp), "desktop.ini",
-                                            StringComparison.OrdinalIgnoreCase)) realRemain++;
-                            bytes = Math.Max(0, before - remainB);
-                            if (hr != 0)
+                            int realRemain = CountRecycleRemain(recycleRoots,
+                                out remainB, remainErrors);
+                            if (hr != 0 || realRemain > 0)
                             {
-                                fail++;
-                                notes.Add("清空回收站失败 HRESULT=0x" + hr.ToString("X8"));
-                                Logger.Log("清空回收站失败 HRESULT=0x" + hr.ToString("X8"));
+                                // 接口失败（实测 HRESULT=0x8000FFFF）或报
+                                // 成功仍残留：兜底逐文件删 $Recycle.Bin
+                                // 内容，删后回读；清干净算成功并注明兜底，
+                                // 仍残留如实计失败，不再只报 HRESULT 就停。
+                                int fbDel, fbSkip, fbFail;
+                                string fbFirst;
+                                FallbackEmptyRecycle(recycleRoots,
+                                    out fbDel, out fbSkip, out fbFail, out fbFirst);
+                                remainErrors = new List<string>();
+                                realRemain = CountRecycleRemain(recycleRoots,
+                                    out remainB, remainErrors);
+                                string fbNote = (hr != 0
+                                        ? "SHEmptyRecycleBin 失败 HRESULT=0x" + hr.ToString("X8") + "，"
+                                        : "SHEmptyRecycleBin 后仍有残留，")
+                                    + "已兜底逐文件删除 " + fbDel + " 个"
+                                    + (fbSkip > 0 ? "，跳过 " + fbSkip + " 个" : "")
+                                    + (fbFail > 0 ? "，失败 " + fbFail + " 个" : "")
+                                    + "，回读残留 " + realRemain + " 个文件"
+                                    + (fbFirst != null ? "（例：" + fbFirst + "）" : "");
+                                notes.Add(fbNote);
+                                Logger.Log("清空回收站 " + fbNote);
+                                skip += fbSkip;
+                                if (realRemain > 0 || remainErrors.Count > 0)
+                                {
+                                    fail++;
+                                    if (remainErrors.Count > 0)
+                                    {
+                                        notes.Add("回收站有 " + remainErrors.Count
+                                            + " 处无法读取，未确认清空");
+                                        LogAggregated("回收站残留回读无法读取", remainErrors);
+                                    }
+                                }
+                                else ok++;
                             }
-                            else if (realRemain > 0 || remainErrors.Count > 0)
+                            else if (remainErrors.Count > 0)
                             {
-                                // 接口报成功但仍有残留/读不了：不报已清空
-                                skip += Math.Max(1, realRemain);
-                                notes.Add("回收站仍有 " + realRemain + " 个文件"
-                                    + (remainErrors.Count > 0 ? "、" + remainErrors.Count + " 处无法读取" : "")
-                                    + "，未确认清空");
+                                // 接口报成功但读不了：不报已清空
+                                fail++;
+                                notes.Add("回收站有 " + remainErrors.Count
+                                    + " 处无法读取，未确认清空");
+                                LogAggregated("回收站残留回读无法读取", remainErrors);
                             }
                             else ok++;
+                            bytes = Math.Max(0, before - remainB);
                         }
                         else
                         {
@@ -3618,8 +3879,8 @@ namespace WinTune
                             List<string> enumErrors = new List<string>();
                             foreach (string p in ExpandPaths(c.Paths, enumErrors))
                             {
-                                if (File.Exists(p)) targets.Add(p);
-                                else if (Directory.Exists(p))
+                                if (LongExists(p) && !LongIsDirectory(p)) targets.Add(p);
+                                else if (LongIsDirectory(p))
                                     targets.AddRange(EnumerateFilesRecursive(p, enumErrors,
                                         delegate(int n)
                                         {
@@ -3632,8 +3893,7 @@ namespace WinTune
                             {
                                 skip += enumErrors.Count;
                                 notes.Add(enumErrors.Count + " 处目录无法读取，未确认干净");
-                                foreach (string e in enumErrors)
-                                    Logger.Log("垃圾清理枚举无法读取 " + c.Name + " " + e);
+                                LogAggregated("垃圾清理枚举无法读取 " + c.Name, enumErrors);
                             }
                             if (targets.Count == 0 && enumErrors.Count == 0)
                                 notes.Add("目标不存在或已干净，无文件可删");
@@ -3663,26 +3923,39 @@ namespace WinTune
                                         }
                                     }
                                 }
+                                string firstSkip = null;
                                 for (int ti = 0; ti < targets.Count; ti++)
                                 {
                                     string fp = targets[ti];
                                     long size = 0;
-                                    try { size = new FileInfo(fp).Length; } catch { }
-                                    try
+                                    try { size = LongFileSize(fp); } catch { }
+                                    // 长路径删除（\\?\ 前缀）：更新下载缓存
+                                    // 深层文件不再因 >260 逐个跳过
+                                    int delErr = DeleteFileLong(fp);
+                                    if (delErr == 0) { ok++; bytes += size; }
+                                    else if (delErr == 5 || delErr == 32 || delErr == 33)
                                     {
-                                        File.SetAttributes(fp, FileAttributes.Normal);
-                                        File.Delete(fp);
-                                        if (File.Exists(fp)) throw new IOException("删除后文件仍存在");
-                                        ok++; bytes += size;
+                                        skip++; // 拒绝访问/占用/锁定
+                                        if (firstSkip == null)
+                                            firstSkip = fp + " Win32 错误 " + delErr;
                                     }
-                                    catch (UnauthorizedAccessException) { skip++; }
-                                    catch (IOException) { skip++; }
-                                    catch { fail++; }
+                                    else
+                                    {
+                                        fail++;
+                                        if (firstSkip == null)
+                                            firstSkip = fp + " Win32 错误 " + delErr;
+                                    }
                                     if (targets.Count > 0)
                                         showCleanProgress("清理中：" + c.Name + "（" + (ti + 1)
                                             + "/" + targets.Count + "）",
                                             (catIdx * 100 + (ti + 1) * 100 / targets.Count) / sel.Count,
                                             false);
+                                }
+                                if (firstSkip != null)
+                                {
+                                    notes.Add("跳过/失败首例：" + firstSkip);
+                                    Logger.Log("垃圾清理 " + c.Name
+                                        + " 跳过/失败聚合首例：" + firstSkip);
                                 }
                             }
                             finally
