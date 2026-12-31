@@ -1129,14 +1129,15 @@ namespace WinTune
             MintSearchPanel searchWrap = null;
             if (module == "系统优化")
             {
-                searchBox = new TextBox();
+                TextBox sbox = new TextBox();
+                searchBox = sbox;
                 searchWrap = new MintSearchPanel();
                 searchWrap.Location = new Point(12, 26);
                 searchWrap.Width = 320; searchWrap.Height = 32;
                 searchWrap.Cursor = Cursors.IBeam;
-                searchBox.BorderStyle = BorderStyle.None;
-                searchBox.BackColor = MintTheme.Salt;
-                SetPlaceholder(searchBox, "搜索");
+                sbox.BorderStyle = BorderStyle.None;
+                sbox.BackColor = MintTheme.Salt;
+                SetPlaceholder(sbox, "搜索");
                 if (searchTimer != null)
                 {
                     searchTimer.Stop(); searchTimer.Dispose(); searchTimer = null;
@@ -1144,23 +1145,24 @@ namespace WinTune
                 System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
                 searchTimer = timer;
                 timer.Interval = 250;
-                TextBox boxAtStart = searchBox;
+                TextBox boxAtStart = sbox;
                 timer.Tick += delegate { timer.Stop(); if (searchBox == boxAtStart && !boxAtStart.IsDisposed) RebuildList(); };
-                searchBox.TextChanged += delegate { timer.Stop(); timer.Start(); };
+                sbox.TextChanged += delegate { timer.Stop(); timer.Start(); };
                 // 页面销毁时释放 Timer，不留悬空 Tick；字段指向新
                 // Timer 时旧框的 Disposed 不得误杀新 Timer。
-                searchBox.Disposed += delegate
+                sbox.Disposed += delegate
                 {
                     timer.Stop(); timer.Dispose();
                     if (searchTimer == timer) searchTimer = null;
                 };
-                searchWrap.Controls.Add(searchBox);
-                searchWrap.Click += delegate { searchBox.Focus(); };
+                searchWrap.Controls.Add(sbox);
+                searchWrap.Click += delegate { if (!sbox.IsDisposed) sbox.Focus(); };
                 Action layoutSearch = delegate
                 {
-                    searchBox.Location = new Point(6,
-                        Math.Max(0, (searchWrap.ClientSize.Height - searchBox.PreferredHeight) / 2));
-                    searchBox.Width = Math.Max(40, searchWrap.ClientSize.Width - 12);
+                    if (sbox.IsDisposed || searchWrap.IsDisposed) return;
+                    sbox.Location = new Point(6,
+                        Math.Max(0, (searchWrap.ClientSize.Height - sbox.PreferredHeight) / 2));
+                    sbox.Width = Math.Max(40, searchWrap.ClientSize.Width - 12);
                 };
                 layoutSearch = DedupLayout(layoutSearch, searchWrap);
                 searchWrap.Resize += delegate { layoutSearch(); };
@@ -1437,14 +1439,16 @@ namespace WinTune
 
             Panel bottom = new Panel();
             bottom.Dock = DockStyle.Fill;
-            detailLabel = MakeLabel("勾选后点「优化」只优化勾选项；未勾选不还原。恢复默认：勾选后点「还原」。", 12, 6, 9.5f, false);
-            detailLabel.AutoSize = false; detailLabel.Width = 600; detailLabel.Height = 40;
-            bottom.Controls.Add(detailLabel);
+            Label detail = MakeLabel("勾选后点「优化」只优化勾选项；未勾选不还原。恢复默认：勾选后点「还原」。", 12, 6, 9.5f, false);
+            detailLabel = detail;
+            detail.AutoSize = false; detail.Width = 600; detail.Height = 40;
+            bottom.Controls.Add(detail);
             countLabel = MakeLabel("", 12, 50, 9.5f, true);
             bottom.Controls.Add(countLabel);
-            progress = new MintProgressBar();
-            progress.Location = new Point(12, 76); progress.Width = 300; progress.Height = 18;
-            bottom.Controls.Add(progress);
+            MintProgressBar prog = new MintProgressBar();
+            progress = prog;
+            prog.Location = new Point(12, 76); prog.Width = 300; prog.Height = 18;
+            bottom.Controls.Add(prog);
             Button checkAll = MakeButton("全选", 0, 68);
             checkAll.Click += delegate { CheckAllVisible(true); };
             Button uncheckAll = MakeButton("取消", 0, 68);
@@ -1472,8 +1476,8 @@ namespace WinTune
             {
                 int avail = VisibleAvail(bottom);
                 LayoutRightRow(bottom, 68, 12, avail, checkAll, uncheckAll, recommend, restoreChecked, applyPending);
-                progress.Width = Math.Max(80, checkAll.Left - 24);
-                detailLabel.Width = Math.Max(200, avail - 24);
+                if (!prog.IsDisposed) prog.Width = Math.Max(80, checkAll.Left - 24);
+                if (!detail.IsDisposed) detail.Width = Math.Max(200, avail - 24);
             };
             layoutBottom = DedupLayout(layoutBottom, bottom, page);
             bottom.Resize += delegate { layoutBottom(); };
@@ -1481,34 +1485,37 @@ namespace WinTune
             layoutBottom();
             page.Controls.Add(bottom, 0, 2);
 
-            list = new MintGroupListView();
-            list.Dock = DockStyle.Fill;
-            list.View = View.Details;
-            list.CheckBoxes = true;
-            list.FullRowSelect = true;
-            list.GridLines = true;
-            list.Columns.Add("项目", 380);
-            list.Columns.Add("状态", 90);
-            list.Columns.Add("说明", 560);
+            // 本地捕获：切页时字段 list 先置 null 再 Dispose 旧页，
+            // 旧列表 Resize 等回调若引用字段会空引用（2027-01-01 日志）。
+            MintGroupListView lv = new MintGroupListView();
+            list = lv;
+            lv.Dock = DockStyle.Fill;
+            lv.View = View.Details;
+            lv.CheckBoxes = true;
+            lv.FullRowSelect = true;
+            lv.GridLines = true;
+            lv.Columns.Add("项目", 380);
+            lv.Columns.Add("状态", 90);
+            lv.Columns.Add("说明", 560);
             // 说明列拉满剩余宽度：原固定 380+90+560 超视口，
             // 横向滚动条常驻、说明永远看不全。
-            list.Resize += delegate
+            lv.Resize += delegate
             {
-                if (list.Columns.Count < 3) return;
-                int w = list.ClientSize.Width - 380 - 90
+                if (lv.IsDisposed || lv.Columns.Count < 3) return;
+                int w = lv.ClientSize.Width - 380 - 90
                     - SystemInformation.VerticalScrollBarWidth - 4;
-                if (w > 200 && list.Columns[2].Width != w)
-                    list.Columns[2].Width = w;
+                if (w > 200 && lv.Columns[2].Width != w)
+                    lv.Columns[2].Width = w;
             };
-            list.ShowGroups = true;
+            lv.ShowGroups = true;
             // 组标题行不是项目：万一触发勾选也直接取消；点组标题走整组切换
-            list.ItemCheck += delegate(object sender, ItemCheckEventArgs e)
+            lv.ItemCheck += delegate(object sender, ItemCheckEventArgs e)
             {
-                if (list.Items[e.Index].Tag as TuneItem == null)
+                if (e.Index < 0 || e.Index >= lv.Items.Count || lv.Items[e.Index].Tag as TuneItem == null)
                     e.NewValue = e.CurrentValue;
             };
-            ((MintGroupListView)list).GroupAreaClicked += ToggleGroupAt;
-            list.ItemChecked += delegate(object sender, ItemCheckedEventArgs e)
+            lv.GroupAreaClicked += ToggleGroupAt;
+            lv.ItemChecked += delegate(object sender, ItemCheckedEventArgs e)
             {
                 if (rebuilding) return;
                 TuneItem t = e.Item.Tag as TuneItem;
@@ -1528,23 +1535,23 @@ namespace WinTune
                 else pendingChecks[t.Id] = true;
                 UpdatePendingLabel();
             };
-            list.SelectedIndexChanged += delegate
+            lv.SelectedIndexChanged += delegate
             {
-                if (list.SelectedItems.Count > 0)
+                if (!lv.IsDisposed && lv.SelectedItems.Count > 0)
                 {
-                    TuneItem t = list.SelectedItems[0].Tag as TuneItem;
-                    if (t != null) detailLabel.Text = t.Name + "：" + t.Description;
+                    TuneItem t = lv.SelectedItems[0].Tag as TuneItem;
+                    if (t != null && detailLabel != null && !detailLabel.IsDisposed) detailLabel.Text = t.Name + "：" + t.Description;
                 }
             };
-            list.DoubleClick += delegate
+            lv.DoubleClick += delegate
             {
-                if (list.SelectedItems.Count > 0)
+                if (!lv.IsDisposed && lv.SelectedItems.Count > 0)
                 {
-                    TuneItem t = list.SelectedItems[0].Tag as TuneItem;
+                    TuneItem t = lv.SelectedItems[0].Tag as TuneItem;
                     if (t != null) ShowDetail(t);
                 }
             };
-            page.Controls.Add(list, 0, 1);
+            page.Controls.Add(lv, 0, 1);
             RebuildList();
         }
 
