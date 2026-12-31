@@ -784,11 +784,11 @@ namespace WinTune
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig")));
             // 清理组织管理：清单与检测共用 OrgPolicy 定义。全部勾选后点应用，
             // 顺序为策略键（含本地组策略文件）-> Edge -> MDM，完成后注销/重启生效。
-            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略与限制注册表项（含本地组策略文件）", "删除 Policies\\Microsoft 策略键与本地组策略文件（Registry.pol 等，含 WOW6432Node），解除组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_policy", "组策略", "清理组策略组织", "删除 Policies\\Microsoft 策略键与本地组策略文件（Registry.pol 等，含 WOW6432Node），解除组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.PolicyCleanCommand(), null, 600));
-            L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理 Edge 浏览器策略注册表项", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_edge_policy", "浏览器策略", "清理Edge组织", "删除 Edge 与 EdgeUpdate 策略键（含 WOW6432Node），解除浏览器组织管理；已优化项自己写的策略值自动跳过保留。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.EdgeCleanCommand(), null, 300));
-            L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理 MDM 与组织登记残留", "只删登记/策略子键：有效 MDM 登记（ProviderID/UPN）、PolicyManager\\current 策略（保留 providers/default 骨架与 knobs）、OMADM 账户、DMClient 登记 GUID、EnterpriseResourceManager 登记 GUID、WorkplaceJoin 租户与 EnterpriseMgmt 计划任务，绝不整键删系统骨架根（整键删会让 Windows 设置闪退）。不备份直接删，删不掉的取所有权重试并逐项回读，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，还原时不恢复。", CA, A, LO, ""),
+            L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理MDM组织", "只删登记/策略子键：有效 MDM 登记（ProviderID/UPN）、PolicyManager\\current 策略（保留 providers/default 骨架与 knobs）、OMADM 账户、DMClient 登记 GUID、EnterpriseResourceManager 登记 GUID、WorkplaceJoin 租户与 EnterpriseMgmt 计划任务，绝不整键删系统骨架根（整键删会让 Windows 设置闪退）。不备份直接删，删不掉的取所有权重试并逐项回读，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.MdmCleanCommand(), null, 900));
 
 

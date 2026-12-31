@@ -14,7 +14,7 @@ namespace WinTune
     public static class OrgPolicy
     {
         // 策略树整树清理：SOFTWARE\Policies\Microsoft 下全部子键
-        // （Edge/EdgeUpdate 除外，归「清理 Edge 策略」项），含 WOW6432Node
+        // （Edge/EdgeUpdate 除外，归「清理Edge组织」项），含 WOW6432Node
         // 镜像。旧版逐根列清单（Explorer/Search/Appx/Printers…），漏列的根
         // （如新版 Windows 新增的策略根）检测不到也删不掉，设置页组织提示
         // 一直残留（2026-12-31 搜索页/高级应用设置实测：检测只剩 Printers
@@ -1286,7 +1286,7 @@ namespace WinTune
             else if (startCount == 0) sb.AppendLine("  读取失败，未知（不算无）");
             sb.AppendLine();
 
-            // 组策略残留（与「清理组策略」项同清单：策略根 + 限制值 +
+            // 组策略残留（与「清理组策略组织」项同清单：策略根 + 限制值 +
             // DisallowRun/RestrictRun + 更新 UX 暂停值，含两个 HKCU）
             sb.AppendLine("[组策略残留 " + CountText(policyCount) + " 个值]");
             omitted = 0;
@@ -1322,7 +1322,7 @@ namespace WinTune
             catch { scanReadFailed = true; sb.AppendLine("  WindowsSelfHost 读取失败，未知"); }
             sb.AppendLine();
 
-            // Edge 策略（与「清理 Edge 策略」项同清单）
+            // Edge 策略（与「清理Edge组织」项同清单）
             sb.AppendLine("[Edge 策略残留 " + CountText(edgeCount) + " 个值]");
             omitted = 0;
             foreach (HiveRef h in PolicyHives())
