@@ -109,17 +109,8 @@ namespace WinTune
             "StartLayoutFile", "NoChangeStartMenu", "NoRecentDocsHistory",
             "NoRecentDocsMenu", "NoStartMenuAllPrograms", "DisableWindowsConsumerFeatures",
         };
-        // MDM / 组织登记残留（整键删）
-        static readonly string[] MdmHklmRoots = new string[]
-        {
-            @"SOFTWARE\Microsoft\Enrollments",
-            @"SOFTWARE\Microsoft\Provisioning\OMADM",
-            @"SOFTWARE\Microsoft\Provisioning\SyncML",
-            @"SOFTWARE\Microsoft\PolicyManager",
-            @"SOFTWARE\Microsoft\EnterpriseResourceManager",
-            @"SOFTWARE\Microsoft\DMClient",
-            @"SOFTWARE\Microsoft\WorkplaceJoin",
-        };
+        // MDM / 组织登记根（系统骨架，绝不整键删，只删登记/策略子键，
+        // 见 MdmCleanCommand；整键删 PolicyManager 等会让设置闪退）
         // Windows Update UX Settings 里的暂停/目标版本残留（更新页组织管理来源）
         static readonly string[] UxSettingsValues = new string[]
         {
@@ -471,20 +462,24 @@ namespace WinTune
 
         public static string MdmCleanCommand()
         {
-            List<string> roots = new List<string>();
-            foreach (string rel in MdmHklmRoots) roots.Add("HKLM:\\" + rel);
-            roots.Add(@"HKCU:\Software\Microsoft\Enrollments");
+            // 只删登记/策略子键，绝不整键删系统骨架根：
+            // PolicyManager 含 providers/default（CSP 注册表）、Enrollments
+            // 含 EnrollmentState/Type、Provisioning\SyncML 是默认 URI 表、
+            // DMClient/EnterpriseResourceManager/WorkplaceJoin 也是系统
+            // 常驻根，整键删除后 Windows 设置会闪退（2026-12-31 实测）。
+            // 清理范围与残留计数口径对齐：有效登记（ProviderID/UPN）、
+            // PolicyManager\current 策略（保留 knobs 电源默认值）、
+            // WorkplaceJoin 租户，外加 OMADM 账户/DMClient 登记 GUID/
+            // EnterpriseResourceManager 子键。删前整键备份，删不掉取
+            // 所有权重试，仍残留如实记失败，不再用 SYSTEM 任务整根删。
+            List<string> enrollRoots = new List<string>();
+            enrollRoots.Add(@"HKLM:\SOFTWARE\Microsoft\Enrollments");
+            enrollRoots.Add(@"HKCU:\Software\Microsoft\Enrollments");
             string sid = DesktopSid();
-            if (sid.Length > 0) roots.Add("Registry::HKEY_USERS\\" + sid + @"\Software\Microsoft\Enrollments");
-            // MDM 键归 SYSTEM 所有且 PolicyManager 树很大：先备份+普通删，
-            // 删不掉的取所有权重试，仍残留的用 SYSTEM 计划任务删（SYSTEM
-            // 是这些键的所有者，不受 ACL 限制），最后逐键验证，仍在的
-            // 进失败清单如实报告，不假装成功。SYSTEM 任务用唯一名/唯一
-            // 脚本与结果文件，查任务结果并等其真正结束才删任务与脚本；
-            // 超时不删（留待排查）并记失败。dmwappushservice 按原状态
-            // 快照恢复（原运行才重启，原停止保持停止），pending 等终态。
-            return PsCommand("$r=@(" + PsQuoteList(roots) + "); "
-                + "$svc=Get-Service dmwappushservice -ea 0; "
+            if (sid.Length > 0) enrollRoots.Add("Registry::HKEY_USERS\\" + sid + @"\Software\Microsoft\Enrollments");
+            string script =
+                // 停 dmwappushservice 防清理中途重写登记键，按原状态恢复
+                "$svc=Get-Service dmwappushservice -ea 0; "
                 + "$wasRunning=$false; "
                 + "if($null -ne $svc){ try{ if($svc.Status -eq 'StartPending'){ $svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $svc.Refresh() } "
                 + "elseif($svc.Status -eq 'StopPending'){ $svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)); $svc.Refresh() }; "
@@ -492,54 +487,43 @@ namespace WinTune
                 + "if($wasRunning){ Stop-Service dmwappushservice -Force -ea Stop; "
                 + "$svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) } } "
                 + "catch{ $fails+=('停 dmwappushservice: '+$_) } }; "
-                + "$left=@(); "
-                + "foreach($k in $r){ try{ $exists=Test-Path $k -ea Stop } "
-                + "catch{ $fails+=('读取失败,未删除 '+$k+' : '+$_); continue }; "
-                + "if($exists){ if(Bak $k){ "
-                + "try{Remove-Item $k -Recurse -Force -ea Stop} "
-                + "catch{ OwnKey $k; "
-                + "try{Remove-Item $k -Recurse -Force -ea Stop} "
-                + "catch{ $left+=$k } }; "
-                + "try{ if((Test-Path $k -ea Stop) -and ($left -notcontains $k)){ $left+=$k } } "
-                + "catch{ $fails+=($k+' : 删除后回读失败 '+$_) } } } }; "
-                + "if($left.Count -gt 0){ "
-                + "$uid=[Guid]::NewGuid().ToString('N').Substring(0,12); "
-                + "$tn='WinTuneMdmClean-'+$uid; "
-                + "$sp=$env:SystemRoot+'\\Temp\\WinTuneMdmClean-'+$uid+'.ps1'; "
-                + "$rp2=$env:SystemRoot+'\\Temp\\WinTuneMdmClean-'+$uid+'.result'; "
-                + "$lines=@('$res=@(); $bad=0'); foreach($k in $left){ "
-                + "$lines+=('try{ Remove-Item '''+$k+''' -Recurse -Force -ea Stop; "
-                + "if(Test-Path '''+$k+'''){ $res+=(''FAIL still-exists ''+'''+$k+'''); $bad++ } "
-                + "else{ $res+=(''OK ''+'''+$k+''') } }catch{ $res+=(''FAIL ''+'''+$k+''' +'' ''+$_); $bad++ }') }; "
-                + "$lines+=('Set-Content '''+$rp2+''' -Value $res -Encoding UTF8'); "
-                + "$lines+=('exit $bad'); "
-                + "try{ Set-Content $sp -Value $lines -Encoding ASCII -ea Stop } "
-                + "catch{ $fails+=('写 SYSTEM 脚本失败: '+$_) }; "
-                + "if(Test-Path $sp){ "
-                + "& schtasks.exe /create /tn $tn "
-                + "/tr ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File '+$sp) "
-                + "/sc once /st 00:00 /ru SYSTEM /f >$null; "
-                + "if($LASTEXITCODE -ne 0){ $fails+=('创建 SYSTEM 任务 '+$tn+' 失败,残留未删: '+($left -join '; ')); "
-                + "Remove-Item $sp -Force -ea 0 } "
-                + "else{ & schtasks.exe /run /tn $tn >$null; "
-                + "if($LASTEXITCODE -ne 0){ $fails+=('启动 SYSTEM 任务 '+$tn+' 失败') }; "
-                + "$wait=0; $finished=$false; "
-                + "while($wait -lt 300){ $task=Get-ScheduledTask -TaskName $tn -ea 0; "
-                + "if((Test-Path $rp2) -and $null -ne $task -and $task.State -ne 'Running'){ $finished=$true; break }; "
-                + "if($null -eq $task){ break }; Start-Sleep -Seconds 1; $wait++ }; "
-                + "if(-not $finished){ $fails+=('SYSTEM 任务 '+$tn+' 未在 300 秒内结束,任务与脚本保留: '+$sp) } "
-                + "else{ $info=Get-ScheduledTaskInfo -TaskName $tn -ea 0; "
-                + "$lr=if($null -ne $info){$info.LastTaskResult}else{'未知'}; "
-                + "Write-Output ('SYSTEM 任务 '+$tn+' 结果码 '+$lr); "
-                + "Get-Content $rp2 -ea 0 | ForEach-Object { Write-Output ('  '+$_) }; "
-                + "if($lr -ne 0){ $fails+=('SYSTEM 任务 '+$tn+' 结果码 '+$lr) }; "
-                + "& schtasks.exe /delete /tn $tn /f >$null; "
-                + "if($LASTEXITCODE -ne 0){ $fails+=('删除 SYSTEM 任务 '+$tn+' 失败,请手动删除') }; "
-                + "Remove-Item $sp,$rp2 -Force -ea 0 } } }; "
-                + "foreach($k in $left){ try{ if(Test-Path $k -ea Stop){ "
-                + "$fails+=($k+' : SYSTEM 任务删后仍存在,注销/重启后重试') } "
-                + "else{ Write-Output ('SYSTEM 已删 '+$k) } } "
-                + "catch{ $fails+=($k+' : 清理后回读失败 '+$_) } } }; "
+                // DelSub：备份父键后按谓词删子键；DelVals：删键下全部值
+                + "function DelSub($k,$pred){ try{$e=Test-Path $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return}; "
+                + "if(-not $e){return}; if(-not(Bak $k)){return}; "
+                + "foreach($s in @((gi $k -ea Stop).GetSubKeyNames())){ $full=$k+'\\'+$s; $do=$false; "
+                + "try{$do=[bool](& $pred $s $full)}catch{$do=$false}; if($do){ "
+                + "try{ri $full -Recurse -Force -ea Stop}catch{OwnKey $full; "
+                + "try{ri $full -Recurse -Force -ea Stop}catch{Fail($full+':'+$_)}}; "
+                + "try{if(Test-Path $full -ea Stop){Fail($full+':删后仍存在')}}"
+                + "catch{Fail($full+':删后回读失败 '+$_)} } } }; "
+                + "function DelVals($k){ try{$e=Test-Path $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return}; "
+                + "if(-not $e){return}; if(-not(Bak $k)){return}; "
+                + "foreach($v in @((gi $k -ea Stop).GetValueNames())){DelVal $k $v} }; "
+                // 有效 MDM 登记子键（保留 EnrollmentState/Type 骨架）
+                + "$r=@(" + PsQuoteList(enrollRoots) + "); "
+                + "foreach($k in $r){ DelSub $k {param($s,$f) $v=gp $f -ea 0; "
+                + "($null -ne $v) -and (($v.ProviderID) -or ($v.UPN))} }; "
+                // PolicyManager 当前策略（保留 providers/default/current
+                // 骨架与 knobs 电源默认值）
+                + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\PolicyManager\\current\\device' "
+                + "{param($s,$f) $s -ne 'knobs'}; "
+                + "DelVals 'HKLM:\\SOFTWARE\\Microsoft\\PolicyManager\\current\\device'; "
+                + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\PolicyManager\\current\\user' "
+                + "{param($s,$f) $true}; "
+                + "DelVals 'HKLM:\\SOFTWARE\\Microsoft\\PolicyManager\\current\\user'; "
+                // OMADM 登记账户（保留 Provisioning/SyncML 默认 URI 表）
+                + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\Provisioning\\OMADM\\Accounts' "
+                + "{param($s,$f) $true}; "
+                // DMClient 登记 GUID 子键（保留根与 Poll 等系统子键）
+                + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\DMClient' "
+                + "{param($s,$f) $s -match '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'}; "
+                // EnterpriseResourceManager 子键（保留根）
+                + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\EnterpriseResourceManager' "
+                + "{param($s,$f) $true}; "
+                // WorkplaceJoin 租户登记（保留根）
+                + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\WorkplaceJoin\\JoinInfo' "
+                + "{param($s,$f) $v=gp $f -ea 0; "
+                + "($null -ne $v) -and (($v.TenantId) -or ($v.UserEmail))}; "
                 + "if($wasRunning){ try{ Start-Service dmwappushservice -ea Stop; "
                 + "$svc=Get-Service dmwappushservice -ea Stop; "
                 + "$svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $svc.Refresh(); "
@@ -558,20 +542,17 @@ namespace WinTune
                 + "Unregister-ScheduledTask -InputObject $x -Confirm:$false -ea Stop; "
                 + "$still=Get-ScheduledTask -TaskPath $x.TaskPath -TaskName $x.TaskName -ea 0; "
                 + "if($null -ne $still){ $fails+=('任务 '+$x.TaskPath+$x.TaskName+' 注销后仍存在') } } "
-                + "catch{ $fails+=('任务 '+$x.TaskPath+$x.TaskName+':'+$_) } }; ");
+                + "catch{ $fails+=('任务 '+$x.TaskPath+$x.TaskName+':'+$_) } }; ";
+            return PsCommand(script);
         }
 
         // 本地组策略文件：只删 Registry.pol（先整目录备份），gpupdate 后不再重新应用。
         // 同时清组策略历史/状态缓存。域下发的策略不在此文件里，删了也会被重新下发。
         public static string LocalGpoCleanCommand()
         {
-            List<string> hist = new List<string>();
-            string[] histRel = new string[]
-            {
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History",
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\State",
-            };
-            AddPsPaths(hist, histRel, true);
+            // 不删 Group Policy\History/State：那是 gpclient 常驻状态键，
+            // 整键删会让组策略/设置状态异常；删 Registry.pol 已足够，
+            // gpupdate 后状态由系统自行重建。
             string script =
                 "$g=Join-Path $env:SystemDrive ('WinTune-GPO-Backup-'+(Get-Date -Format yyyyMMdd-HHmmss-fff)+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8)); "
                 + "$src=@(($env:SystemRoot+'\\System32\\GroupPolicy'),($env:SystemRoot+'\\System32\\GroupPolicyUsers')); "
@@ -597,8 +578,7 @@ namespace WinTune
                 + "try{ $leftPol=@(Get-ChildItem $s -Recurse -Filter Registry.pol -Force -ErrorAction Stop); "
                 + "if($leftPol.Count -gt 0){ $fails+=($s+' : 残留 Registry.pol '+$leftPol.Count+' 个') } } "
                 + "catch{ $fails+=($s+' : Registry.pol 残留回读失败 '+$_.Exception.Message) } } } }; "
-                + "if(Test-Path $g){ Write-Output ('组策略文件备份目录: '+$g) }; "
-                + "$r=@(" + PsQuoteList(hist) + "); foreach($k in $r){DelKey $k}; ";
+                + "if(Test-Path $g){ Write-Output ('组策略文件备份目录: '+$g) }; ";
             return PsCommand(script);
         }
 
