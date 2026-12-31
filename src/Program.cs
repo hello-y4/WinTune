@@ -163,10 +163,10 @@ namespace WinTune
                 "sys_no_ceip", "sys_hide_action_center", "sec_remote_assist_off", "net_delivery_opt_off", "net_no_metered",
                 "sys_no_defrag_schedule", "sys_no_crash_dump", "sys_no_uac_shield", "sys_no_homegroup",
                 "power_no_hibernate", "sys_win11_classic_menu", "sec_smartscreen_off", "net_ipv6_off",
-                "sys_no_recent_docs", "sys_skip_ie_first_run", "sys_desktop_this_pc", "sys_desktop_user_folder",
+                "sys_skip_ie_first_run", "sys_desktop_this_pc", "sys_desktop_user_folder",
                 "sys_taskbar_combine", "sys_tray_all_icons", "sys_no_search_ad", "tb_search_icon",
                 "sys_no_shortcut_suffix", "sys_no_shortcut_arrow", "exp_ext", "sys_no_search_index",
-                "sys_no_troubleshoot_svc", "sys_sysmain_delayed", "sys_no_item_checkbox", "sys_cmd_context_menu", "sys_small_taskbar_icons", "sys_no_download_warning", "sys_no_transparency", "sys_always_scrollbars", "sys_no_animation", "sys_open_maximized", "sys_notify_duration", "sys_ime_default_english", "sys_no_update_reboot", "sys_no_first_logon_anim", "sys_no_lock_screen", "sys_skip_lock_to_desktop", "sys_hide_task_view", "sys_hide_security_center_icon", "tb_hide_news", "tb_hide_widgets", "sys_no_reserved_storage", "sys_remove_onedrive", "sys_mergeide", "sys_no_crash_reboot", "sys_usb_power_off_remove", "sys_no_boot_autochk" };
+                "sys_no_troubleshoot_svc", "sys_sysmain_delayed", "sys_no_item_checkbox", "sys_cmd_context_menu", "sys_small_taskbar_icons", "sys_no_transparency", "sys_always_scrollbars", "sys_no_animation", "sys_open_maximized", "sys_notify_duration", "sys_ime_default_english", "sys_no_first_logon_anim", "sys_hide_task_view", "sys_hide_security_center_icon", "tb_hide_news", "tb_hide_widgets", "sys_no_reserved_storage", "sys_remove_onedrive", "sys_mergeide", "sys_no_crash_reboot", "sys_usb_power_off_remove", "sys_no_boot_autochk" };
             string[] secOnly = new string[] {
                 "svc_bitlocker_off", "sec_firewall_off", "sec_defender_off", "sec_wu_service_off", "sec_no_auto_driver" };
             List<TuneItem> filtered = new List<TuneItem>();
@@ -1145,7 +1145,7 @@ namespace WinTune
                         "sc.exe config SecurityHealthService start= disabled", "sc.exe stop SecurityHealthService",
                         "sc.exe config wscsvc start= disabled", "sc.exe stop wscsvc",
                         "reg.exe delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v SecurityHealth /f",
-                        "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender Security Center\\Systray\" /v HideSystray /t REG_DWORD /d 1 /f",
+                        "reg.exe delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender Security Center\\Systray\" /v HideSystray /f",
                         "taskkill.exe /im SecurityHealthSystray.exe /f" },
                     new string[] {
                         "sc.exe config SecurityHealthService start= demand", "sc.exe start SecurityHealthService",
@@ -1157,8 +1157,8 @@ namespace WinTune
                         "sc.exe config wuauserv start= disabled", "sc.exe stop wuauserv",
                         "sc.exe config UsoSvc start= disabled", "sc.exe stop UsoSvc",
                         "sc.exe config WaaSMedicSvc start= disabled", "sc.exe stop WaaSMedicSvc",
-                        "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\" /v NoAutoUpdate /t REG_DWORD /d 1 /f",
-                        "reg.exe add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\" /v AUOptions /t REG_DWORD /d 1 /f",
+                        "reg.exe delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\" /v NoAutoUpdate /f",
+                        "reg.exe delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\" /v AUOptions /f",
                         "schtasks.exe /change /tn \"\\Microsoft\\Windows\\UpdateOrchestrator\\Schedule Scan\" /disable",
                         "schtasks.exe /change /tn \"\\Microsoft\\Windows\\UpdateOrchestrator\\USO_UxBroker\" /disable",
                         "schtasks.exe /change /tn \"\\Microsoft\\Windows\\WindowsUpdate\\Scheduled Start\" /disable" },

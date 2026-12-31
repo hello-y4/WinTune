@@ -18,6 +18,11 @@ namespace WinTune
         // Absent value already behaves as optimized (system default is the
         // optimized state, e.g. game mode / admin shares / ClearType).
         public bool AbsentOptimized;
+        // CleanupOnly: old policy residue that must stay absent in BOTH
+        // directions (optimize deletes it, restore must not recreate it).
+        // Absent = neutral for state (neither optimized nor default);
+        // present = 自定义 so applying the item cleans it up.
+        public bool CleanupOnly;
         public RegEntry(string hive, string path, string name, string kind, string opt, string def)
         { Hive = hive; Path = path; Name = name; Kind = kind; Optimized = opt; Default = def; }
     }
@@ -167,6 +172,13 @@ namespace WinTune
         static TuneItem Any(TuneItem t) { t.DetectAny = true; return t; }
         static TuneItem Probe(TuneItem t, string probe) { t.StateProbe = probe; return t; }
         static RegEntry Abs(RegEntry e) { e.AbsentOptimized = true; return e; }
+        // Old policy residue: delete on optimize, never recreate on restore.
+        static RegEntry DelPol(string hive, string path, string name)
+        { RegEntry e = new RegEntry(hive, path, name, "DWORD", null, null);
+          e.AbsentOptimized = true; e.CleanupOnly = true; return e; }
+        static RegEntry DelPolS(string hive, string path, string name)
+        { RegEntry e = new RegEntry(hive, path, name, "STRING", null, null);
+          e.AbsentOptimized = true; e.CleanupOnly = true; return e; }
         static TuneItem Lap(TuneItem t) { t.LaptopOnly = true; return t; }
         static TuneItem Dsk(TuneItem t) { t.DesktopOnly = true; return t; }
 
@@ -195,8 +207,7 @@ namespace WinTune
             L.Add(I("exp_separate_proc", "资源管理器", "独立进程打开文件夹窗口", "每个文件夹窗口独立进程，一个崩溃不拖垮全部，内存占用略增。", OP, A, LO, "", D("HKCU", ADV, "SeparateProcess", 1, 0)));
             L.Add(I("exp_persist", "资源管理器", "登录时恢复上次文件夹窗口", "重启/注销后自动恢复之前打开的文件夹。", OP, A, LO, "", D("HKCU", ADV, "PersistBrowsers", 1, 0)));
             L.Add(I("exp_no_infotip", "资源管理器", "关闭文件悬停提示", "鼠标悬停文件不再弹出信息提示。", OP, A, EX, "", D("HKCU", ADV, "ShowInfoTip", 0, 1)));
-            L.Add(I("exp_icons_only", "资源管理器", "只显示图标不显示缩略图", "图片/视频只显示通用图标，打开大文件夹更快。", OP, A, EX, "gaming", D("HKCU", ADV, "IconsOnly", 1, 0)));
-            L.Add(I("exp_no_net_thumb", "资源管理器", "禁止网络文件夹缩略图缓存", "不在网络共享里生成 thumbs.db。", OP, A, IM, "", D("HKCU", POL_EXP, "DisableThumbsDBOnNetworkFolders", 1, null)));
+            L.Add(I("exp_icons_only", "资源管理器", "只显示图标不显示缩略图", "图片/视频只显示通用图标，打开大文件夹更快。", OP, A, EX, "gaming", D("HKCU", ADV, "IconsOnly", 1, 0), DelPol("HKCU", POL_EXP, "DisableThumbsDBOnNetworkFolders")));
             L.Add(I("exp_thumb_quality", "资源管理器", "缩略图质量设为最高", "缩略图按 100% 质量生成，缓存体积略增。", OP, A, EX, "", D("HKCU", EXP, "ThumbnailQuality", 100, null)));
             L.Add(I("exp_icon_cache", "资源管理器", "增大图标缓存", "图标缓存上限提高到 4096，减少图标白板/重载。", OP, A, LO, "", S("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer", "Max Cached Icons", "4096", null)));
             L.Add(I("exp_folder_sniff", "资源管理器", "关闭文件夹类型自动嗅探", "所有文件夹按通用类型打开，解决下载目录等打开慢。", OP, A, EX, "conservative,gaming",
@@ -204,7 +215,9 @@ namespace WinTune
             L.Add(I("exp_no_share_wizard", "资源管理器", "关闭共享向导", "共享时使用高级共享界面。", OP, A, EX, "", D("HKCU", ADV, "SharingWizardOn", 0, 1)));
             L.Add(I("exp_encrypt_color", "资源管理器", "加密/压缩文件彩色显示", "NTFS 加密显示绿色、压缩显示蓝色。", OP, A, EX, "", D("HKCU", ADV, "ShowEncryptCompressedColor", 1, 0)));
             L.Add(I("exp_preview_handlers", "资源管理器", "预览窗格显示预览处理程序", "预览窗格可预览文档内容。", OP, A, EX, "", D("HKCU", ADV, "ShowPreviewHandlers", 1, 0)));
-            L.Add(I("exp_confirm_delete", "资源管理器", "删除文件时显示确认对话框", "按 Delete 删除前先确认，防误删。", OP, A, EX, "", D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "ConfirmFileDelete", 1, 0)));
+            L.Add(Probe(Cmd(I("exp_confirm_delete", "资源管理器", "删除文件时显示确认对话框", "按 Delete 删除前先确认，防误删。改回收站属性普通设置（ShellState）并删除旧策略残留。还原时关闭确认。", OP, A, EX, ""),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; $root=\"Registry::HKEY_USERS\\$sid\"; Remove-ItemProperty -LiteralPath ($root+'\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer') -Name ConfirmFileDelete -ErrorAction SilentlyContinue; $k=$root+'\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer'; $b=(Get-ItemProperty -LiteralPath $k -Name ShellState -ErrorAction Stop).ShellState; if($b.Length -lt 5){ Write-Output 'ShellState 长度异常'; exit 1 }; $b[4]=$b[4] -band (-bnot 4); Set-ItemProperty -LiteralPath $k -Name ShellState -Value $b -Type Binary; $v=(Get-ItemProperty -LiteralPath $k -Name ShellState).ShellState; Write-Output ('ShellState[4]='+[int]$v[4]); exit 0\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; $root=\"Registry::HKEY_USERS\\$sid\"; Remove-ItemProperty -LiteralPath ($root+'\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer') -Name ConfirmFileDelete -ErrorAction SilentlyContinue; $k=$root+'\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer'; $b=(Get-ItemProperty -LiteralPath $k -Name ShellState -ErrorAction Stop).ShellState; if($b.Length -lt 5){ Write-Output 'ShellState 长度异常'; exit 1 }; $b[4]=$b[4] -bor 4; Set-ItemProperty -LiteralPath $k -Name ShellState -Value $b -Type Binary; $v=(Get-ItemProperty -LiteralPath $k -Name ShellState).ShellState; Write-Output ('ShellState[4]='+[int]$v[4]); exit 0\""), "shellstate_confirm"));
             L.Add(I("exp_hide_gallery", "资源管理器", "隐藏导航窗格「图库」", "Win11 导航窗格不再显示图库。", OP, W11, EX, "",
                 D("HKCU", @"Software\Classes\CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}", "IsPinnedToNameSpaceTree", 0, 1)));
             L.Add(I("exp_hide_home", "资源管理器", "隐藏导航窗格「主页」", "Win11 导航窗格不再显示主页。", OP, W11, EX, "",
@@ -235,8 +248,6 @@ namespace WinTune
             L.Add(I("tb_align_left", "任务栏/开始/搜索", "任务栏图标靠左对齐", "Win11 任务栏恢复靠左。", OP, W11, EX, "", D("HKCU", ADV, "TaskbarAl", 0, 1)));
             L.Add(I("tb_hide_widgets", "任务栏/开始/搜索", "隐藏小组件按钮", "隐藏任务栏小组件/资讯入口。", SF, W11, EX, "conservative,privacy", D("HKCU", ADV, "TaskbarDa", 0, 1)));
             L.Add(I("tb_hide_chat", "任务栏/开始/搜索", "隐藏聊天按钮", "隐藏任务栏 Teams 聊天图标。", SF, W11, EX, "conservative,privacy", D("HKCU", ADV, "TaskbarMn", 0, 1)));
-            L.Add(I("tb_hide_meetnow", "任务栏/开始/搜索", "隐藏 Meet Now 图标", "隐藏 Win10 任务栏 Meet Now 图标。", SF, W10, EX, "conservative,privacy",
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "HideSCAMeetNow", 1, null)));
             L.Add(I("tb_hide_news", "任务栏/开始/搜索", "关闭资讯和兴趣", "关闭 Win10 任务栏资讯和兴趣。", SF, W10, EX, "conservative,privacy",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Feeds", "ShellFeedsTaskbarViewMode", 2, 0)));
             L.Add(I("tb_search_hide", "任务栏/开始/搜索", "隐藏任务栏搜索框", "任务栏不显示搜索框/图标，Win+S 仍可搜索。", OP, A, EX, "",
@@ -254,12 +265,12 @@ namespace WinTune
             L.Add(I("start_no_recommend", "任务栏/开始/搜索", "开始菜单关闭推荐内容", "Win11 开始菜单不显示推荐的文件和应用。", SF, W11, EX, "conservative,privacy",
                 D("HKCU", ADV, "Start_IrisRecommendations", 0, 1)));
             L.Add(I("start_more_pins", "任务栏/开始/搜索", "开始菜单更多固定项布局", "Win11 开始菜单固定区占更多行。", OP, W11, EX, "", D("HKCU", ADV, "Start_Layout", 1, 0)));
-            L.Add(I("start_no_track_docs", "任务栏/开始/搜索", "关闭最近打开文档跟踪", "开始菜单和跳转列表不再记录最近文档。", SF, A, EX, "privacy", D("HKCU", ADV, "Start_TrackDocs", 0, 1)));
+            L.Add(I("start_no_track_docs", "任务栏/开始/搜索", "关闭最近打开文档跟踪", "开始菜单和跳转列表不再记录最近文档。", SF, A, EX, "privacy", D("HKCU", ADV, "Start_TrackDocs", 0, 1), DelPol("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoRecentDocsHistory")));
             L.Add(I("start_no_track_progs", "任务栏/开始/搜索", "关闭最常用应用跟踪", "开始菜单不再按使用频率排应用。", OP, A, EX, "privacy", D("HKCU", ADV, "Start_TrackProgs", 0, 1)));
             L.Add(I("start_no_account_notice", "任务栏/开始/搜索", "关闭开始菜单账户通知", "开始菜单不再弹账户相关推广通知。", SF, W11, EX, "conservative,privacy",
                 D("HKCU", ADV, "Start_AccountNotifications", 0, 1)));
-            L.Add(Any(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议与动态搜索框亮点）。", SF, A, EX, "conservative,privacy",
-                D("HKCU", POL_EXP, "DisableSearchBoxSuggestions", 1, null),
+            L.Add(Any(I("search_no_web", "任务栏/开始/搜索", "搜索关闭联网结果", "开始菜单搜索不再联网搜 Bing，只搜本机（同时关闭搜索框建议与动态搜索框亮点）。写普通配置键并删除旧策略残留。", SF, A, EX, "conservative,privacy",
+                DelPol("HKCU", POL_EXP, "DisableSearchBoxSuggestions"),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", 0, 1))));
             L.Add(I("alttab_no_edge", "任务栏/开始/搜索", "Alt+Tab 不显示 Edge 标签页", "Alt+Tab 只切换窗口，不混入浏览器标签。", OP, A, IM, "", D("HKCU", ADV, "MultiTaskingAltTabFilter", 3, 0)));
@@ -315,16 +326,8 @@ namespace WinTune
             L.Add(I("input_clipboard_history", "鼠标/键盘/输入", "启用剪贴板历史", "Win+V 查看剪贴板历史。", OP, A, IM, "", D("HKCU", @"Software\Microsoft\Clipboard", "EnableClipboardHistory", 1, 0)));
 
             // ---------- 锁屏/登录/通知/声音/区域 ----------
-            L.Add(I("lock_no_screen", "锁屏/登录/通知", "跳过锁屏直接登录", "开机/唤醒直接到登录界面，不显示锁屏。", OP, A, RB, "",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\Personalization", "NoLockScreen", 1, null)));
-            L.Add(I("lock_no_blur", "锁屏/登录/通知", "关闭登录背景模糊", "登录界面背景图不再模糊处理。", OP, A, RB, "",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "DisableAcrylicBackgroundOnLogon", 1, null)));
-            L.Add(I("login_verbose", "锁屏/登录/通知", "显示详细登录/关机状态", "开机、关机、登录时显示正在执行的步骤，卡住时看得出卡在哪。", OP, A, RB, "",
-                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "VerboseStatus", 1, 0)));
             L.Add(I("notify_duration", "锁屏/登录/通知", "通知横幅显示更久", "通知停留时间延长到 10 秒。", OP, A, IM, "",
                 D("HKCU", @"Control Panel\Accessibility", "MessageDuration", 10, 5)));
-            L.Add(I("notify_no_center", "锁屏/登录/通知", "禁用通知中心", "关闭 Win10 通知中心与横幅（专注模式替代方案）。", OP, W10, EX, "",
-                D("HKCU", POL_EXP, "DisableNotificationCenter", 1, null)));
             L.Add(I("sound_no_startup", "锁屏/登录/通知", "关闭开机声音", "开机不再播放启动声音。", OP, A, RB, "",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI\BootAnimation", "DisableStartupSound", 1, 0)));
             L.Add(I("region_24h", "锁屏/登录/通知", "24 小时制时间", "系统时间使用 24 小时制 HH:mm:ss。", OP, A, LO, "",
@@ -349,22 +352,35 @@ namespace WinTune
                 D("HKCU", CDM, "RotatingLockScreenOverlayEnabled", 0, 1)));
             L.Add(I("promo_no_scoobe", "推广内容", "关闭「完成设置」提示", "不再弹出完成设备设置/欢迎体验通知。", SF, A, IM, "conservative,privacy",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement", "ScoobeSystemSettingEnabled", 0, 1)));
-            L.Add(I("promo_no_consumer", "推广内容", "关闭消费者功能推广", "策略关闭 Windows 消费者体验推广（专业版以上有效）。", OP, A, RB, "privacy",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\CloudContent", "DisableWindowsConsumerFeatures", 1, null)));
-            L.Add(I("promo_edge_sidebar", "推广内容", "关闭 Edge 侧边栏", "Edge 不再显示侧边栏入口。", OP, A, RB, "privacy",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Edge", "HubsSidebarEnabled", 0, null)));
-            L.Add(I("promo_edge_shopping", "推广内容", "关闭 Edge 购物助手", "Edge 不再弹购物比价助手。", SF, A, RB, "conservative,privacy",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Edge", "ShoppingAssistantEnabled", 0, null)));
-            L.Add(I("promo_edge_boost", "推广内容", "关闭 Edge 启动加速与后台运行", "Edge 关闭后不在后台常驻。", OP, A, RB, "gaming",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Edge", "StartupBoostEnabled", 0, null),
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Edge", "BackgroundModeEnabled", 0, null)));
-            L.Add(I("promo_no_copilot", "推广内容", "关闭 Copilot", "禁用 Windows Copilot 并隐藏任务栏按钮。", OP, W11, EX, "privacy",
-                D("HKCU", @"Software\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot", 1, null),
-                D("HKCU", ADV, "ShowCopilotButton", 0, 1)));
-            L.Add(I("promo_no_recall", "推广内容", "关闭 Recall 快照分析", "策略禁用 Recall 的 AI 数据分析（支持机型）。", OP, W11, RB, "privacy",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsAI", "DisableAIDataAnalysis", 1, null)));
-            L.Add(I("promo_no_widgets_policy", "推广内容", "策略禁用小组件资讯", "通过策略彻底禁用小组件/资讯流。", OP, W11, RB, "privacy",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 0, null)));
+            L.Add(I("promo_no_consumer", "推广内容", "关闭消费者功能推广", "关闭静默安装推广应用与建议内容（普通配置键，并删除旧策略残留）。已装推广应用不卸载。还原时恢复默认。", OP, A, RB, "privacy",
+                D("HKCU", CDM, "ContentDeliveryAllowed", 0, 1),
+                D("HKCU", CDM, "SilentInstalledAppsEnabled", 0, 1),
+                D("HKCU", CDM, "OemPreInstalledAppsEnabled", 0, 1),
+                D("HKCU", CDM, "PreInstalledAppsEnabled", 0, 1),
+                D("HKCU", CDM, "PreInstalledAppsEverEnabled", 0, 1),
+                D("HKCU", CDM, "SubscribedContentEnabled", 0, 1),
+                D("HKCU", CDM, "SystemPaneSuggestionsEnabled", 0, 1),
+                D("HKCU", CDM, "SoftLandingEnabled", 0, 1),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\CloudContent", "DisableWindowsConsumerFeatures")));
+            L.Add(Probe(Cmd(I("promo_edge_sidebar", "推广内容", "关闭 Edge 侧边栏", "关闭 Edge 侧边栏（改 Edge 配置文件普通设置，并删除旧策略残留）。执行前需关闭 Edge，配置文件自动备份 .wintune.bak。还原时重新开启。", OP, A, RB, "privacy"),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; if(Get-Process msedge -ErrorAction SilentlyContinue){ Write-Output 'Edge 正在运行，请先关闭 Edge 再执行'; exit 1 }; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name HubsSidebarEnabled -ErrorAction SilentlyContinue; $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; $prof=(Get-ItemProperty -LiteralPath (\"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\\"+$sid)).ProfileImagePath; $ud=Join-Path $prof 'AppData\\Local\\Microsoft\\Edge\\User Data'; $files=@(Get-ChildItem -LiteralPath $ud -Directory | Where-Object {$_.Name -eq 'Default' -or $_.Name -like 'Profile*'} | ForEach-Object { Join-Path $_.FullName 'Preferences' } | Where-Object { Test-Path -LiteralPath $_ }); if($files.Count -eq 0){ Write-Output '未找到 Edge 配置文件'; exit 1 }; foreach($f in $files){ if(-not (Test-Path -LiteralPath ($f+'.wintune.bak'))){ Copy-Item -LiteralPath $f -Destination ($f+'.wintune.bak') }; $j=Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; if(-not $j.browser){$j|Add-Member -NotePropertyName browser -NotePropertyValue ([pscustomobject]@{})}; $j.browser.show_hub_apps_tower=$false; if($j.browser.PSObject.Properties['show_hub_apps_tower_pinned']){$j.browser.show_hub_apps_tower_pinned=$false}; [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding($false))); Write-Output ('已更新 '+$f) }; exit 0\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; if(Get-Process msedge -ErrorAction SilentlyContinue){ Write-Output 'Edge 正在运行，请先关闭 Edge 再执行'; exit 1 }; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name HubsSidebarEnabled -ErrorAction SilentlyContinue; $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; $prof=(Get-ItemProperty -LiteralPath (\"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\\"+$sid)).ProfileImagePath; $ud=Join-Path $prof 'AppData\\Local\\Microsoft\\Edge\\User Data'; $files=@(Get-ChildItem -LiteralPath $ud -Directory | Where-Object {$_.Name -eq 'Default' -or $_.Name -like 'Profile*'} | ForEach-Object { Join-Path $_.FullName 'Preferences' } | Where-Object { Test-Path -LiteralPath $_ }); if($files.Count -eq 0){ Write-Output '未找到 Edge 配置文件'; exit 1 }; foreach($f in $files){ if(-not (Test-Path -LiteralPath ($f+'.wintune.bak'))){ Copy-Item -LiteralPath $f -Destination ($f+'.wintune.bak') }; $j=Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; if(-not $j.browser){$j|Add-Member -NotePropertyName browser -NotePropertyValue ([pscustomobject]@{})}; $j.browser.show_hub_apps_tower=$true; if($j.browser.PSObject.Properties['show_hub_apps_tower_pinned']){$j.browser.show_hub_apps_tower_pinned=$true}; [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding($false))); Write-Output ('已更新 '+$f) }; exit 0\""), "edge_pref:sidebar"));
+            L.Add(Probe(Cmd(I("promo_edge_boost", "推广内容", "关闭 Edge 启动加速", "关闭 Edge 启动加速（改 Edge 配置文件普通设置，并删除旧策略残留）。执行前需关闭 Edge，配置文件自动备份 .wintune.bak。还原时重新开启。", OP, A, RB, "gaming"),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; if(Get-Process msedge -ErrorAction SilentlyContinue){ Write-Output 'Edge 正在运行，请先关闭 Edge 再执行'; exit 1 }; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name StartupBoostEnabled -ErrorAction SilentlyContinue; $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; $prof=(Get-ItemProperty -LiteralPath (\"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\\"+$sid)).ProfileImagePath; $ud=Join-Path $prof 'AppData\\Local\\Microsoft\\Edge\\User Data'; $files=@(Get-ChildItem -LiteralPath $ud -Directory | Where-Object {$_.Name -eq 'Default' -or $_.Name -like 'Profile*'} | ForEach-Object { Join-Path $_.FullName 'Preferences' } | Where-Object { Test-Path -LiteralPath $_ }); if($files.Count -eq 0){ Write-Output '未找到 Edge 配置文件'; exit 1 }; foreach($f in $files){ if(-not (Test-Path -LiteralPath ($f+'.wintune.bak'))){ Copy-Item -LiteralPath $f -Destination ($f+'.wintune.bak') }; $j=Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; if(-not $j.startup_boost){$j|Add-Member -NotePropertyName startup_boost -NotePropertyValue ([pscustomobject]@{})}; $j.startup_boost.enabled=$false; [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding($false))); Write-Output ('已更新 '+$f) }; exit 0\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; if(Get-Process msedge -ErrorAction SilentlyContinue){ Write-Output 'Edge 正在运行，请先关闭 Edge 再执行'; exit 1 }; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name StartupBoostEnabled -ErrorAction SilentlyContinue; $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; $prof=(Get-ItemProperty -LiteralPath (\"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\\"+$sid)).ProfileImagePath; $ud=Join-Path $prof 'AppData\\Local\\Microsoft\\Edge\\User Data'; $files=@(Get-ChildItem -LiteralPath $ud -Directory | Where-Object {$_.Name -eq 'Default' -or $_.Name -like 'Profile*'} | ForEach-Object { Join-Path $_.FullName 'Preferences' } | Where-Object { Test-Path -LiteralPath $_ }); if($files.Count -eq 0){ Write-Output '未找到 Edge 配置文件'; exit 1 }; foreach($f in $files){ if(-not (Test-Path -LiteralPath ($f+'.wintune.bak'))){ Copy-Item -LiteralPath $f -Destination ($f+'.wintune.bak') }; $j=Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; if(-not $j.startup_boost){$j|Add-Member -NotePropertyName startup_boost -NotePropertyValue ([pscustomobject]@{})}; $j.startup_boost.enabled=$true; [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding($false))); Write-Output ('已更新 '+$f) }; exit 0\""), "edge_pref:boost"));
+            L.Add(Probe(Cmd(I("promo_edge_background", "推广内容", "关闭 Edge 后台运行", "Edge 关闭后不在后台常驻（改 Edge Local State 普通设置，并删除旧策略残留）。执行前需关闭 Edge，配置文件自动备份 .wintune.bak。还原时重新开启。", OP, A, RB, "gaming"),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; if(Get-Process msedge -ErrorAction SilentlyContinue){ Write-Output 'Edge 正在运行，请先关闭 Edge 再执行'; exit 1 }; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name BackgroundModeEnabled -ErrorAction SilentlyContinue; $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; $prof=(Get-ItemProperty -LiteralPath (\"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\\"+$sid)).ProfileImagePath; $ud=Join-Path $prof 'AppData\\Local\\Microsoft\\Edge\\User Data'; $files=@(Join-Path $ud 'Local State'); if($files.Count -eq 0){ Write-Output '未找到 Edge 配置文件'; exit 1 }; foreach($f in $files){ if(-not (Test-Path -LiteralPath ($f+'.wintune.bak'))){ Copy-Item -LiteralPath $f -Destination ($f+'.wintune.bak') }; $j=Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; if(-not $j.background_mode){$j|Add-Member -NotePropertyName background_mode -NotePropertyValue ([pscustomobject]@{})}; $j.background_mode.enabled=$false; [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding($false))); Write-Output ('已更新 '+$f) }; exit 0\"",
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; if(Get-Process msedge -ErrorAction SilentlyContinue){ Write-Output 'Edge 正在运行，请先关闭 Edge 再执行'; exit 1 }; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name BackgroundModeEnabled -ErrorAction SilentlyContinue; $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; $prof=(Get-ItemProperty -LiteralPath (\"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\\"+$sid)).ProfileImagePath; $ud=Join-Path $prof 'AppData\\Local\\Microsoft\\Edge\\User Data'; $files=@(Join-Path $ud 'Local State'); if($files.Count -eq 0){ Write-Output '未找到 Edge 配置文件'; exit 1 }; foreach($f in $files){ if(-not (Test-Path -LiteralPath ($f+'.wintune.bak'))){ Copy-Item -LiteralPath $f -Destination ($f+'.wintune.bak') }; $j=Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; if(-not $j.background_mode){$j|Add-Member -NotePropertyName background_mode -NotePropertyValue ([pscustomobject]@{})}; $j.background_mode.enabled=$true; [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding($false))); Write-Output ('已更新 '+$f) }; exit 0\""), "edge_pref:background"));
+            L.Add(I("promo_no_copilot", "推广内容", "隐藏 Copilot 任务栏按钮", "隐藏任务栏 Copilot 按钮并删除旧策略残留（普通配置键）。不卸载 Copilot 应用、Edge 内 Copilot 不受影响。", OP, W11, EX, "privacy",
+                D("HKCU", ADV, "ShowCopilotButton", 0, 1),
+                DelPol("HKCU", @"Software\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot")));
+            L.Add(Probe(CmdT(I("promo_no_recall", "推广内容", "关闭 Recall 快照分析", "禁用 Recall 可选功能（DISM 普通命令，并删除旧策略残留），重启生效。仅 Copilot+ PC 有此功能，无此功能时显示已优化。还原时重新启用功能。", OP, W11, RB, "privacy",
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\WindowsAI", "DisableAIDataAnalysis")),
+                "dism.exe /Online /Disable-Feature /FeatureName:Recall /NoRestart",
+                "dism.exe /Online /Enable-Feature /FeatureName:Recall /NoRestart", 1800), "recall_off"));
+            L.Add(I("promo_no_widgets_policy", "推广内容", "隐藏小组件任务栏按钮", "隐藏任务栏小组件/资讯按钮并删除旧策略残留（普通配置键）。Win+W 仍可打开小组件。", OP, W11, RB, "privacy",
+                D("HKCU", ADV, "TaskbarDa", 0, 1),
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests")));
 
             // ---------- 响应/游戏/电源 ----------
             L.Add(I("perf_no_startup_delay", "响应/游戏/电源", "关闭开机启动延迟", "登录后启动项不再被人为延迟 10 秒。", SF, A, LO, "conservative,gaming",
@@ -455,8 +471,8 @@ namespace WinTune
             // AllowInsecureGuestAuth alone still cannot connect. Apply
             // therefore also clears RequireSecuritySignature (explicit
             // 0); restore deletes it back to the system default.
-            L.Add(Probe(Lan(I("lan_guest_auth", "访问权限", "允许不安全来宾登录（无密码 NAS）", "访问无密码的 NAS/共享时报「不允许来宾访问」用这个。Win11 24H2 起专业版默认阻止来宾登录、且默认要求 SMB 客户端签名（来宾不支持签名），本项同时允许来宾登录并关闭 SMB 签名要求，还原时恢复默认。降低安全性。", CA, A, IM, "",
-                D("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth", 1, 0),
+            L.Add(Probe(Lan(I("lan_guest_auth", "访问权限", "允许不安全来宾登录（无密码 NAS）", "访问无密码的 NAS/共享时报「不允许来宾访问」用这个。Win11 24H2 起专业版默认阻止来宾登录、且默认要求 SMB 客户端签名（来宾不支持签名），本项同时允许来宾登录并关闭 SMB 签名要求，还原时恢复默认。降低安全性。写普通 Parameters 键并删除旧策略残留，不再触发组织管理提示。", CA, A, IM, "",
+                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth"),
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth", 1, 0),
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature", 0, null))), "lan_guest_auth"));
             // Absent defaults: RestrictAnonymous=0 (shares enumerable),
@@ -479,10 +495,6 @@ namespace WinTune
                 Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "AutoShareServer", 1, null)))));
             L.Add(Lan(I("lan_irp_stack", "常见错误修复", "修复 IRPStackSize（共享内存不足错误）", "访问共享报「服务器存储空间不足」时把 IRPStackSize 设为 30。", OP, A, RB, "lanfix",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "IRPStackSize", 30, null))));
-            L.Add(Lan(I("lan_printer_pointprint", "打印机共享", "修复共享打印机驱动安装被拦（0x0000007c/0x0000001f）", "驱动问题报 0x0000007c/0x0000001f 时用。非管理员也能安装共享打印机驱动（Point and Print 限制放宽，降安全）。不在一键修复预设内，需手动勾选。", CA, A, IM, "",
-                D("HKLM", @"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "RestrictDriverInstallationToAdministrators", 0, 1),
-                D("HKLM", @"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "NoWarningNoElevationOnInstall", 1, null),
-                D("HKLM", @"Software\Policies\Microsoft\Windows NT\Printers\PointAndPrint", "UpdatePromptSettings", 2, null))));
             L.Add(Lan(I("lan_printer_11b", "打印机共享", "修复打印机 0x0000011b 错误", "安全更新/RPC 策略后跨电脑连接失败。关闭打印 RPC 隐私认证（降安全），解决共享打印机连接报错 0x0000011b。不在一键修复预设内，需手动勾选。", CA, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Print", "RpcAuthnLevelPrivacyEnabled", 0, 1))));
             L.Add(Lan(I("lan_printer_709", "打印机共享", "修复打印机 0x00000709 错误", "连接共享打印机报 0x00000709（打印机名无效/无法设默认）时，改回命名管道 RPC 协议。降安全，不在一键修复预设内，需手动勾选。", CA, A, RB, "",

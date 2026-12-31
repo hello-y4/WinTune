@@ -695,7 +695,8 @@ namespace WinTune
                     && Eq(e.Optimized, e.Default, e.Kind);
                 if (cur == null)
                 {
-                    if (e.Optimized == null && e.Default != null) opt++;
+                    if (e.CleanupOnly) { /* residue absent: neutral */ }
+                    else if (e.Optimized == null && e.Default != null) opt++;
                     else if (e.AbsentOptimized) opt++;
                     else if (sameOptDef) def++; // 缺失未必=该值（如服务 Start 缺失=手动），不算到位；缺失即优化的条目标了 AbsentOptimized 走上一分支
                     else def++;
@@ -2574,6 +2575,8 @@ namespace WinTune
                 case "lan_profile_private": case "svc_auto": case "svc_stop": case "svc_opt":
                 case "restore_point_off": case "homegroup_off": case "troubleshoot_svc_off":
                 case "org_policy": case "org_edge": case "org_mdm": case "org_gpo":
+                case "mp_pua": case "mp_cloud": case "mp_rtp_off":
+                case "qos_off": case "llmnr_fw": case "edge_pref":
                     return true;
                 default:
                     return false;
@@ -2698,6 +2701,14 @@ namespace WinTune
                 case "lan_anonymous": return AnonymousState();
                 case "lan_blank_password": return BlankPasswordState();
                 case "find_my_device": return FindMyDeviceState();
+                case "shellstate_confirm": return ShellStateConfirmState();
+                case "recall_off": return RecallState();
+                case "mp_pua": return PsTokenState("mp_pua", MpProbeScript("pua"));
+                case "mp_cloud": return PsTokenState("mp_cloud", MpProbeScript("cloud"));
+                case "mp_rtp_off": return PsTokenState("mp_rtp_off", MpProbeScript("rtp"));
+                case "qos_off": return PsTokenState("qos_off", QosProbeScript());
+                case "llmnr_fw": return PsTokenState("llmnr_fw", LlmnrProbeScript());
+                case "edge_pref": return PsTokenState("edge_pref:" + p[1], EdgeProbeScript(p[1]));
                 // 残留读失败 = -1 未知（null -> 显示未知/Verify 失败），
                 // 绝不因读不到就报已清理干净。
                 case "org_policy": return OrgState("policy");
@@ -2722,6 +2733,90 @@ namespace WinTune
             if (v == "0") return "已优化";
             if (v == null || v == "1") return "默认";
             return "自定义";
+        }
+
+        // PowerShell 探针统一输出 STATE=opt|def|custom，读不到返回 null（未知）。
+        static string PsTokenState(string key, string script)
+        {
+            string output = Cached(key, 30, delegate
+            { return RunOut("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + script + "\"", 30); });
+            if (string.IsNullOrEmpty(output)) return null;
+            if (output.IndexOf("STATE=opt") >= 0) return "已优化";
+            if (output.IndexOf("STATE=def") >= 0) return "默认";
+            if (output.IndexOf("STATE=custom") >= 0) return "自定义";
+            return null;
+        }
+        static string MpProbeScript(string kind)
+        {
+            string check;
+            if (kind == "pua")
+                check = "$ok=($p.PUAProtection -eq 1); $def=($p.PUAProtection -eq 0); "
+                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name PUAProtection -ErrorAction SilentlyContinue; ";
+            else if (kind == "cloud")
+                check = "$ok=($p.MAPSReporting -eq 2 -and $p.SubmitSamplesConsent -eq 1); $def=($p.MAPSReporting -eq 0); "
+                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SpynetReporting -ErrorAction SilentlyContinue; ";
+            else
+                check = "$ok=[bool]$p.DisableRealtimeMonitoring; $def=-not $ok; "
+                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name DisableAntiSpyware -ErrorAction SilentlyContinue; ";
+            return "try{ $p=Get-MpPreference -ErrorAction Stop; " + check
+                + "if($pol){'STATE=custom'}elseif($ok){'STATE=opt'}elseif($def){'STATE=def'}else{'STATE=custom'} }catch{'STATE=unknown'}";
+        }
+        static string QosProbeScript()
+        {
+            return "try{ $a=@(Get-NetAdapter -ErrorAction Stop); if($a.Count -eq 0){'STATE=unknown'; return}; "
+                + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Psched' -Name NonBestEffortLimit -ErrorAction SilentlyContinue; "
+                + "$set=0; foreach($x in $a){ $v=(Get-ItemProperty -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Psched\\Parameters\\Adapters\\'+$x.InterfaceGuid) -Name NonBestEffortLimit -ErrorAction SilentlyContinue).NonBestEffortLimit; if($v -eq 0){$set++} }; "
+                + "if($pol){'STATE=custom'}elseif($set -eq $a.Count){'STATE=opt'}elseif($set -eq 0){'STATE=def'}else{'STATE=custom'} }catch{'STATE=unknown'}";
+        }
+        static string LlmnrProbeScript()
+        {
+            return "try{ $r=@(Get-NetFirewallRule -DisplayName 'WinTune Block LLMNR*' -ErrorAction SilentlyContinue | Where-Object {$_.Enabled -eq 'True'}); "
+                + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient' -Name EnableMulticast -ErrorAction SilentlyContinue; "
+                + "if($pol){'STATE=custom'}elseif($r.Count -ge 2){'STATE=opt'}elseif($r.Count -eq 0){'STATE=def'}else{'STATE=custom'} }catch{'STATE=unknown'}";
+        }
+        static string EdgeProbeScript(string kind)
+        {
+            string obj, name, polName;
+            if (kind == "sidebar") { obj = "browser"; name = "show_hub_apps_tower"; polName = "HubsSidebarEnabled"; }
+            else if (kind == "boost") { obj = "startup_boost"; name = "enabled"; polName = "StartupBoostEnabled"; }
+            else { obj = "background_mode"; name = "enabled"; polName = "BackgroundModeEnabled"; }
+            string profiles = kind == "background"
+                ? "@(Join-Path $ud 'Local State')"
+                : "@(Get-ChildItem -LiteralPath $ud -Directory -ErrorAction SilentlyContinue | Where-Object {$_.Name -eq 'Default' -or $_.Name -like 'Profile*'} | ForEach-Object { Join-Path $_.FullName 'Preferences' } | Where-Object { Test-Path -LiteralPath $_ })";
+            return "try{ $sid=(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1).GetOwnerSid().Sid; "
+                + "if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; "
+                + "$prof=(Get-ItemProperty -LiteralPath (\"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\\"+$sid) -ErrorAction Stop).ProfileImagePath; "
+                + "$ud=Join-Path $prof 'AppData\\Local\\Microsoft\\Edge\\User Data'; "
+                + "$files=" + profiles + "; if($files.Count -eq 0){'STATE=unknown'; return}; "
+                + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name " + polName + " -ErrorAction SilentlyContinue; "
+                + "$off=0; $on=0; foreach($f in $files){ $j=Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; "
+                + "$v=$null; if($j." + obj + "){ $v=$j." + obj + "." + name + " }; "
+                + "if($v -eq $false){$off++}else{$on++} }; "
+                + "if($pol){'STATE=custom'}elseif($off -eq $files.Count){'STATE=opt'}elseif($off -eq 0){'STATE=def'}else{'STATE=custom'} }catch{'STATE=unknown'}";
+        }
+        // 删除确认：ShellState 二进制第 5 字节 0x04 位，置位=不确认。
+        static string ShellStateConfirmState()
+        {
+            string pol = Reg.Read(new RegEntry("HKCU",
+                @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+                "ConfirmFileDelete", "DWORD", "1", "0"));
+            if (pol != null) return "自定义";
+            string hex = Reg.Read(new RegEntry("HKCU",
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer",
+                "ShellState", "BINARY", "", null));
+            if (string.IsNullOrEmpty(hex) || hex.Length < 10) return "默认";
+            int b;
+            if (!int.TryParse(hex.Substring(8, 2),
+                System.Globalization.NumberStyles.HexNumber, null, out b))
+                return "自定义";
+            return (b & 0x04) == 0 ? "已优化" : "默认";
+        }
+        static string RecallState()
+        {
+            string pol = RegVal(@"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+                "DisableAIDataAnalysis");
+            if (pol != null) return "自定义";
+            return FeatureState("Recall", false);
         }
         static string OrgState(string kind)
         {
@@ -2751,7 +2846,7 @@ namespace WinTune
                 case "net_ipv6_off": return Ipv6OffDetail();
                 case "feature": return p[1] + " 功能状态 = " + Show(FeatureInstallState(p[1]));
                 case "fwgroup": return "规则组已启用 " + Show(FwGroupCounts(p[1])) + " 条";
-                case "lan_guest_auth": return "AllowInsecureGuestAuth 策略键=" + Show(RegVal(@"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth")) + "，Parameters=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth")) + "，RequireSecuritySignature=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature")) + "（不存在按版本默认：24H2+ 专业版默认阻止来宾、全部版本默认要求 SMB 签名，来宾不支持签名）";
+                case "lan_guest_auth": return "AllowInsecureGuestAuth 策略残留=" + Show(RegVal(@"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth")) + "，Parameters=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth")) + "，RequireSecuritySignature=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature")) + "（不存在按版本默认：24H2+ 专业版默认阻止来宾、全部版本默认要求 SMB 签名，来宾不支持签名）";
                 case "smb_signing_on": return "RequireSecuritySignature=" + Show(RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "RequireSecuritySignature")) + "（不存在时 24H2+ 默认要求签名，旧版本默认不要求）";
                 case "lan_anonymous": return "RestrictAnonymous=" + Show(RegVal(LSA, "restrictanonymous")) + "，RestrictAnonymousSAM=" + Show(RegVal(LSA, "restrictanonymoussam")) + "，EveryoneIncludesAnonymous=" + Show(RegVal(LSA, "everyoneincludesanonymous")) + "（不存在=0/1/0）";
                 case "lan_blank_password": return "LimitBlankPasswordUse=" + Show(RegVal(LSA, "LimitBlankPasswordUse")) + "，ForceGuest=" + Show(RegVal(LSA, "ForceGuest")) + "（不存在=1/0）";
@@ -3244,7 +3339,8 @@ namespace WinTune
             return required.Value ? "已优化" : "默认";
         }
 
-        // Insecure guest logons: policy key overrides Parameters.
+        // Insecure guest logons: ordinary Parameters key; any policy
+        // residue = 自定义 (applying deletes it, no org-managed prompt).
         // Both absent: Home allows by default; Enterprise/Education/
         // Pro-for-Workstations block; Pro blocks since 24H2.
         // Optimized only when guest is allowed AND signing is not
@@ -3254,7 +3350,8 @@ namespace WinTune
         {
             string pol = RegVal(@"SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation", "AllowInsecureGuestAuth");
             string par = RegVal(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "AllowInsecureGuestAuth");
-            string v = pol ?? par;
+            if (pol != null) return "自定义";
+            string v = par;
             bool guestAllowed;
             if (v != null)
             {
@@ -3704,7 +3801,10 @@ namespace WinTune
                 issues.Add("需要管理员权限，当前非管理员可能失败");
             foreach (RegEntry e in t.Entries)
             {
-                if (e.Path.IndexOf("Policies", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (!e.CleanupOnly
+                    && e.Path.IndexOf("Policies", StringComparison.OrdinalIgnoreCase) >= 0
+                    && e.Path.IndexOf(@"CurrentVersion\Policies\System", StringComparison.OrdinalIgnoreCase) < 0
+                    && e.Path.IndexOf(@"CurrentVersion\Policies\DataCollection", StringComparison.OrdinalIgnoreCase) < 0)
                 {
                     issues.Add("含策略键，若设备被组织策略接管可能被覆盖");
                     break;
