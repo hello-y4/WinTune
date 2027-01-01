@@ -321,34 +321,97 @@ namespace WinTune
         }
         static string MigrateStateFile
         { get { return Path.Combine(AppPaths.BackupDir, "migrate-state.txt"); } }
-        // 返回是否落盘成功：调用方据此中止迁移/计数，状态写不进去
-        // 还继续移动文件，崩溃后就无从继续/回滚。临时文件+替换，
-        // 不留半写的状态文件。
-        static bool SaveMigrateState(List<string> lines)
+        // 镜像记录固定放 LocalAppData：便携版 exe 换目录/下载新版到
+        // 别处时 WinTuneData 跟着 exe 走，旧记录就找不到了，
+        // 「继续未完成迁移」会报没有任务/不起作用。双写双读合并。
+        static string MigrateStateMirror
         {
+            get
+            {
+                return Path.Combine(Environment.GetFolderPath(
+                    Environment.SpecialFolder.LocalApplicationData),
+                    "WinTune", "migrate-state.txt");
+            }
+        }
+        static bool WriteStateFile(string path, List<string> lines)
+        {
+            string dir = Path.GetDirectoryName(path);
+            Directory.CreateDirectory(dir);
+            string tmp = path + ".tmp-" + Guid.NewGuid().ToString("N");
             try
             {
-                string dir = Path.GetDirectoryName(MigrateStateFile);
-                Directory.CreateDirectory(dir);
-                string tmp = MigrateStateFile + ".tmp-" + Guid.NewGuid().ToString("N");
-                try
-                {
-                    File.WriteAllLines(tmp, lines.ToArray(), Encoding.UTF8);
-                    if (File.Exists(MigrateStateFile)) File.Replace(tmp, MigrateStateFile, null);
-                    else File.Move(tmp, MigrateStateFile);
-                }
-                catch
-                {
-                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-                    throw;
-                }
-                return true;
+                File.WriteAllLines(tmp, lines.ToArray(), Encoding.UTF8);
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
             }
-            catch (Exception ex)
+            catch
             {
-                Logger.Log("保存迁移状态失败: " + ex.Message);
-                return false;
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
             }
+            return true;
+        }
+        // 返回是否落盘成功：调用方据此中止迁移/计数，状态写不进去
+        // 还继续移动文件，崩溃后就无从继续/回滚。临时文件+替换，
+        // 不留半写的状态文件。主文件与镜像任一成功即可继续。
+        static bool SaveMigrateState(List<string> lines)
+        {
+            bool ok = false;
+            try { ok = WriteStateFile(MigrateStateFile, lines); }
+            catch (Exception ex) { Logger.Log("保存迁移状态失败（主文件）: " + ex.Message); }
+            try
+            {
+                if (!string.Equals(MigrateStateMirror, MigrateStateFile,
+                        StringComparison.OrdinalIgnoreCase))
+                    ok = WriteStateFile(MigrateStateMirror, lines) || ok;
+            }
+            catch (Exception ex) { Logger.Log("保存迁移状态失败（镜像）: " + ex.Message); }
+            return ok;
+        }
+        static void DeleteMigrateState()
+        {
+            try { if (File.Exists(MigrateStateFile)) File.Delete(MigrateStateFile); } catch { }
+            try { if (File.Exists(MigrateStateMirror)) File.Delete(MigrateStateMirror); } catch { }
+        }
+        // 合并主文件+镜像：同目录记录以较新文件为准（旧文件先入、
+        // 新文件覆盖同名行），异常行保留不丢。无记录返回空数组。
+        static string[] LoadMigrateStateLines()
+        {
+            List<string> paths = new List<string>();
+            if (File.Exists(MigrateStateFile)) paths.Add(MigrateStateFile);
+            if (File.Exists(MigrateStateMirror)
+                && !string.Equals(MigrateStateMirror, MigrateStateFile,
+                    StringComparison.OrdinalIgnoreCase))
+                paths.Add(MigrateStateMirror);
+            paths.Sort(delegate(string a, string b)
+            {
+                return File.GetLastWriteTimeUtc(a).CompareTo(File.GetLastWriteTimeUtc(b));
+            });
+            List<string> merged = new List<string>();
+            foreach (string path in paths)
+            {
+                string[] fileLines;
+                try { fileLines = File.ReadAllLines(path); }
+                catch (Exception ex)
+                {
+                    Logger.Log("读取迁移记录失败 " + path + ": " + ex.Message);
+                    continue;
+                }
+                foreach (string line in fileLines)
+                {
+                    if (line.Trim().Length == 0) continue;
+                    string name = line.Split('|')[0];
+                    int idx = -1;
+                    for (int i = 0; i < merged.Count; i++)
+                        if (merged[i].Split('|')[0] == name) idx = i;
+                    if (idx >= 0) merged[idx] = line;
+                    else merged.Add(line);
+                }
+            }
+            if (merged.Count > 0)
+                Logger.Log("读取迁移记录 " + merged.Count + " 条（来源 "
+                    + string.Join(";", paths.ToArray()) + "）");
+            return merged.ToArray();
         }
         static string FormatBytes(long bytes)
         {
@@ -976,6 +1039,33 @@ namespace WinTune
             };
             refreshBtn.Click += delegate { if (!applying) refresh(); };
             refresh();
+            // 有未完成记录时页面直接提示并把目标框恢复为记录里的
+            // 目标根目录，用户不用猜记录还在不在、目标填什么。
+            try
+            {
+                List<string> pendingNames = new List<string>();
+                string pendingRoot = null;
+                foreach (string line in LoadMigrateStateLines())
+                {
+                    string[] pp = line.Split('|');
+                    if (pp.Length >= 4 && pp[3] != "done")
+                    {
+                        pendingNames.Add(pp[0] + "（" + pp[3] + "）");
+                        try { pendingRoot = Path.GetDirectoryName(pp[2]); } catch { }
+                    }
+                }
+                if (pendingNames.Count > 0)
+                {
+                    if (!string.IsNullOrEmpty(pendingRoot)) target.Text = pendingRoot;
+                    progressLabel.Text = "迁移进度：有未完成迁移 "
+                        + string.Join("、", pendingNames.ToArray())
+                        + "，点「继续未完成迁移」重试（链接目录自动跳过）。";
+                    verifyBox.Text = "校验结果：检测到未完成迁移记录："
+                        + string.Join("、", pendingNames.ToArray())
+                        + "。点右下「继续未完成迁移」继续，目标已有内容合并保留、同名文件不覆盖。";
+                }
+            }
+            catch (Exception ex) { Logger.Log("未完成迁移提示失败: " + ex.Message); }
 
             // 进行中禁用整页入口：迁移/刷新/自定义/继续/回滚/浏览/目标框/列表/勾选
             bool busy = false;
@@ -1146,8 +1236,7 @@ namespace WinTune
                                     // 记录保留，不覆盖丢失回滚/继续机会。
                                     try
                                     {
-                                        if (File.Exists(MigrateStateFile))
-                                            foreach (string oldLine in File.ReadAllLines(MigrateStateFile))
+                                        foreach (string oldLine in LoadMigrateStateLines())
                                             {
                                                 string[] pp = oldLine.Split('|');
                                                 bool inSel = false;
@@ -1379,12 +1468,14 @@ namespace WinTune
             // 继续 / 回滚共用：后台线程移动 + 同步注册表 + 成功清状态文件 + 按实际失败数报告
             Action<bool> runStateOp = delegate(bool rollback)
             {
-                if (busy) return;
-                if (!File.Exists(MigrateStateFile))
-                { MessageBox.Show(rollback ? "没有可回滚的迁移记录。" : "没有未完成的迁移任务。", "WinTune"); return; }
-                string[] lines;
-                try { lines = File.ReadAllLines(MigrateStateFile); }
-                catch (Exception ex) { MessageBox.Show("读取迁移记录失败：" + ex.Message, "WinTune"); return; }
+                Logger.Log("点击" + (rollback ? "回滚上次迁移" : "继续未完成迁移"));
+                if (busy)
+                {
+                    MessageBox.Show("迁移任务进行中，请等它完成后再操作。", "WinTune");
+                    return;
+                }
+                // 主文件+LocalAppData 镜像合并读：exe 换目录后旧记录仍可继续
+                string[] lines = LoadMigrateStateLines();
                 List<string[]> entries = new List<string[]>();
                 List<string> keepLines = new List<string>();
                 int skipped = 0, malformed = 0;
@@ -1409,18 +1500,57 @@ namespace WinTune
                     listMsg += "· " + parts[0] + "：" + (rollback ? parts[2] + " → " + parts[1]
                         : parts[1] + " → " + parts[2]) + "\n";
                 }
+                bool reconstructed = false;
+                if (entries.Count == 0 && !rollback)
+                {
+                    // 记录丢失/均已完成时按当前勾选重建：勾选目录的
+                    // 当前位置与目标框算出的迁移后位置不一致即待迁移
+                    // （已迁到目标的自动跳过）。如文档仍在 C 盘、目标
+                    // E:\\User，勾选文档点继续即可，不依赖记录文件。
+                    foreach (ListViewItem li in lv.Items)
+                    {
+                        if (!li.Checked || li.Tag == null) continue;
+                        UserFolder f = (UserFolder)li.Tag;
+                        string src = CurrentFolderPath(f);
+                        string dst = dstOf(f);
+                        string verr;
+                        if (!ValidTargetPath(dst, out verr)) continue;
+                        if (string.Equals(src.TrimEnd('\\'), dst.TrimEnd('\\'),
+                                StringComparison.OrdinalIgnoreCase)) continue;
+                        entries.Add(new string[] { f.Name, src, dst, "pending" });
+                        listMsg += "· " + f.Name + "：" + src + " → " + dst + "\n";
+                    }
+                    if (entries.Count > 0)
+                    {
+                        reconstructed = true;
+                        List<string> rebuilt = new List<string>(keepLines);
+                        foreach (string[] e in entries)
+                            rebuilt.Add(e[0] + "|" + e[1] + "|" + e[2] + "|pending");
+                        lines = rebuilt.ToArray();
+                        Logger.Log("无未完成记录，按勾选重建继续迁移 " + entries.Count + " 个目录");
+                    }
+                }
                 if (entries.Count == 0)
                 {
+                    Logger.Log((rollback ? "回滚" : "继续迁移") + "无可处理目录，记录 "
+                        + lines.Length + " 条");
                     MessageBox.Show(rollback
                         ? "没有可回滚的已迁移目录（未迁移的记录不回滚）。"
-                        : "没有需要继续的目录（均已完成）。", "WinTune");
+                        : "没有需要继续的目录。\n\n若某目录还没迁过去：先勾选它、确认上方目标根目录正确，再点「继续未完成迁移」；或直接点「迁移所选目录」。", "WinTune");
                     return;
                 }
                 string confirm = (rollback
                     ? "把下列目录移回原路径并恢复位置设置？原路径已有目录合并、同名文件相同跳过不同改名备份不覆盖。\n"
-                    : "继续迁移下列目录？目标已有目录合并、同名文件相同跳过不同改名备份不覆盖，有失败文件时不切换指向。\n") + listMsg;
+                    : (reconstructed ? "未找到未完成记录，按当前勾选继续迁移下列目录？"
+                        : "继续迁移下列目录？")
+                        + "目标已有目录合并、同名文件相同跳过不同改名备份不覆盖，链接目录（junction，如 My Music）自动跳过，有失败文件时不切换指向。\n") + listMsg;
                 if (MessageBox.Show(confirm, rollback ? "确认回滚" : "确认继续迁移",
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                {
+                    Logger.Log((rollback ? "回滚" : "继续迁移") + "用户取消确认");
+                    progressLabel.Text = (rollback ? "回滚" : "继续迁移") + "：已取消，未移动文件";
+                    return;
+                }
 
                 if (!TryBeginLongTask(rollback ? "迁移回滚" : "继续迁移")) return;
                 setBusy(true);
@@ -1455,8 +1585,30 @@ namespace WinTune
                                 EnsureRealDirectory(to, mr);
                             }
                             else if (!string.Equals(from.TrimEnd('\\'), to.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
-                                // 源不存在由 MoveTree 计失败，不建空目录冒充成功
-                                mr = MoveTree(from, to, null, null, errors, null);
+                            {
+                                // 源不存在由 MoveTree 计失败，不建空目录冒充成功；
+                                // 逐文件回推进度，大目录继续时不像没反应。
+                                string dirName = e[0];
+                                int movedSoFar = 0;
+                                DateTime lastUi = DateTime.MinValue;
+                                mr = MoveTree(from, to, null, null, errors,
+                                    delegate(string fp, long size)
+                                    {
+                                        movedSoFar++;
+                                        if ((DateTime.Now - lastUi).TotalMilliseconds < 150) return;
+                                        lastUi = DateTime.Now;
+                                        int n = movedSoFar;
+                                        try
+                                        {
+                                            BeginInvoke((MethodInvoker)delegate
+                                            {
+                                                progressLabel.Text = (rollback ? "回滚" : "继续迁移")
+                                                    + "中：" + dirName + " 已移动 " + n + " 个文件，当前 " + fp;
+                                            });
+                                        }
+                                        catch { }
+                                    });
+                            }
                             else EnsureRealDirectory(to, mr);
                             movedFiles += mr.Moved; failedFiles += mr.Failed; backups += mr.Backups;
                             string linkNote = (mr.SkippedLinks > 0
@@ -1498,7 +1650,7 @@ namespace WinTune
                     {
                         if (fail == 0 && malformed == 0 && remain.Count == 0)
                         {
-                            if (File.Exists(MigrateStateFile)) File.Delete(MigrateStateFile);
+                            DeleteMigrateState();
                             cleared = true;
                         }
                         else if (!SaveMigrateState(remain))
@@ -1554,7 +1706,12 @@ namespace WinTune
                             if (ok > 0) MarkRestartPending("已知文件夹指向重启后完全生效。");
                         });
                     }
-                    catch (Exception ex) { Logger.Log("迁移状态操作完成回调失败: " + ex.Message); setBusy(false); EndLongTaskFromWorker(); }
+                    catch (Exception ex)
+                    {
+                        Logger.Log("迁移状态操作完成回调失败: " + ex.Message);
+                        try { BeginInvoke((MethodInvoker)delegate { setBusy(false); }); } catch { }
+                        EndLongTaskFromWorker();
+                    }
                     }
                 });
                 worker.IsBackground = true;
