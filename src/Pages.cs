@@ -446,7 +446,7 @@ namespace WinTune
 
         class MoveResult
         {
-            public int Moved, Failed, Backups, HashChecked, HashOk;
+            public int Moved, Failed, Backups, HashChecked, HashOk, SkippedLinks;
             public long MovedBytes;
         }
 
@@ -484,10 +484,20 @@ namespace WinTune
         // onProgress(已枚举文件数) 每目录回调一次，调用方节流刷 UI。
         // 枚举走 FindFirstFileW + \\?\ 前缀：深层长路径（更新下载
         // 缓存 >260）也能列全；返回普通路径（无前缀）。
-        // junction/符号链接目录不跟随（防循环/越界），但记未完成：
-        // 静默跳过会报迁移/清理成功、链接内容却留在原处。
+        // junction/符号链接不跟随（防循环/越界/重复移动目标内容）。
+        // links 非空（迁移）：链接收集到 links 跳过、不计错误——
+        // 文档里的 My Music/My Pictures/My Videos 等系统兼容 junction
+        // 指向音乐/图片/视频目录，内容由目标目录自身迁移或保留，
+        // 不能因这几个链接让整个目录迁移失败、不切换指向。
+        // links 为空（清理等）：仍记未完成，静默跳过会报清理成功、
+        // 链接内容却留在原处。
         static List<string> EnumerateFilesRecursive(string root, List<string> errors,
             Action<int> onProgress)
+        {
+            return EnumerateFilesRecursive(root, errors, onProgress, null);
+        }
+        static List<string> EnumerateFilesRecursive(string root, List<string> errors,
+            Action<int> onProgress, List<string> links)
         {
             List<string> files = new List<string>();
             if (!LongIsDirectory(root)) return files;
@@ -515,15 +525,15 @@ namespace WinTune
                         if (name == "." || name == ".." || string.IsNullOrEmpty(name)) continue;
                         string full = dir + "\\" + name;
                         bool isDir = (fd.dwFileAttributes & 0x10) != 0;
-                        if (isDir)
+                        if ((fd.dwFileAttributes & 0x400) != 0)
                         {
-                            if ((fd.dwFileAttributes & 0x400) != 0)
-                            {
-                                if (errors != null)
-                                    errors.Add("链接目录未跟随（junction/符号链接）: " + full);
-                            }
-                            else stack.Push(full);
+                            // 链接目录/链接文件：迁移时跳过计数，
+                            // 其余场景记未完成（见上方注释）。
+                            if (links != null) links.Add(full);
+                            else if (errors != null)
+                                errors.Add("链接目录未跟随（junction/符号链接）: " + full);
                         }
+                        else if (isDir) stack.Push(full);
                         else files.Add(full);
                     } while (FindNextFileW(h, out fd));
                 }
@@ -551,6 +561,14 @@ namespace WinTune
             Dictionary<string, string> hashes, List<string> errors,
             Action<string, long> onFile)
         {
+            return MoveTree(src, dst, files, hashes, errors, onFile, null);
+        }
+        // links：预枚举时跳过的链接目录/文件，只计数报告不计失败；
+        // files 为 null 现场枚举时链接同样跳过计数。
+        static MoveResult MoveTree(string src, string dst, List<string> files,
+            Dictionary<string, string> hashes, List<string> errors,
+            Action<string, long> onFile, List<string> links)
+        {
             MoveResult r = new MoveResult();
             if (!Directory.Exists(src))
             {
@@ -560,10 +578,21 @@ namespace WinTune
                 return r;
             }
             Directory.CreateDirectory(dst);
+            if (links != null && links.Count > 0)
+            {
+                r.SkippedLinks += links.Count;
+                Logger.Log("迁移跳过链接目录/文件 " + links.Count + " 个（未跟随，不计失败），例：" + links[0]);
+            }
             if (files == null)
             {
                 List<string> enumErrors = new List<string>();
-                files = EnumerateFilesRecursive(src, enumErrors);
+                List<string> enumLinks = new List<string>();
+                files = EnumerateFilesRecursive(src, enumErrors, null, enumLinks);
+                if (enumLinks.Count > 0)
+                {
+                    r.SkippedLinks += enumLinks.Count;
+                    Logger.Log("迁移跳过链接目录/文件 " + enumLinks.Count + " 个（未跟随，不计失败），例：" + enumLinks[0]);
+                }
                 if (enumErrors.Count > 0)
                 {
                     // 枚举不完整：已枚举到的照常移，但整目录计失败，
@@ -940,7 +969,11 @@ namespace WinTune
                             else if (doMove)
                             {
                                 List<string> scanErrors = new List<string>();
-                                ScanPath(srcC, ref fc, ref bc, scanErrors);
+                                List<string> scanLinks = new List<string>();
+                                ScanPath(srcC, ref fc, ref bc, scanErrors, null, scanLinks);
+                                if (scanLinks.Count > 0)
+                                    msg += "\n提示：" + f.Name + " 有 " + scanLinks.Count
+                                        + " 个链接目录/文件（junction/符号链接，如 My Music），迁移时跳过不跟随、不计失败，链接内容由目标目录自身处理。";
                                 if (scanErrors.Count > 0)
                                     msg += "\n警告：" + f.Name + " 有 " + scanErrors.Count
                                         + " 处目录无法读取，空间估算可能偏低；迁移时将计失败且不切换指向。";
@@ -1057,6 +1090,7 @@ namespace WinTune
 
                                     long totalBytes = 0; int totalFiles = 0;
                                     Dictionary<string, List<string>> plan = new Dictionary<string, List<string>>();
+                                    Dictionary<string, List<string>> planLinks = new Dictionary<string, List<string>>();
                                     Dictionary<string, string> planError = new Dictionary<string, string>();
                                     foreach (UserFolder f in sel)
                                     {
@@ -1074,7 +1108,9 @@ namespace WinTune
                                             else
                                             {
                                                 List<string> enumErrors = new List<string>();
-                                                files = EnumerateFilesRecursive(src0, enumErrors);
+                                                List<string> enumLinks = new List<string>();
+                                                files = EnumerateFilesRecursive(src0, enumErrors, null, enumLinks);
+                                                planLinks[f.Name] = enumLinks;
                                                 foreach (string fp in files)
                                                 {
                                                     totalFiles++;
@@ -1148,7 +1184,8 @@ namespace WinTune
                                                     {
                                                         doneFiles++; doneBytes += size;
                                                         showProgress(fp);
-                                                    });
+                                                    },
+                                                    planLinks.ContainsKey(f.Name) ? planLinks[f.Name] : null);
                                             }
                                             else Directory.CreateDirectory(dst);
                                             string line;
@@ -1168,6 +1205,8 @@ namespace WinTune
                                                     + "，失败 0 个，哈希抽样 " + mr.HashOk + "/" + mr.HashChecked
                                                     + " 通过，同名备份 " + mr.Backups + " 个，校验通过，已切换指向。";
                                             }
+                                            if (mr.SkippedLinks > 0)
+                                                line += "（跳过链接目录/文件 " + mr.SkippedLinks + " 个，未跟随、不计失败）";
                                             if (hashSampleFail > 0)
                                                 line += "（另有 " + hashSampleFail + " 个抽样源文件读不了，未做哈希校验）";
                                             report.Add(line);
@@ -1343,11 +1382,13 @@ namespace WinTune
                                 mr = MoveTree(from, to, null, null, errors, null);
                             else Directory.CreateDirectory(to);
                             movedFiles += mr.Moved; failedFiles += mr.Failed; backups += mr.Backups;
+                            string linkNote = mr.SkippedLinks > 0
+                                ? "（跳过链接目录/文件 " + mr.SkippedLinks + " 个，未跟随、不计失败）" : "";
                             if (mr.Failed > 0)
                             {
                                 fail++;
                                 report.Add(e[0] + "：移动 " + mr.Moved + " 个，失败 " + mr.Failed
-                                    + " 个，未切换指向。");
+                                    + " 个，未切换指向。" + linkNote);
                                 remain.Add(e[0] + "|" + e[1] + "|" + e[2] + "|partial");
                             }
                             else
@@ -1357,7 +1398,7 @@ namespace WinTune
                                     + " -> " + to + (apiOk ? "（API 成功）" : "（API 失败，已回退注册表）"));
                                 ok++;
                                 report.Add(e[0] + "：移动 " + mr.Moved + " 个文件，失败 0 个，同名备份 "
-                                    + mr.Backups + " 个，已同步指向。");
+                                    + mr.Backups + " 个，已同步指向。" + linkNote);
                                 if (!rollback)
                                     remain.Add(e[0] + "|" + e[1] + "|" + e[2] + "|done"); // 失败时保留供回滚
                             }
@@ -3435,6 +3476,12 @@ namespace WinTune
         static void ScanPath(string path, ref int files, ref long bytes,
             List<string> errors, Action<int> onProgress)
         {
+            ScanPath(path, ref files, ref bytes, errors, onProgress, null);
+        }
+        // links 非空（迁移预检）：链接跳过收集不计错误，同枚举口径。
+        static void ScanPath(string path, ref int files, ref long bytes,
+            List<string> errors, Action<int> onProgress, List<string> links)
+        {
             try
             {
                 if (LongExists(path) && !LongIsDirectory(path))
@@ -3446,7 +3493,7 @@ namespace WinTune
                     return;
                 }
                 if (!LongIsDirectory(path)) return;
-                List<string> found = EnumerateFilesRecursive(path, errors, onProgress);
+                List<string> found = EnumerateFilesRecursive(path, errors, onProgress, links);
                 foreach (string fp in found)
                 {
                     files++;
