@@ -755,6 +755,13 @@ namespace WinTune
         void FitRightGroup(int gap, int maxTotal, Control[] controls)
         {
             if (controls == null || maxTotal <= 0) return;
+            if (desiredWidths.Count > 200)
+            {
+                List<Control> dead = new List<Control>();
+                foreach (Control c in desiredWidths.Keys)
+                    if (c.IsDisposed) dead.Add(c);
+                foreach (Control c in dead) desiredWidths.Remove(c);
+            }
             List<Control> live = new List<Control>();
             foreach (Control c in controls)
             {
