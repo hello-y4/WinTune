@@ -137,6 +137,14 @@ namespace WinTune
             new System.Threading.Semaphore(8, 8);
         volatile int stateSeq = 0;
         int statePending = 0;
+        // 本轮重建仍在等结果的慢项 Id 集合（UI 线程读写）：
+        // statePending 以集合大小为准，同一项重复入队/重复回填
+        // 只计一次，不再把「检测中」计数卡住不归零。
+        readonly HashSet<string> pendingProbeIds = new HashSet<string>();
+        // 靠右按钮组期望宽（首次布局时的宽度）：最小窗口放不下时
+        // 整组等宽缩窄，窗口放大后按期望宽恢复，不越缩越小。
+        readonly Dictionary<Control, int> desiredWidths =
+            new Dictionary<Control, int>();
         // knownStates 缓存代次：应用/回滚/备份还原改了系统状态就递增，
         // 在途慢探测即使晚完成也不把旧状态写回缓存。
         volatile int stateGen = 0;
@@ -738,8 +746,63 @@ namespace WinTune
             return avail;
         }
 
+        // 靠右按钮组放不下时整组等宽缩窄（最小窗口 6 按钮一排
+        // 150×6+间距=972 > 内容宽约 826，最左一个曾被推出左边缘
+        // 点不到）：按钮按期望宽等比恢复/缩窄，非按钮控件（如
+        // 对方输入框）保持期望宽、只在仍放不下时才缩。maxTotal
+        // 为整组可用总宽（含间距），缩到下限仍放不下则靠左溢出
+        // 由最小窗口尺寸兜底。
+        void FitRightGroup(int gap, int maxTotal, Control[] controls)
+        {
+            if (controls == null || maxTotal <= 0) return;
+            List<Control> live = new List<Control>();
+            foreach (Control c in controls)
+            {
+                if (c == null || c.IsDisposed) continue;
+                if (!desiredWidths.ContainsKey(c)) desiredWidths[c] = c.Width;
+                live.Add(c);
+            }
+            if (live.Count == 0) return;
+            int gaps = gap * (live.Count - 1);
+            int btnDesired = 0, otherDesired = 0, btnCount = 0;
+            foreach (Control c in live)
+            {
+                if (c is Button) { btnDesired += desiredWidths[c]; btnCount++; }
+                else otherDesired += desiredWidths[c];
+            }
+            int total = btnDesired + otherDesired + gaps;
+            if (total <= maxTotal)
+            {
+                foreach (Control c in live) c.Width = desiredWidths[c];
+                return;
+            }
+            int btnAvail = maxTotal - gaps - otherDesired;
+            if (btnCount > 0 && btnAvail >= btnCount * 72)
+            {
+                // 按钮等宽缩窄（同组期望宽一致时仍等宽），余数给最左
+                int each = btnAvail / btnCount;
+                int rem = btnAvail - each * btnCount;
+                bool firstBtn = true;
+                foreach (Control c in live)
+                {
+                    if (c is Button)
+                    {
+                        c.Width = each + (firstBtn ? rem : 0);
+                        firstBtn = false;
+                    }
+                    else c.Width = desiredWidths[c];
+                }
+                return;
+            }
+            // 按钮缩到下限仍放不下：非按钮控件一并等比缩窄
+            int avail = Math.Max(0, maxTotal - gaps);
+            foreach (Control c in live)
+                c.Width = Math.Max(48,
+                    desiredWidths[c] * avail / Math.Max(1, total - gaps));
+        }
+
         // 整组靠右对齐（右边距 12）：controls 按从左到右顺序传入，
-        // 最后一个最靠右，相邻间距 gap。
+        // 最后一个最靠右，相邻间距 gap。放不下先整组缩窄。
         void LayoutRightRow(Control container, int y, int gap, params Control[] controls)
         {
             LayoutRightRow(container, y, gap, container.ClientSize.Width, controls);
@@ -747,6 +810,7 @@ namespace WinTune
         void LayoutRightRow(Control container, int y, int gap, int availWidth, params Control[] controls)
         {
             if (availWidth <= 0 || controls == null) return;
+            FitRightGroup(gap, availWidth - 24, controls);
             int right = availWidth - 12;
             for (int i = controls.Length - 1; i >= 0; i--)
             {
@@ -1238,9 +1302,18 @@ namespace WinTune
                         dlg.MaximizeBox = false; dlg.MinimizeBox = false;
                         Label lb = MakeLabel("选择操作。退出软件时会询问是否重启。", 16, 16, 10f, false);
                         dlg.Controls.Add(lb);
-                        Button off = MakeButton("禁用", 16, 56); off.Width = 150;
-                        Button on = MakeButton("启用", 196, 56); on.Width = 150;
+                        Button off = MakeButton("禁用", 0, 56);
+                        Button on = MakeButton("启用", 0, 56);
                         dlg.Controls.Add(off); dlg.Controls.Add(on);
+                        // 与全项目一致：整组靠右（右边距 12）、等宽等高，
+                        // 放不下整组缩窄，不再固定左坐标。
+                        Action layoutDlg = delegate
+                        {
+                            LayoutRightRow(dlg, 56, 12,
+                                dlg.ClientSize.Width, off, on);
+                        };
+                        dlg.Resize += delegate { layoutDlg(); };
+                        layoutDlg();
                         Action<string[], string> run = delegate(string[] cmds, string act)
                         {
                             dlg.Close();
@@ -1751,7 +1824,9 @@ namespace WinTune
                     list.TopItem = list.Items[topIndex];
             }
             catch { }
-            statePending = slow.Count;
+            pendingProbeIds.Clear();
+            foreach (TuneItem t in slow) pendingProbeIds.Add(t.Id);
+            statePending = pendingProbeIds.Count;
             UpdateCount();
             UpdatePendingLabel();
             QueueStateRefresh(seq, slow);
@@ -1857,6 +1932,10 @@ namespace WinTune
         // 缓冲等同一批排空。
         void ScheduleProbeFlush()
         {
+            ScheduleProbeFlushRetry(0);
+        }
+        void ScheduleProbeFlushRetry(int attempt)
+        {
             try
             {
                 BeginInvoke((MethodInvoker)delegate
@@ -1868,6 +1947,7 @@ namespace WinTune
                         probeFlushTimer.Tick += delegate
                         {
                             probeFlushTimer.Stop();
+                            probeFlushTimer.Interval = 75;
                             FlushProbeResults();
                         };
                     }
@@ -1877,7 +1957,21 @@ namespace WinTune
             }
             catch
             {
-                lock (probeResults) probeFlushQueued = false;
+                // 窗口句柄未建/正销毁时 BeginInvoke 会抛：旧实现直接
+                // 清排队标记，缓冲里结果再无人排空，行停在「检测中」
+                // 直到下次切页。短间隔重试几次，仍失败才放弃排队
+                // （结果保留，下个结果到达会重新排）。
+                if (attempt >= 20 || IsDisposed)
+                {
+                    lock (probeResults) probeFlushQueued = false;
+                    return;
+                }
+                System.Threading.Timer retry = null;
+                retry = new System.Threading.Timer(delegate
+                {
+                    try { retry.Dispose(); } catch { }
+                    ScheduleProbeFlushRetry(attempt + 1);
+                }, null, 250, System.Threading.Timeout.Infinite);
             }
         }
 
@@ -1894,8 +1988,20 @@ namespace WinTune
             }
             if (applying)
             {
-                // 应用中不改列表勾选；结果已入 knownStates（代次校验过），
-                // 应用完成重建时会显示，待应用计数随重建刷新。
+                // 应用中不改列表勾选；结果不丢弃、放回缓冲延后排空，
+                // 应用完成重建后仍能回填，不停在「检测中」。
+                lock (probeResults)
+                {
+                    probeResults.InsertRange(0, batch);
+                    probeFlushQueued = true;
+                }
+                if (probeFlushTimer != null)
+                {
+                    probeFlushTimer.Stop();
+                    probeFlushTimer.Interval = 500;
+                    probeFlushTimer.Start();
+                }
+                else ScheduleProbeFlush();
                 return;
             }
             Dictionary<string, ListViewItem> rows =
@@ -1913,30 +2019,47 @@ namespace WinTune
             {
                 foreach (object[] r in batch)
                 {
-                    int rseq = (int)r[0];
-                    if (rseq != stateSeq) continue;
-                    anyCurrent = true;
-                    if (statePending > 0) statePending--;
-                    TuneItem t = (TuneItem)r[1];
-                    string state = (string)r[2];
-                    ListViewItem li;
-                    if (!rows.TryGetValue(t.Id, out li)) continue;
-                    string disp = DisplayState(state);
-                    if (li.SubItems[1].Text != disp)
-                        li.SubItems[1].Text = disp;
-                    Color stateColor = state == "已优化"
-                        ? MintTheme.Teal700 : MintTheme.Ink;
-                    if (li.SubItems[1].ForeColor != stateColor)
-                        li.SubItems[1].ForeColor = stateColor;
-                    // 用户已手动勾选/取消的项不被探测结果覆盖
-                    if (!pendingChecks.ContainsKey(t.Id)
-                        && !bulkClearedIds.Contains(t.Id))
+                    // 逐项隔离：单项回填异常不丢弃整批剩余结果，
+                    // 否则那些行停在「检测中」直到下次切页。
+                    try
                     {
-                        bool appliedCmd;
-                        lock (appliedCommandIds)
-                            appliedCmd = appliedCommandIds.Contains(t.Id);
-                        bool want = state == "已优化" || appliedCmd;
-                        if (li.Checked != want) li.Checked = want;
+                        int rseq = (int)r[0];
+                        TuneItem t = (TuneItem)r[1];
+                        string state = (string)r[2];
+                        if (rseq == stateSeq)
+                        {
+                            anyCurrent = true;
+                            // 只在本轮待计数集合里才减，重复回填不重复减
+                            if (pendingProbeIds.Remove(t.Id))
+                                statePending = pendingProbeIds.Count;
+                        }
+                        ListViewItem li;
+                        // 过期代次结果也回填当前行（同项仍在显示时）：
+                        // 它比行上「检测中」/旧值新，新一轮探测结果
+                        // 到达后还会再覆盖，不会停在检测中。
+                        if (!rows.TryGetValue(t.Id, out li)) continue;
+                        anyCurrent = true;
+                        string disp = DisplayState(state);
+                        if (li.SubItems[1].Text != disp)
+                            li.SubItems[1].Text = disp;
+                        Color stateColor = state == "已优化"
+                            ? MintTheme.Teal700 : MintTheme.Ink;
+                        if (li.SubItems[1].ForeColor != stateColor)
+                            li.SubItems[1].ForeColor = stateColor;
+                        // 用户已手动勾选/取消的项不被探测结果覆盖
+                        if (!pendingChecks.ContainsKey(t.Id)
+                            && !bulkClearedIds.Contains(t.Id))
+                        {
+                            bool appliedCmd;
+                            lock (appliedCommandIds)
+                                appliedCmd = appliedCommandIds.Contains(t.Id);
+                            bool want = state == "已优化" || appliedCmd;
+                            if (li.Checked != want) li.Checked = want;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log("慢探测回填失败: " + ex.Message);
                     }
                 }
             }
@@ -2048,14 +2171,18 @@ namespace WinTune
             if (unknown != null && unknown.Count > 0 && !applying
                 && list != null && !list.IsDisposed)
             {
-                // 只排未在途的，重复 UpdateCount 不重复计数/入队
+                // 只排未在途且本轮未计数的，重复 UpdateCount 不重复
+                // 计数/入队（旧实现两处先后入队同项会把 statePending
+                // 多加一份，「检测中」计数永远不归零）。
                 List<TuneItem> fresh = new List<TuneItem>();
                 lock (probeInFlight)
                     foreach (TuneItem t in unknown)
-                        if (!probeInFlight.ContainsKey(t.Id)) fresh.Add(t);
+                        if (!probeInFlight.ContainsKey(t.Id)
+                            && !pendingProbeIds.Contains(t.Id)) fresh.Add(t);
                 if (fresh.Count > 0)
                 {
-                    statePending += fresh.Count;
+                    foreach (TuneItem t in fresh) pendingProbeIds.Add(t.Id);
+                    statePending = pendingProbeIds.Count;
                     QueueStateRefresh(stateSeq, fresh);
                 }
             }
@@ -2090,11 +2217,23 @@ namespace WinTune
 
         bool TryKnownState(TuneItem t, out string state)
         {
+            bool slow = CmdState.IsSlow(t);
             lock (knownStates)
             {
-                if (knownStates.TryGetValue(t.Id, out state)) return true;
+                if (knownStates.TryGetValue(t.Id, out state))
+                {
+                    // 注册表项缓存超 3 秒重读（与 RebuildList 同口径）：
+                    // 页面开着时在系统设置里改了状态，旧缓存不能让
+                    // 优化预跳过误报「已全部优化」。慢项不在 UI 线程
+                    // 同步探，缓存新鲜度由调用方按 KnownStateAgeMs 判。
+                    if (slow) return true;
+                    DateTime at;
+                    if (knownStateAt.TryGetValue(t.Id, out at)
+                        && (DateTime.Now - at).TotalMilliseconds <= 3000)
+                        return true;
+                }
             }
-            if (CmdState.IsSlow(t)) { state = null; return false; }
+            if (slow) { state = null; return false; }
             state = Reg.State(t);
             lock (knownStates)
             {
@@ -2102,6 +2241,18 @@ namespace WinTune
                 knownStateAt[t.Id] = DateTime.Now;
             }
             return true;
+        }
+
+        // 已知状态缓存年龄（毫秒），无缓存返回 -1。
+        double KnownStateAgeMs(TuneItem t)
+        {
+            lock (knownStates)
+            {
+                DateTime at;
+                if (!knownStates.ContainsKey(t.Id)
+                    || !knownStateAt.TryGetValue(t.Id, out at)) return -1;
+                return (DateTime.Now - at).TotalMilliseconds;
+            }
         }
 
         // 当前窗口勾选项：只认当前列表里实际勾着的行（全局搜索时
@@ -2500,9 +2651,16 @@ namespace WinTune
                 // 慢探测状态未知时不阻塞 UI 同步探，按勾选执行，
                 // Verify 回读兜底。取消勾选不还原，还原只走
                 // 「还原」按钮作用于勾选项。
+                // 预跳过只认新鲜状态：注册表项 TryKnownState 已按
+                // 3 秒重读；慢项缓存超 30 秒不预跳过，交
+                // ApplyItemsAsync 后台复检后跳过，避免页面开着时
+                // 外部改了状态仍误报「已全部优化」。
                 string curState;
                 bool knownState = TryKnownState(t, out curState);
-                if (!knownState || curState != "已优化") toOptimize.Add(t);
+                double ageMs = KnownStateAgeMs(t);
+                bool fresh = ageMs >= 0 && ageMs <= 30000;
+                if (!knownState || curState != "已优化" || !fresh)
+                    toOptimize.Add(t);
                 else preSkipped++;
             }
             if (toOptimize.Count == 0)

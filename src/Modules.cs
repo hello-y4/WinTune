@@ -831,9 +831,12 @@ namespace WinTune
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DriverSearching", "SearchOrderConfig")));
             // 组策略「隐藏所有通知」对应普通键：安全中心通知镜像键
             // （非 Policies）+ 通知发送方开关（设置>系统>通知同款），
-            // 不写 Policies 不触发组织提示；旧策略残留一并删除，
-            // 否则组策略页仍显示已启用、设置页提示组织管理。
-            L.Add(I(SECU, "sec_hide_all_notifications", "安全相关", "隐藏所有通知", "隐藏 Windows 安全中心全部通知（病毒/防火墙/账户保护等），保护本身仍运行，只是本地用户看不到通知。写普通配置键（安全中心通知键+通知发送方开关，设置>系统>通知同款）并删除旧策略残留，不触发组织管理提示。还原时恢复显示通知。", OP, A, IM, "",
+            // 不写 Policies 不触发组织提示；微软文档只记载 Policies
+            // 键才真正隐藏全部通知，镜像键大概率不生效，实际靠
+            // 发送方开关，关键警告能否拦住未证实，说明文案不夸大。
+            // 旧策略残留一并删除，否则组策略页仍显示已启用、
+            // 设置页提示组织管理。
+            L.Add(I(SECU, "sec_hide_all_notifications", "安全相关", "隐藏所有通知", "关掉安全中心通知发送方开关（设置>系统>通知同款）并写安全中心通知普通键，尽量不弹安全中心通知；保护本身仍运行。注：组策略「隐藏所有通知」只有 Policies 键才完全生效，本项不写 Policies（避免组织管理提示），普通通知可拦，关键警告（如实时保护已关闭）可能仍会弹出，不能保证全部隐藏。删除旧策略残留。还原时恢复显示通知。", OP, A, IM, "",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows Defender Security Center\Notifications", "DisableNotifications", 1, 0),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.Defender.SecurityCenter", "Enabled", 0, 1),
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.SecurityAndMaintenance", "Enabled", 0, 1),

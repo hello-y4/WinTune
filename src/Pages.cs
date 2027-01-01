@@ -15,12 +15,18 @@ namespace WinTune
     public partial class MainForm
     {
         // ---------- 通用布局：按钮整组靠右（间距 12，右边距由调用方给） ----------
-        static void RightAlignButtons(int rightEdge, int y, params Button[] buttons)
+        // 放不下时整组等宽缩窄（BitLocker 弹窗最小宽 4 按钮需 636
+        // > 内宽 576、驱动卸载 5 按钮需 798 > 内宽 696，曾溢出左缘）：
+        // 左界按 24 计，窗口放大后按期望宽恢复。所有按钮靠右不变。
+        void RightAlignButtons(int rightEdge, int y, params Button[] buttons)
         {
+            Control[] controls = new Control[buttons.Length];
+            for (int i = 0; i < buttons.Length; i++) controls[i] = buttons[i];
+            FitRightGroup(12, rightEdge - 24, controls);
             int x = rightEdge;
             for (int i = buttons.Length - 1; i >= 0; i--)
             {
-                if (buttons[i] == null) continue;
+                if (buttons[i] == null || buttons[i].IsDisposed) continue;
                 x -= buttons[i].Width;
                 buttons[i].Location = new Point(x, y);
                 x -= 12;
@@ -6458,6 +6464,13 @@ namespace WinTune
                 int right = bar.ClientSize.Width - 12;
                 if (right <= 0) return;
                 RightAlignButtons(right, 44, mgrButtons.ToArray());
+                // 搜索框填按钮组左侧剩余宽：最小窗口下固定 280 会与
+                // 按钮组重叠约 46px，按剩余宽缩窄（下限 140），
+                // 窗口放大后恢复 280。
+                int btnLeft = mgrButtons.Count > 0 ? mgrButtons[0].Left : right;
+                searchWrap.Width = Math.Max(140,
+                    Math.Min(280, btnLeft - 12 - searchWrap.Left));
+                search.Width = Math.Max(40, searchWrap.ClientSize.Width - 12);
             };
             bar.Resize += delegate { layoutBar(); };
             layoutBar();
