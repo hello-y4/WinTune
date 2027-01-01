@@ -200,9 +200,15 @@ namespace WinTune
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (KeyValuePair<string, List<RegEntry>> kv in candByKey)
             {
-                string[] parts = kv.Key.Split('|');
-                if (parts.Length != 3) continue;
-                string kind = parts[0], path = parts[1], name = parts[2];
+                // 路径/值名本身可含 '|'：只切首尾两个分隔符，
+                // 旧版 Split 后 Length!=3 直接跳过，保护清单漏项，
+                // 清理会误删该已优化值而检测仍跳过它（口径不一致）。
+                int firstBar = kv.Key.IndexOf('|');
+                int lastBar = kv.Key.LastIndexOf('|');
+                if (firstBar < 0 || lastBar <= firstBar) continue;
+                string kind = kv.Key.Substring(0, firstBar);
+                string path = kv.Key.Substring(firstBar + 1, lastBar - firstBar - 1);
+                string name = kv.Key.Substring(lastBar + 1);
                 object raw = null;
                 try
                 {
@@ -257,7 +263,7 @@ namespace WinTune
             for (int i = 0; i < items.Count; i++)
             {
                 if (i > 0) sb.Append(",");
-                sb.Append("'").Append(items[i]).Append("'");
+                sb.Append("'").Append(items[i].Replace("'", "''")).Append("'");
             }
             return sb.ToString();
         }
@@ -273,11 +279,16 @@ namespace WinTune
             // Policy/MDM 清理脚本本身已占大半（见 PolicyCleanCommand）。
             // 前置须紧凑（别名/短消息）：整条命令经 cmd /c 有 8191
             // 字符上限，Policy/MDM 清理脚本本身已占大半。
+            // keep 文件缺失/读失败/为空必须在删任何东西前中止：
+            // 旧版 Test-Path 不成立就带着空 $keep 继续清理，
+            // 已优化项的策略值会被误删且报告成功（假成功）。
             string keepLoad = "$keep=@{};"
                 + (keepFile == null ? ""
-                    : "if(Test-Path '" + keepFile + "'){gc '" + keepFile
-                        + "'|%{if($_){$keep[$_.ToLower()]=$true}};"
-                        + "ri '" + keepFile + "' -Force -ea 0};");
+                    : "try{if(-not(Test-Path '" + keepFile + "')){throw 'keep file missing'};"
+                        + "gc '" + keepFile + "' -ea Stop|%{if($_){$keep[$_.ToLower()]=$true}};"
+                        + "if($keep.Count -eq 0){throw 'keep file empty'}}"
+                        + "catch{Write-Output ('已优化项保护清单加载失败，已中止组织清理（未删除任何项）: '+$_);exit 1};"
+                        + "ri '" + keepFile + "' -Force -ea 0;");
             string pre =
                 "$ErrorActionPreference='Continue';$fails=@();" + keepLoad
                 + @"function Fail($m){$global:fails+=$m};"
@@ -287,7 +298,22 @@ namespace WinTune
                 // 取所有权+reg delete 仍 Access denied，只有 SYSTEM
                 // 本人删得掉。受保护值/$cvkeep 不进 Stub（DelVal 先跳过）。
                 + @"$global:stub=@();$global:dsid='" + ActualDesktopSid() + @"';"
-                + @"function Stub($t,$k,$n){$global:stub+=($t+[char]9+$k+[char]9+$n)};"
+                // 系统骨架根硬拦截（整键删曾致 Settings 闪退）：
+                // Stub/DelKey/DelSub/SYSTEM 子脚本共用，任何路径
+                // 误传骨架根都拒绝整键删；CurrentVersion\Policies
+                // 整棵也不进 K 批（内含 UAC 等 $cvkeep 普通值，
+                // SYSTEM 整键删会连带删掉，残留值走 V 批逐值删）。
+                + @"function IsSkel($k){$p=$k.ToLower().TrimEnd('\');"
+                + @"if($p.Contains('\currentversion\policies')){return $true};"
+                + @"foreach($x in @('\microsoft\policymanager','\policymanager\current',"
+                + @"'\policymanager\current\device','\policymanager\current\user',"
+                + @"'\policymanager\providers','\policymanager\default','\microsoft\provisioning',"
+                + @"'\provisioning\syncml','\provisioning\omadm','\omadm\accounts',"
+                + @"'\microsoft\enrollments','\microsoft\dmclient',"
+                + @"'\microsoft\enterpriseresourcemanager','\microsoft\workplacejoin',"
+                + @"'\workplacejoin\joininfo')){if($p.EndsWith($x)){return $true}};return $false};"
+                + @"function Stub($t,$k,$n){if($t -eq 'K' -and ((IsSkel $k) -or (HasKeep $k))){return};"
+                + @"$global:stub+=($t+[char]9+$k+[char]9+$n)};"
                 // 取所有权+授予管理员完全控制（PolicyManager/Enrollments 等键归
                 // SYSTEM 所有，管理员直接删会被 ACL 拒绝）。递归有预算上限，
                 // 大树（如 PolicyManager 2 万值）靠 MDM 的 SYSTEM 任务兜底。
@@ -311,12 +337,17 @@ namespace WinTune
                 // 只删非受保护值，空子键顺带删除，受保护值与祖先键保留。
                 + @"function HasKeep($k){$p=$k.ToLower();foreach($x in $keep.Keys){"
                 + @"if($x.StartsWith($p+'|') -or $x.StartsWith($p+'\')){return $true}};return $false};"
-                + @"function CleanKey($k){try{$i=gi $k -ea Stop}"
-                + @"catch{if(-not(HasKeep $k)){Stub 'K' $k ''};Fail('读失败未删 '+$k+':'+$_);return};"
-                + @"foreach($s in @($i.GetSubKeyNames())){CleanKey ($k+'\'+$s)};"
-                + @"foreach($v in @($i.GetValueNames())){DelVal $k $v};"
+                // 枚举子键/值也须进 try：旧版枚举抛错在 Continue
+                // 下被吞、无 Fail 记录，残留没删却报成功。
+                // Fail 前缀统一 $k+':'，SYSTEM 成功后 PruneFail
+                // 才能清掉对应失败（旧版「读失败未删」前缀对不上）。
+                + @"function CleanKey($k){try{$i=gi $k -ea Stop;"
+                + @"$subs=@($i.GetSubKeyNames());$vals=@($i.GetValueNames())}"
+                + @"catch{Stub 'K' $k '';Fail($k+':读失败未删 '+$_);return};"
+                + @"foreach($s in $subs){CleanKey ($k+'\'+$s)};"
+                + @"foreach($v in $vals){DelVal $k $v};"
                 + @"try{$i=gi $k -ea Stop;"
-                + @"if($i.GetValueNames().Count -eq 0 -and $i.GetSubKeyNames().Count -eq 0){"
+                + @"if(-not(IsSkel $k) -and $i.GetValueNames().Count -eq 0 -and $i.GetSubKeyNames().Count -eq 0){"
                 + @"try{ri $k -Force -ea Stop}catch{OwnKey $k;ri $k -Force -ea Stop}}}"
                 // 空骨架删不掉算成功（系统重建的骨架键无策略值，
                 // 不触发组织提示），不记失败、不重复计数；非空才
@@ -334,8 +365,9 @@ namespace WinTune
                 + @"if($i.GetValueNames().Count -gt 0){return $false};"
                 + @"foreach($s in @($i.GetSubKeyNames())){if(-not(KeyEmpty ($k+'\'+$s))){return $false}};"
                 + @"return $true}catch{return $false}};"
-                + @"function DelKey($k){try{$e=Test-Path $k -ea Stop}"
-                + @"catch{if(-not(HasKeep $k)){Stub 'K' $k ''};Fail('读失败未删 '+$k+':'+$_);return};"
+                + @"function DelKey($k){if(IsSkel $k){Fail($k+':系统骨架根，拒绝整键删除');return};"
+                + @"try{$e=Test-Path $k -ea Stop}"
+                + @"catch{Stub 'K' $k '';Fail($k+':读失败未删 '+$_);return};"
                 + @"if(-not $e){return};"
                 + @"if(HasKeep $k){CleanKey $k;return};"
                 + @"$err='';try{ri $k -Recurse -Force -ea Stop}catch{$err=''+$_;"
@@ -400,7 +432,8 @@ namespace WinTune
                 + @"if($lines.Count -gt 0){try{"
                 + @"[IO.File]::WriteAllLines($dp,$lines);"
                 + @"$loop='foreach($line in @(gc '''+$dp+''')){$p=$line.Split([char]9);if($p.Count -lt 2){continue};"
-                + @"$k=$p[1];$n='''';if($p.Count -gt 2){$n=$p[2]};OwnKey $k;"
+                + @"$k=$p[1];$n='''';if($p.Count -gt 2){$n=$p[2]};"
+                + @"if($p[0] -eq ''K'' -and (IsSkel $k)){continue};OwnKey $k;"
                 + @"if($p[0] -eq ''V''){try{rp $k -Name $n -Force -ea Stop}catch{"
                 + @"if($n -eq ''''){& reg.exe delete (RegPath $k) /ve /f 2>&1|Out-Null}"
                 + @"else{& reg.exe delete (RegPath $k) /v $n /f 2>&1|Out-Null}}}"
@@ -411,6 +444,7 @@ namespace WinTune
                 + @"'$RR=[System.Security.AccessControl.RegistryRights];',"
                 + @"'$rights=$RR::TakeOwnership -bor $RR::ChangePermissions -bor $RR::ReadKey;',"
                 + @"'$rule=New-Object System.Security.AccessControl.RegistryAccessRule($sid,''FullControl'',''ContainerInherit,ObjectInherit'',''None'',''Allow'');',"
+                + @"('function IsSkel{'+${function:IsSkel}+'}'),"
                 + @"('function OwnRec{'+${function:OwnRec}+'}'),"
                 + @"('function OwnKey{'+${function:OwnKey}+'}'),"
                 + @"('function RegPath{'+${function:RegPath}+'}'),"
@@ -430,8 +464,15 @@ namespace WinTune
                 + @"else{$waited=0;while($waited -lt 90000 -and -not(Test-Path $rp)){Start-Sleep -Milliseconds 500;$waited+=500};"
                 + @"if(-not(Test-Path $rp)){Fail('SYSTEM计划任务兜底超时未完成（90秒）')}}"
                 + @"}catch{Fail('SYSTEM计划任务兜底异常: '+$_)}"
-                + @"finally{try{Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ea Stop}"
-                + @"catch{& schtasks.exe /delete /tn $tn /f 2>&1|Out-Null};ri $sp,$dp,$rp -Force -ea 0}};"
+                // 超时/异常时先停正在跑的 SYSTEM 子任务再注销删
+                // 文件：旧版直接注销+删脚本，子进程可能仍在删
+                // 注册表并在删后重建 .result 残留文件。
+                + @"finally{try{Stop-ScheduledTask -TaskName $tn -ea Stop}"
+                + @"catch{& schtasks.exe /end /tn $tn 2>&1|Out-Null};Start-Sleep -Milliseconds 500;"
+                + @"try{Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ea Stop}"
+                + @"catch{& schtasks.exe /delete /tn $tn /f 2>&1|Out-Null};"
+                + @"ri $sp,$dp,$rp -Force -ea 0;Start-Sleep -Milliseconds 300;"
+                + @"ri $sp,$dp,$rp -Force -ea 0}};"
                 + @"$okCount=0;$leftCount=0;"
                 + @"foreach($line in $targets){$p=$line.Split([char]9);"
                 + @"$n='';if($p.Count -gt 2){$n=$p[2]};"
@@ -488,9 +529,10 @@ namespace WinTune
                 // CleanTree：删根下全部值 + 逐子键 DelKey（跳过 Edge/
                 // EdgeUpdate，归 Edge 清理项）；根键本身保留骨架。
                 + "function CleanTree($k){try{if(-not(Test-Path $k -ea Stop)){return};"
-                + "$i=gi $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return};"
-                + "foreach($v in @($i.GetValueNames())){DelVal $k $v};"
-                + "foreach($x in @($i.GetSubKeyNames())){"
+                + "$i=gi $k -ea Stop;$vals=@($i.GetValueNames());$subs=@($i.GetSubKeyNames())}"
+                + "catch{Fail($k+':读失败未删 '+$_);return};"
+                + "foreach($v in $vals){DelVal $k $v};"
+                + "foreach($x in $subs){"
                 + "if($x -eq 'Edge' -or $x -eq 'EdgeUpdate'){continue};"
                 + "DelKey ($k+'\\'+$x)}}; "
                 + "$r=@(" + PsQuoteList(roots) + "); foreach($k in $r){CleanTree $k}; "
@@ -498,9 +540,10 @@ namespace WinTune
                 // Microsoft 整树漏掉（如第三方策略残留），逐厂商根删除；
                 // 根下直属值一并删。Microsoft 根已由 CleanTree 处理。
                 + "function CleanVendors($k){try{if(-not(Test-Path $k -ea Stop)){return};"
-                + "$i=gi $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return};"
-                + "foreach($v in @($i.GetValueNames())){DelVal $k $v};"
-                + "foreach($x in @($i.GetSubKeyNames())){if($x -eq 'Microsoft'){continue};"
+                + "$i=gi $k -ea Stop;$vals=@($i.GetValueNames());$subs=@($i.GetSubKeyNames())}"
+                + "catch{Fail($k+':读失败未删 '+$_);return};"
+                + "foreach($v in $vals){DelVal $k $v};"
+                + "foreach($x in $subs){if($x -eq 'Microsoft'){continue};"
                 + "DelKey ($k+'\\'+$x)}}; "
                 + "$vr=@('HKLM:\\SOFTWARE\\Policies','HKCU:\\Software\\Policies',"
                 + "'HKLM:\\SOFTWARE\\WOW6432Node\\Policies','HKCU:\\Software\\WOW6432Node\\Policies'"
@@ -510,7 +553,7 @@ namespace WinTune
                 // DelVal 内跳过 $cvkeep 普通值与受保护值，空子键顺带删）
                 + "$r=@(" + PsQuoteList(cvRoots) + "); foreach($k in $r){"
                 + "try{if(Test-Path $k -ea Stop){CleanKey $k}}"
-                + "catch{Fail('读失败未删 '+$k+':'+$_)}}; "
+                + "catch{Fail($k+':读失败未删 '+$_)}}; "
                 // Windows Update 暂停/策略残留在 UX Settings 里也会让更新页显示组织管理
                 + "$n='" + string.Join(",", UxSettingsValues) + "'.Split(','); "
                 + "foreach($v in $n){DelVal 'HKLM:\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' $v}; "
@@ -526,8 +569,12 @@ namespace WinTune
         {
             List<string> roots = new List<string>();
             AddPsPaths(roots, EdgeRelRoots, true);
-            roots.Add(@"HKLM:\SOFTWARE\WOW6432Node\Policies\Microsoft\Edge");
-            roots.Add(@"HKLM:\SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate");
+            // WOW 镜像须含 HKCU/桌面用户两份：旧版只清 HKLM WOW，
+            // 组策略项的 CleanTree 又跳过 Edge/EdgeUpdate，
+            // HKCU WOW 下 Edge 策略三处口径全漏、永远清不掉。
+            AddPsPaths(roots, new string[] {
+                @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge",
+                @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate" }, true);
             return PsCommand("$r=@(" + PsQuoteList(roots)
                 + "); foreach($k in $r){DelKey $k}; ",
                 forExecution ? WriteKeepFile() : null);
@@ -562,21 +609,34 @@ namespace WinTune
                 + "catch{ $fails+=('停 dmwappushservice 失败，已中止 MDM 清理未删除: '+$_); $abort=$true } }; "
                 + "if($abort){ if($wasRunning){ try{ Start-Service dmwappushservice -ea 0 }catch{} }; "
                 + "Write-Output ('清理失败 '+$fails.Count+' 项:'); $fails|%{Write-Output $_}; exit 1 }; "
-                // DelSub：按谓词删子键；DelVals：删键下全部值（均不备份）
-                + "function DelSub($k,$pred){ try{$e=Test-Path $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return}; "
+                // DelSub：按谓词删子键；DelVals：删键下全部值（均不备份）。
+                // 谓词/枚举读失败如实记 Fail（旧版谓词异常吞成 $false、
+                // 枚举抛错被 Continue 吞，残留没删却报成功）；谓词
+                // 未知时不进 SYSTEM 批（分不清登记还是系统子键）。
+                // 确认要删的子键删不掉进 Stub，结尾 SYSTEM 批兜底
+                // （只删该子键，骨架根被 IsSkel/Stub 双重拦截）；
+                // 删后重建成空骨架算成功，与 DelKey/计数口径一致。
+                + "function DelSub($k,$pred){ try{$e=Test-Path $k -ea Stop; "
+                + "$subs=if($e){@((gi $k -ea Stop).GetSubKeyNames())}else{@()}}"
+                + "catch{Fail($k+':读失败未删 '+$_);return}; "
                 + "if(-not $e){return}; "
-                + "foreach($s in @((gi $k -ea Stop).GetSubKeyNames())){ $full=$k+'\\'+$s; $do=$false; "
-                + "try{$do=[bool](& $pred $s $full)}catch{$do=$false}; if($do){ "
+                + "foreach($s in $subs){ $full=$k+'\\'+$s; $do=$false; "
+                + "try{$do=[bool](& $pred $s $full)}"
+                + "catch{Fail($full+':谓词读取失败未删 '+$_);continue}; if($do){ "
+                + "if(IsSkel $full){Fail($full+':系统骨架根，拒绝整键删除');continue}; "
                 + "try{ri $full -Recurse -Force -ea Stop}catch{OwnKey $full; "
-                + "try{ri $full -Recurse -Force -ea Stop}catch{Fail($full+':'+$_)}}; "
-                + "try{if(Test-Path $full -ea Stop){Fail($full+':删后仍存在')}}"
-                + "catch{Fail($full+':删后回读失败 '+$_)} } } }; "
-                + "function DelVals($k){ try{$e=Test-Path $k -ea Stop}catch{Fail('读失败未删 '+$k+':'+$_);return}; "
+                + "try{ri $full -Recurse -Force -ea Stop}catch{}}; "
+                + "try{if((Test-Path $full -ea Stop) -and -not(KeyEmpty $full))"
+                + "{Stub 'K' $full '';Fail($full+':删后仍存在')}}"
+                + "catch{Stub 'K' $full '';Fail($full+':删后回读失败 '+$_)} } } }; "
+                + "function DelVals($k){ try{$e=Test-Path $k -ea Stop; "
+                + "$vals=if($e){@((gi $k -ea Stop).GetValueNames())}else{@()}}"
+                + "catch{Fail($k+':读失败未删 '+$_);return}; "
                 + "if(-not $e){return}; "
-                + "foreach($v in @((gi $k -ea Stop).GetValueNames())){DelVal $k $v} }; "
+                + "foreach($v in $vals){DelVal $k $v} }; "
                 // 有效 MDM 登记子键（保留 EnrollmentState/Type 骨架）
                 + "$r=@(" + PsQuoteList(enrollRoots) + "); "
-                + "foreach($k in $r){ DelSub $k {param($s,$f) $v=gp $f -ea 0; "
+                + "foreach($k in $r){ DelSub $k {param($s,$f) $v=gp $f -ea Stop; "
                 + "($null -ne $v) -and (($v.ProviderID) -or ($v.UPN))} }; "
                 // PolicyManager 当前策略（保留 providers/default/current
                 // 骨架与 knobs 电源默认值）
@@ -588,17 +648,17 @@ namespace WinTune
                 + "DelVals 'HKLM:\\SOFTWARE\\Microsoft\\PolicyManager\\current\\user'; "
                 // OMADM 登记账户（保留 Provisioning/SyncML 默认 URI 表）
                 + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\Provisioning\\OMADM\\Accounts' "
-                + "{param($s,$f) @((gi $f -ea 0).GetValueNames()).Count -gt 0 -or @((gi $f -ea 0).GetSubKeyNames()).Count -gt 0}; "
+                + "{param($s,$f) @((gi $f -ea Stop).GetValueNames()).Count -gt 0 -or @((gi $f -ea Stop).GetSubKeyNames()).Count -gt 0}; "
                 // DMClient 登记 GUID 子键（保留根与 Poll 等系统子键）
                 + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\DMClient' "
-                + "{param($s,$f) $s -match '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'}; "
+                + "{param($s,$f) $s -match '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'}; "
                 // EnterpriseResourceManager 子键（保留根）
                 // ERM 只删登记 GUID 子键，Tracked 等系统子键是骨架不碰
                 + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\EnterpriseResourceManager' "
-                + "{param($s,$f) $s -match '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'}; "
+                + "{param($s,$f) $s -match '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'}; "
                 // WorkplaceJoin 租户登记（保留根）
                 + "DelSub 'HKLM:\\SOFTWARE\\Microsoft\\WorkplaceJoin\\JoinInfo' "
-                + "{param($s,$f) $v=gp $f -ea 0; "
+                + "{param($s,$f) $v=gp $f -ea Stop; "
                 + "($null -ne $v) -and (($v.TenantId) -or ($v.UserEmail))}; "
                 + "if($wasRunning){ try{ Start-Service dmwappushservice -ea Stop; "
                 + "$svc=Get-Service dmwappushservice -ea Stop; "
@@ -607,14 +667,29 @@ namespace WinTune
                 + "catch{ $fails+=('启 dmwappushservice: '+$_) } }; "
                 // EnterpriseMgmt 任务：直接注销（不导出 XML 备份），
                 // 注销后回读确认任务已消失；枚举失败不算无任务。
-                + "$t=@(); try{ $t=@(Get-ScheduledTask -TaskPath '\\Microsoft\\Windows\\EnterpriseMgmt\\*' -ea Stop) } "
-                + "catch{ if($_ -notmatch 'No MSFT_ScheduledTask|找不到|not found'){ "
-                + "$fails+=('枚举 EnterpriseMgmt 任务失败: '+$_) } }; "
+                // 全量枚举后按 TaskPath 过滤（旧版 -TaskPath 通配
+                // 可能漏直属任务）；计数数的是任务文件，注销成功
+                // 后再清孤儿任务文件并回读，否则只剩文件时计数
+                // 永远 >0、清理却报成功（假成功）。有任务注销
+                // 失败时不删文件，免得文件没了任务还在、计数假 0。
+                + "$t=@(); $taskBad=$false; "
+                + "try{ $t=@(Get-ScheduledTask -ea Stop | "
+                + "Where-Object{ $_.TaskPath -like '\\Microsoft\\Windows\\EnterpriseMgmt\\*' }) } "
+                + "catch{ $taskBad=$true; $fails+=('枚举 EnterpriseMgmt 任务失败: '+$_) }; "
                 + "foreach($x in $t){ try{ "
                 + "Unregister-ScheduledTask -InputObject $x -Confirm:$false -ea Stop; "
                 + "$still=Get-ScheduledTask -TaskPath $x.TaskPath -TaskName $x.TaskName -ea 0; "
-                + "if($null -ne $still){ $fails+=('任务 '+$x.TaskPath+$x.TaskName+' 注销后仍存在') } } "
-                + "catch{ $fails+=('任务 '+$x.TaskPath+$x.TaskName+':'+$_) } }; ";
+                + "if($null -ne $still){ $taskBad=$true; "
+                + "$fails+=('任务 '+$x.TaskPath+$x.TaskName+' 注销后仍存在') } } "
+                + "catch{ $taskBad=$true; $fails+=('任务 '+$x.TaskPath+$x.TaskName+':'+$_) } }; "
+                + "if(-not $taskBad){ $tdir=$env:SystemRoot+'\\System32\\Tasks\\Microsoft\\Windows\\EnterpriseMgmt'; "
+                + "try{ if(Test-Path $tdir -ea Stop){ "
+                + "foreach($f in @(Get-ChildItem $tdir -Recurse -File -Force -ea Stop)){ "
+                + "try{ Remove-Item -LiteralPath $f.FullName -Force -ea Stop } "
+                + "catch{ $fails+=('任务文件 '+$f.FullName+':'+$_) } }; "
+                + "$left=@(Get-ChildItem $tdir -Recurse -File -Force -ea Stop); "
+                + "if($left.Count -gt 0){ $fails+=('EnterpriseMgmt 任务文件残留 '+$left.Count+' 个') } } } "
+                + "catch{ $fails+=('EnterpriseMgmt 任务文件清理/回读失败: '+$_) } }; ";
             return PsCommand(script);
         }
 
@@ -660,7 +735,7 @@ namespace WinTune
         //    WorkplaceJoin 租户信息），Enrollments 的
         //    EnrollmentState/Type、Provisioning\SyncML 的默认 URI 表、
         //    OMADM 日志、knobs 电源默认值都是系统骨架/默认值，不计。
-        //    清理命令仍整键删除这些根（触发时一并清掉）。
+        //    清理命令只删登记/策略子键与值，绝不整键删这些骨架根。
         class HiveRef
         {
             public string Kind, Label;
@@ -851,7 +926,7 @@ namespace WinTune
                     if (k == null) return 0;
                     foreach (string sub in k.GetSubKeyNames())
                         if (System.Text.RegularExpressions.Regex.IsMatch(sub,
-                            "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"))
+                            "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"))
                             n++;
                 }
             }
@@ -1069,10 +1144,13 @@ namespace WinTune
                 else if (kind == "edge")
                 {
                     foreach (HiveRef h in PolicyHives())
+                    {
                         foreach (string rel in EdgeRelRoots)
                             n = AddCount(n, CountKeyValues(h.Kind, rel, (string[])null));
-                    n = AddCount(n, CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", (string[])null));
-                    n = AddCount(n, CountKeyValues("HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", (string[])null));
+                        // WOW 镜像含 HKCU 两份，与清理命令同口径
+                        n = AddCount(n, CountKeyValues(h.Kind, @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", (string[])null));
+                        n = AddCount(n, CountKeyValues(h.Kind, @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", (string[])null));
+                    }
                 }
                 else if (kind == "mdm")
                 {
@@ -1543,12 +1621,14 @@ namespace WinTune
             sb.AppendLine("[Edge 策略残留 " + CountText(edgeCount) + " 个值]");
             omitted = 0;
             foreach (HiveRef h in PolicyHives())
+            {
                 foreach (string rel in EdgeRelRoots)
                     ScanKey(sb, h.Kind, rel, h.Label + "\\" + rel, 5, ref omitted);
-            ScanKey(sb, "HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge",
-                @"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", 5, ref omitted);
-            ScanKey(sb, "HKLM", @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate",
-                @"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", 5, ref omitted);
+                ScanKey(sb, h.Kind, @"SOFTWARE\WOW6432Node\Policies\Microsoft\Edge",
+                    h.Label + @"\SOFTWARE\WOW6432Node\Policies\Microsoft\Edge", 5, ref omitted);
+                ScanKey(sb, h.Kind, @"SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate",
+                    h.Label + @"\SOFTWARE\WOW6432Node\Policies\Microsoft\EdgeUpdate", 5, ref omitted);
+            }
             if (omitted > 0) sb.AppendLine("  …另有 " + omitted + " 个值未列出");
             if (edgeCount == 0) sb.AppendLine("  无（空骨架键不计）");
             else if (edgeCount < 0) sb.AppendLine("  读取失败，未知（不算已清理）");
@@ -1556,7 +1636,7 @@ namespace WinTune
 
             // MDM 残留：只数有效登记与 PolicyManager 策略值；
             // Enrollments 系统条目、SyncML 默认 URI 表、knobs 电源
-            // 默认值等骨架/默认值不计（清理触发时仍整键删除）。
+            // 默认值等骨架/默认值不计，清理也不整键删骨架根。
             sb.AppendLine("[MDM / 组织登记残留 " + CountText(mdmCount) + " 处]");
             List<string> enrollSummary = new List<string>();
             foreach (CountLine line in MdmBreakdown(enrollSummary))

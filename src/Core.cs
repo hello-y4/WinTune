@@ -144,6 +144,12 @@ namespace WinTune
         static object gate = new object();
         public static void Log(string msg)
         {
+            // 命令全文/输出可能数十 KB（组织清理脚本），逐条落盘拖慢
+            // 批量执行且日志膨胀：截断保留头尾关键信息。
+            if (msg != null && msg.Length > 8000)
+                msg = msg.Substring(0, 6000) + " …[日志截断 "
+                    + (msg.Length - 8000) + " 字符]… "
+                    + msg.Substring(msg.Length - 2000);
             try
             {
                 lock (gate)
@@ -407,6 +413,8 @@ namespace WinTune
         [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
         static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll,
             ref TokenPrivileges newState, int len, IntPtr prev, IntPtr retLen);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr h);
 
         static void EnableTakeOwnership()
         {
@@ -415,11 +423,15 @@ namespace WinTune
                 IntPtr token;
                 if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle,
                         0x0020 | 0x0008, out token)) return;
-                long luid;
-                if (!LookupPrivilegeValue(null, "SeTakeOwnershipPrivilege", out luid)) return;
-                TokenPrivileges tp = new TokenPrivileges();
-                tp.Count = 1; tp.Luid = luid; tp.Attr = 0x00000002; // SE_PRIVILEGE_ENABLED
-                AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+                try
+                {
+                    long luid;
+                    if (!LookupPrivilegeValue(null, "SeTakeOwnershipPrivilege", out luid)) return;
+                    TokenPrivileges tp = new TokenPrivileges();
+                    tp.Count = 1; tp.Luid = luid; tp.Attr = 0x00000002; // SE_PRIVILEGE_ENABLED
+                    AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+                }
+                finally { CloseHandle(token); }
             }
             catch { }
         }
@@ -490,9 +502,12 @@ namespace WinTune
             try
             {
                 EnableTakeOwnership();
-                RegistryKey baseKey = BaseKey(hive);
-                string ownErr = OwnTree(baseKey, FullPath(hive, parentPath + "\\" + keyName), 0);
-                string ownParentErr = OwnTree(baseKey, FullPath(hive, parentPath), 8);
+                string ownErr, ownParentErr;
+                using (RegistryKey baseKey = BaseKey(hive))
+                {
+                    ownErr = OwnTree(baseKey, FullPath(hive, parentPath + "\\" + keyName), 0);
+                    ownParentErr = OwnTree(baseKey, FullPath(hive, parentPath), 8);
+                }
                 diag += " own=" + (ownErr ?? "ok") + " parent=" + (ownParentErr ?? "ok");
                 using (RegistryKey parent = OpenExisting(hive, parentPath))
                     if (parent != null) parent.DeleteSubKeyTree(keyName, false);
@@ -581,11 +596,20 @@ namespace WinTune
             catch
             {
                 EnableTakeOwnership();
-                RegistryKey baseKey = BaseKey(hive);
-                OwnTree(baseKey, FullPath(hive, parentPath), 0);
+                // 只取父键所有权（depth=8 不递归子键）：删一个值不该
+                // 把整棵子树的 ACL 全改成管理员完全控制。
+                using (RegistryKey baseKey = BaseKey(hive))
+                    OwnTree(baseKey, FullPath(hive, parentPath), 8);
                 using (RegistryKey parent = OpenExisting(hive, parentPath))
                     if (parent != null) parent.DeleteValue(valueName, false);
             }
+            // 回读确认：调用方据此计数，删后仍存在必须抛错，
+            // 不能靠 DeleteValue 不抛异常就报删除成功。
+            string nowValue, nowKind;
+            if (TryReadTyped(new RegEntry(hive, parentPath, valueName,
+                    "STRING", null, null), out nowValue, out nowKind))
+                throw new Exception("删除后回读仍存在: " + hive + "\\"
+                    + parentPath + "\\" + valueName);
         }
 
         // 只打开已存在的键（可写），不存在返回 null；删除路径专用
@@ -608,6 +632,13 @@ namespace WinTune
         {
             string value, kind;
             return TryReadTyped(e, out value, out kind) ? value : null;
+        }
+
+        public static bool KeyExists(RegEntry e)
+        {
+            using (RegistryKey baseKey = BaseKey(e.Hive))
+            using (RegistryKey k = baseKey.OpenSubKey(FullPath(e.Hive, e.Path), false))
+                return k != null;
         }
 
         // true = value exists; value/kind then hold the actual registry type
@@ -690,6 +721,8 @@ namespace WinTune
 
         static void WriteInternal(RegEntry e, string value, string kind, bool preserveExisting)
         {
+            string writtenKind = null;
+            string writtenValue = null;
             using (RegistryKey baseKey = BaseKey(e.Hive))
             {
                 string path = FullPath(e.Hive, e.Path);
@@ -699,66 +732,108 @@ namespace WinTune
                     {
                         if (k != null) k.DeleteValue(e.Name, false);
                     }
-                    return;
                 }
-                using (RegistryKey k = baseKey.CreateSubKey(path))
+                else if (e.OnlyIfKeyExists)
                 {
-                    string useKind = (kind ?? "STRING").ToUpperInvariant();
-                    if (preserveExisting)
+                    // 驱动服务键等：键不存在说明该驱动/服务本机没有，
+                    // 跳过不建空服务键（建了会冒充服务注册）。
+                    using (RegistryKey probe = baseKey.OpenSubKey(path, false))
+                        if (probe == null) return;
+                    writtenKind = WriteValue(baseKey, path, e, value, kind,
+                        preserveExisting, out writtenValue);
+                }
+                else
+                {
+                    writtenKind = WriteValue(baseKey, path, e, value, kind,
+                        preserveExisting, out writtenValue);
+                }
+            }
+            // 写后回读：SetValue/DeleteValue 不抛异常不等于生效
+            // （策略即时改写、重定向、权限半拒都可能假成功）。
+            // 所有调用方（优化/还原/回滚/已知文件夹同步）统一受益。
+            string nowValue, nowKind;
+            bool exists = TryReadTyped(e, out nowValue, out nowKind);
+            if (value == null)
+            {
+                if (exists)
+                    throw new Exception("注册表删除后回读仍存在: " + e.Hive
+                        + "\\" + e.Path + "\\" + e.Name);
+                return;
+            }
+            if (!exists
+                || !string.Equals(nowKind, writtenKind,
+                    StringComparison.OrdinalIgnoreCase)
+                || !Eq(nowValue, writtenValue, writtenKind))
+                throw new Exception("注册表写入回读不一致: " + e.Hive + "\\"
+                    + e.Path + "\\" + e.Name + " 当前="
+                    + (exists ? nowValue + "/" + nowKind : "<不存在>")
+                    + " 应为=" + writtenValue + "/" + writtenKind);
+        }
+
+        // 实际写入，返回最终类型；writtenValue 为回读应比较的
+        // 规范形（MULTI_SZ 为长度前缀编码，与 TryReadTyped 一致）。
+        static string WriteValue(RegistryKey baseKey, string path, RegEntry e,
+            string value, string kind, bool preserveExisting,
+            out string writtenValue)
+        {
+            writtenValue = value;
+            using (RegistryKey k = baseKey.CreateSubKey(path))
+            {
+                string useKind = (kind ?? "STRING").ToUpperInvariant();
+                if (preserveExisting)
+                {
+                    // Catalog STRING/DWORD must not downgrade an existing
+                    // EXPAND_SZ/MULTI_SZ/QWORD (e.g. %SystemRoot% paths).
+                    // 类型读失败不吞：吞了会静默降级类型写坏原值，
+                    // 抛错由上层回滚如实报告。
+                    object curVal = k.GetValue(e.Name, AbsentSentinel,
+                        RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    if (!object.ReferenceEquals(curVal, AbsentSentinel))
                     {
-                        // Catalog STRING/DWORD must not downgrade an existing
-                        // EXPAND_SZ/MULTI_SZ/QWORD (e.g. %SystemRoot% paths).
-                        try
-                        {
-                            object curVal = k.GetValue(e.Name, AbsentSentinel,
-                                RegistryValueOptions.DoNotExpandEnvironmentNames);
-                            if (!object.ReferenceEquals(curVal, AbsentSentinel))
-                            {
-                                RegistryValueKind cur = k.GetValueKind(e.Name);
-                                if (useKind == "STRING" && cur == RegistryValueKind.ExpandString) useKind = "EXPAND_SZ";
-                                else if (useKind == "STRING" && cur == RegistryValueKind.MultiString) useKind = "MULTI_SZ";
-                                else if (useKind == "DWORD" && cur == RegistryValueKind.QWord) useKind = "QWORD";
-                            }
-                        }
-                        catch { }
-                    }
-                    if (useKind == "DWORD")
-                    {
-                        long n = long.Parse(value);
-                        k.SetValue(e.Name, unchecked((int)(uint)n), RegistryValueKind.DWord);
-                    }
-                    else if (useKind == "QWORD")
-                    {
-                        ulong n;
-                        if (!ulong.TryParse(value, out n)) n = unchecked((ulong)long.Parse(value));
-                        k.SetValue(e.Name, unchecked((long)n), RegistryValueKind.QWord);
-                    }
-                    else if (useKind == "BINARY")
-                    {
-                        k.SetValue(e.Name, HexToBytes(value), RegistryValueKind.Binary);
-                    }
-                    else if (useKind == "EXPAND_SZ")
-                    {
-                        k.SetValue(e.Name, value, RegistryValueKind.ExpandString);
-                    }
-                    else if (useKind == "MULTI_SZ")
-                    {
-                        // Preserve-existing STRING->MULTI_SZ: value is one element,
-                        // not length-prefixed; only typed restore passes encoding.
-                        string[] parts = preserveExisting && (kind ?? "").ToUpperInvariant() == "STRING"
-                            ? new string[] { value } : DecodeMulti(value);
-                        k.SetValue(e.Name, parts, RegistryValueKind.MultiString);
-                    }
-                    else if (useKind == "STRING")
-                    {
-                        k.SetValue(e.Name, value, RegistryValueKind.String);
-                    }
-                    else
-                    {
-                        throw new NotSupportedException("不支持的注册表类型: " + kind
-                            + "（" + e.Hive + "\\" + e.Path + "\\" + e.Name + "）");
+                        RegistryValueKind cur = k.GetValueKind(e.Name);
+                        if (useKind == "STRING" && cur == RegistryValueKind.ExpandString) useKind = "EXPAND_SZ";
+                        else if (useKind == "STRING" && cur == RegistryValueKind.MultiString) useKind = "MULTI_SZ";
+                        else if (useKind == "DWORD" && cur == RegistryValueKind.QWord) useKind = "QWORD";
                     }
                 }
+                if (useKind == "DWORD")
+                {
+                    long n = long.Parse(value);
+                    k.SetValue(e.Name, unchecked((int)(uint)n), RegistryValueKind.DWord);
+                }
+                else if (useKind == "QWORD")
+                {
+                    ulong n;
+                    if (!ulong.TryParse(value, out n)) n = unchecked((ulong)long.Parse(value));
+                    k.SetValue(e.Name, unchecked((long)n), RegistryValueKind.QWord);
+                }
+                else if (useKind == "BINARY")
+                {
+                    k.SetValue(e.Name, HexToBytes(value), RegistryValueKind.Binary);
+                }
+                else if (useKind == "EXPAND_SZ")
+                {
+                    k.SetValue(e.Name, value, RegistryValueKind.ExpandString);
+                }
+                else if (useKind == "MULTI_SZ")
+                {
+                    // Preserve-existing STRING->MULTI_SZ: value is one element,
+                    // not length-prefixed; only typed restore passes encoding.
+                    string[] parts = preserveExisting && (kind ?? "").ToUpperInvariant() == "STRING"
+                        ? new string[] { value } : DecodeMulti(value);
+                    writtenValue = EncodeMulti(parts);
+                    k.SetValue(e.Name, parts, RegistryValueKind.MultiString);
+                }
+                else if (useKind == "STRING")
+                {
+                    k.SetValue(e.Name, value, RegistryValueKind.String);
+                }
+                else
+                {
+                    throw new NotSupportedException("不支持的注册表类型: " + kind
+                        + "（" + e.Hive + "\\" + e.Path + "\\" + e.Name + "）");
+                }
+                return useKind;
             }
         }
 
@@ -829,6 +904,13 @@ namespace WinTune
             int opt = 0, def = 0, other = 0, unknown = 0, neutralOpt = 0;
             foreach (RegEntry e in t.Entries)
             {
+                // OnlyIfKeyExists 条目键不存在 = 本机无此驱动/服务，
+                // 中性不计（既不算已优化也不挡默认判定）。
+                if (e.OnlyIfKeyExists)
+                {
+                    try { if (!KeyExists(e)) continue; }
+                    catch { unknown++; continue; }
+                }
                 string cur = null;
                 try { cur = Read(e); }
                 catch { unknown++; continue; }
@@ -1014,8 +1096,9 @@ namespace WinTune
             {
                 if (line.StartsWith("#") || line.Trim().Length == 0) continue;
                 string[] p = line.Split('\t');
-                if (p.Length < 7)
-                    throw new InvalidDataException("备份/事务日志损坏（字段不足）: " + line);
+                if (p.Length != 7)
+                    throw new InvalidDataException("备份/事务日志损坏（字段数 "
+                        + p.Length + "，应为 7）: " + line);
                 BackupRecord r = new BackupRecord();
                 r.ItemId = Unesc(p[0]); r.ItemName = Unesc(p[1]); r.Hive = Unesc(p[2]);
                 r.Path = Unesc(p[3]); r.Name = Unesc(p[4]); r.Kind = Unesc(p[5]); r.Original = Unesc(p[6]);
@@ -1082,10 +1165,27 @@ namespace WinTune
             sb.AppendLine("  \"tool\": \"WinTune\", \"version\": 1,");
             sb.Append("  \"items\": [");
             for (int i = 0; i < ids.Count; i++)
-                sb.Append((i > 0 ? ", " : "") + "\"" + ids[i] + "\"");
+                sb.Append((i > 0 ? ", " : "") + "\""
+                    + (ids[i] ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"")
+                    + "\"");
             sb.AppendLine("]");
             sb.AppendLine("}");
-            File.WriteAllText(file, sb.ToString(), Encoding.UTF8);
+            // 原子写：崩溃/断电不留半截配置文件
+            string dir = Path.GetDirectoryName(Path.GetFullPath(file));
+            Directory.CreateDirectory(dir);
+            string tmp = Path.Combine(dir,
+                Path.GetFileName(file) + ".tmp-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+                if (File.Exists(file)) File.Replace(tmp, file, null);
+                else File.Move(tmp, file);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
         }
         public static List<string> Load(string file)
         {
@@ -1281,8 +1381,10 @@ namespace WinTune
         public static int Run(string command, out string output) { return Run(command, out output, 120); }
         public static bool IsDism(string command)
         {
+            // 只认命令开头就是 dism：PS 脚本字符串里出现 & dism 字面量
+            // 不能把普通命令误判 DISM（3010 跳过回读/超时不强杀）。
             return System.Text.RegularExpressions.Regex.IsMatch(command ?? "",
-                @"(^|[&|]\s*)dism(\.exe)?\b",
+                @"^\s*dism(\.exe)?\b",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
         // cmd /c 整条命令行有 8191 字符上限（组织清理脚本已超，
@@ -2728,7 +2830,12 @@ namespace WinTune
                         && !(fresh != null && fresh.IndexOf("Pending") >= 0))
                     {
                         Cache[key] = fresh;
-                        CacheAt[key] = DateTime.Now;
+                        // 探测失败（null）只缓存约 5 秒防连环起进程，
+                        // 不按完整 TTL 钉住未知（服务刚恢复/权限变化后
+                        // 半分钟内回读仍报未知、Verify 假失败）。
+                        CacheAt[key] = fresh == null && ttlSec > 5
+                            ? DateTime.Now.AddSeconds(-(ttlSec - 5))
+                            : DateTime.Now;
                     }
                 }
                 return fresh;
@@ -2968,10 +3075,12 @@ namespace WinTune
                     + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name PUAProtection -ErrorAction SilentlyContinue; ";
             else if (kind == "cloud")
                 check = "$ok=($p.MAPSReporting -eq 2 -and $p.SubmitSamplesConsent -eq 1); $def=($p.MAPSReporting -eq 0); "
-                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SpynetReporting -ErrorAction SilentlyContinue; ";
+                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SpynetReporting -ErrorAction SilentlyContinue; "
+                    + "if(-not $pol){$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SubmitSamplesConsent -ErrorAction SilentlyContinue}; ";
             else
                 check = "$ok=[bool]$p.DisableRealtimeMonitoring; $def=-not $ok; "
-                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name DisableAntiSpyware -ErrorAction SilentlyContinue; ";
+                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name DisableAntiSpyware -ErrorAction SilentlyContinue; "
+                    + "if(-not $pol){$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection' -Name DisableRealtimeMonitoring -ErrorAction SilentlyContinue}; ";
             return "try{ $p=Get-MpPreference -ErrorAction Stop; " + check
                 + "if($pol){'STATE=custom'}elseif($ok){'STATE=opt'}elseif($def){'STATE=def'}else{'STATE=custom'} }catch{'STATE=unknown'}";
         }
@@ -3020,7 +3129,8 @@ namespace WinTune
             string hex = Reg.Read(new RegEntry("HKCU",
                 @"Software\Microsoft\Windows\CurrentVersion\Explorer",
                 "ShellState", "BINARY", "", null));
-            if (string.IsNullOrEmpty(hex) || hex.Length < 10) return "默认";
+            if (string.IsNullOrEmpty(hex)) return "默认"; // 无值=系统默认不确认
+            if (hex.Length < 10) return "自定义"; // 值被截断/损坏，不猜默认
             int b;
             if (!int.TryParse(hex.Substring(8, 2),
                 System.Globalization.NumberStyles.HexNumber, null, out b))
@@ -3716,6 +3826,13 @@ namespace WinTune
         }
         static string RestorePointState()
         {
+            // 策略键 DisableSR 只要存在就触发组织管理提示，命令会删它
+            // 改写普通键：残留未清一律自定义，不能因策略值=1 就报
+            // 已优化跳过清理（与其它 DelPol 项同口径）。
+            string policy = Reg.Read(new RegEntry("HKLM",
+                @"SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore",
+                "DisableSR", "DWORD", "1", "0"));
+            if (policy != null) return "自定义";
             string v = RestorePointDisableSr();
             if (v != null && v != "0" && v != "1") return "自定义";
             if (v != "1") return "默认";
@@ -3730,22 +3847,42 @@ namespace WinTune
                 + "，卷影副本=" + (shadows < 0 ? "读不到（未知）" : shadows + " 个")
                 + "（两者同时到位才算已优化，与清理命令同口径）";
         }
+        // 桌面用户配置文件目录（提权账户与桌面用户不同时，
+        // LocalApplicationData 是提权账户的，查它会误判未安装）。
+        internal static string DesktopProfilePath()
+        {
+            try
+            {
+                string sid = Reg.Sys != null ? Reg.Sys.UserSid : null;
+                if (!string.IsNullOrEmpty(sid))
+                {
+                    string prof = Reg.Read(new RegEntry("HKLM",
+                        @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid,
+                        "ProfileImagePath", "STRING", null, null));
+                    if (!string.IsNullOrEmpty(prof))
+                        return Environment.ExpandEnvironmentVariables(prof);
+                }
+            }
+            catch { }
+            return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
         static string OneDriveState()
         {
             string policy = Reg.Read(new RegEntry("HKLM",
                 @"SOFTWARE\Policies\Microsoft\Windows\OneDrive",
                 "DisableFileSyncNGSC", "DWORD", "1", "0"));
-            string exe1 = Path.Combine(Environment.GetFolderPath(
-                Environment.SpecialFolder.LocalApplicationData), @"Microsoft\OneDrive\OneDrive.exe");
+            string exe1 = Path.Combine(DesktopProfilePath(),
+                @"AppData\Local\Microsoft\OneDrive\OneDrive.exe");
             string exe2 = Path.Combine(Environment.GetFolderPath(
                 Environment.SpecialFolder.ProgramFiles), @"Microsoft OneDrive\OneDrive.exe");
             bool installed = File.Exists(exe1) || File.Exists(exe2);
             // 优化命令删除 DisableFileSyncNGSC 策略键、不写策略：
             // 已优化 = 未安装且无策略残留（旧探针要求 policy==1，
             // 卸载成功后恒自定义、回读必失败）。
-            if (!installed && policy != "1") return "已优化";
-            if (policy != "1" && installed) return "默认";
-            return "自定义";
+            // 策略残留（不论 0/1）存在即自定义，勾选优化会删它；
+            // 旧逻辑 policy=0 且未安装报已优化，残留永远清不掉。
+            if (policy != null) return "自定义";
+            return installed ? "默认" : "已优化";
         }
         static string DefragScheduleState()
         {
@@ -3875,7 +4012,7 @@ namespace WinTune
                     {
                         using (sc)
                         {
-                            string startMode = "Manual";
+                            string startMode = "Unknown";
                             string start = null;
                             try
                             {
@@ -3886,8 +4023,11 @@ namespace WinTune
                             }
                             catch { }
                             if (start == "2") startMode = "Auto";
+                            else if (start == "3") startMode = "Manual";
                             else if (start == "4") startMode = "Disabled";
                             else if (start == "0" || start == "1") startMode = "Boot";
+                            // Start 读不到保持 Unknown，不猜 Manual
+                            // （猜错会把自动服务报默认、还原自动跳过）
                             string state = sc.Status == ServiceControllerStatus.Running
                                 ? "Running"
                                 : (sc.Status == ServiceControllerStatus.Stopped
@@ -3958,6 +4098,7 @@ namespace WinTune
         {
             string v = ServiceStatePolled(svc);
             if (v == null || IsPendingStatus(v.Split('|')[1])) return null;
+            if (v.StartsWith("Unknown|")) return null; // 启动类型读不到=未知
             if (v == "Auto|Running") return "已优化";
             if (v.StartsWith("Auto|")) return "自定义"; // 自动但未运行
             return "默认";
@@ -3979,6 +4120,7 @@ namespace WinTune
             if (v == null) return null;
             string[] p = v.Split('|');
             if (p.Length < 2 || IsPendingStatus(p[1])) return null;
+            if (p[0] == "Unknown") return null; // 启动类型读不到=未知
             string optMode = optStart == 2 ? "Auto" : (optStart == 4 ? "Disabled" : "Manual");
             string defMode = defStart == 2 ? "Auto" : (defStart == 4 ? "Disabled" : "Manual");
             bool running = p[1] == "Running";
@@ -4143,8 +4285,15 @@ namespace WinTune
                 int idx;
                 if (parts.Length != 2 || !int.TryParse(parts[0].Trim(), out idx))
                     return null;
-                string ns = parts[1].Trim().Replace("'", "");
+                string ns = parts[1].Trim();
                 if (ns == "ERR") return null; // 网卡 GUID 读不到，不猜自动获取
+                // NameServer 只接受 IP 列表字符，异常内容不拼进 PS
+                // （旧实现删引号后照拼，值被改过会恢复成另一个 DNS）。
+                foreach (char ch in ns)
+                    if (!(char.IsDigit(ch) || ch == '.' || ch == ','
+                        || ch == ':' || ch == ' ' || ch == ';'
+                        || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')))
+                        return null;
                 specs.Add("@(" + idx + ",'" + ns + "')");
             }
             if (specs.Count == 0) return null;
@@ -4392,10 +4541,12 @@ namespace WinTune
                 {
                     RunCmd(t, t.Command);
                     foreach (RegEntry e in t.Entries) Reg.Write(e, e.Optimized);
+                    CmdState.Invalidate();
                     return;
                 }
                 foreach (RegEntry e in t.Entries) Reg.Write(e, e.Default);
                 RunCmd(t, t.CommandRestore);
+                CmdState.Invalidate();
                 if (was255)
                     throw new Exception("已删除 DisabledComponents 并尝试勾选网卡 IPv6，"
                         + "但 255 在本次启动周期仍生效、绑定勾选不持久；"
@@ -4406,6 +4557,9 @@ namespace WinTune
             foreach (RegEntry e in t.Entries)
                 Reg.Write(e, restoreToDefault ? e.Default : e.Optimized);
             RunCmd(t, restoreToDefault ? t.CommandRestore : t.Command);
+            // 纯注册表项（无命令）也要失效探针缓存，否则 Verify/
+            // 列表可能读到应用前的缓存状态（RunCmd 只在有命令时失效）。
+            CmdState.Invalidate();
         }
 
         public static bool Verify(TuneItem t, bool restoreToDefault, out string detail)
@@ -4516,6 +4670,20 @@ namespace WinTune
             }
             string after = Reg.State(t);
             string expect = restoreToDefault ? "默认" : "已优化";
+            // 全部条目都是 OnlyIfKeyExists 且键都不存在（本机无此
+            // 驱动/服务）：无可写对象，真空通过，不因状态名假失败。
+            if (t.Entries.Count > 0)
+            {
+                bool allAbsentKey = true;
+                foreach (RegEntry e in t.Entries)
+                {
+                    if (!e.OnlyIfKeyExists) { allAbsentKey = false; break; }
+                    try { if (Reg.KeyExists(e)) { allAbsentKey = false; break; } }
+                    catch { allAbsentKey = false; break; }
+                }
+                if (allAbsentKey)
+                { detail = "回读校验通过（本机无此驱动/服务键，无需写入）"; return true; }
+            }
             // Restoring an AbsentOptimized item deletes the explicit value;
             // absence is both system default and the optimized state.
             if (restoreToDefault && after == "已优化")
@@ -4560,14 +4728,28 @@ namespace WinTune
                     try { cur = Reg.Read(e); }
                     catch (Exception ex)
                     { detail = "回读失败：" + e.Name + " " + ex.Message; return false; }
+                    // OnlyIfKeyExists 且键不存在：本机无此驱动/服务，
+                    // 跳过断言（Apply 本就没写它）。
+                    if (e.OnlyIfKeyExists)
+                    {
+                        bool keyThere;
+                        try { keyThere = Reg.KeyExists(e); }
+                        catch (Exception ex)
+                        { detail = "回读失败：" + e.Name + " " + ex.Message; return false; }
+                        if (!keyThere) continue;
+                    }
                     string want = restoreToDefault ? e.Default : e.Optimized;
                     bool okEntry;
-                    if (want == null) okEntry = cur == null
-                        || (!restoreToDefault && e.AbsentOptimized)
-                        || (restoreToDefault && e.AbsentOptimized && cur == null);
+                    // want=null 是删除目标：回读仍存在就是没删掉，
+                    // AbsentOptimized 不能豁免（旧逻辑 DelPol 残留
+                    // 在严格断言层被放行，只靠状态名兜底）。
+                    if (want == null) okEntry = cur == null;
                     else if (cur == null)
-                        // 只有标了 AbsentOptimized 的条目缺失才算到位
-                        okEntry = e.AbsentOptimized;
+                        // 缺失=优化行为只对优化方向成立；还原方向
+                        // 缺失不等于默认（除非优化值本身=默认值）。
+                        okEntry = e.AbsentOptimized
+                            && (!restoreToDefault
+                                || Reg.EqPublic(e.Optimized, e.Default, e.Kind));
                     else okEntry = Reg.EqPublic(cur, want, e.Kind)
                         || (restoreToDefault && e.Default == null);
                     // 还原且 Default=null：上面 want==null 已处理；
@@ -4644,6 +4826,7 @@ namespace WinTune
                         + "」与快照「" + snap.ProbeState + "」不一致 " + t.Name);
                 }
             }
+            CmdState.Invalidate();
             if (fail == 0) Snapshots.Remove(t.Id);
             return fail;
         }
@@ -4746,11 +4929,13 @@ namespace WinTune
                 foreach (string svc in ResidualServices())
                 {
                     string output;
-                    try { Runner.Run("sc.exe stop " + svc, out output, 5); }
+                    // 服务名来自注册表子键名，可能含空格/&，加引号
+                    // 防拼进 cmd 后被当命令分隔符执行。
+                    try { Runner.Run("sc.exe stop \"" + svc + "\"", out output, 5); }
                     catch { }
                     try
                     {
-                        if (Runner.Run("sc.exe delete " + svc, out output, 5) == 0)
+                        if (Runner.Run("sc.exe delete \"" + svc + "\"", out output, 5) == 0)
                             services++;
                     }
                     catch { }

@@ -68,6 +68,10 @@ namespace WinTune
 
         static readonly Dictionary<IntPtr, bool> nativeThemeCache =
             new Dictionary<IntPtr, bool>();
+        // 已挂清理钩子的控件：主题切换多次 Apply 不重复订阅 Disposed。
+        static readonly HashSet<Control> nativeHooked = new HashSet<Control>();
+        static readonly Dictionary<Control, IntPtr> nativeHandleOf =
+            new Dictionary<Control, IntPtr>();
 
         static void NativeTheme(Control c)
         {
@@ -102,8 +106,30 @@ namespace WinTune
                 if (!(c is Form))
                 {
                     nativeThemeCache[c.Handle] = Dark;
-                    IntPtr h = c.Handle;
-                    c.Disposed += delegate { nativeThemeCache.Remove(h); };
+                    nativeHandleOf[c] = c.Handle;
+                    if (nativeHooked.Add(c))
+                    {
+                        Control hooked = c;
+                        // 句柄销毁即清缓存：句柄值会被系统复用给别的
+                        // 控件，残留缓存会让新控件误判已应用主题而跳过。
+                        // 不读 hooked.Handle（已销毁时读会重建句柄），
+                        // 用登记的句柄值清。
+                        hooked.HandleDestroyed += delegate
+                        {
+                            IntPtr old;
+                            if (nativeHandleOf.TryGetValue(hooked, out old))
+                                nativeThemeCache.Remove(old);
+                        };
+                        hooked.Disposed += delegate
+                        {
+                            IntPtr old;
+                            if (nativeHandleOf.TryGetValue(hooked, out old))
+                                nativeThemeCache.Remove(old);
+                            nativeHandleOf.Remove(hooked);
+                            nativeHooked.Remove(hooked);
+                            pendingNative.Remove(hooked);
+                        };
+                    }
                 }
                 if (c is Form)
                 {
@@ -120,7 +146,11 @@ namespace WinTune
         {
             if (root == null || root.IsDisposed) return;
             ApplyOne(root);
-            foreach (Control c in root.Controls) Apply(c);
+            // 快照遍历：Apply 触发布局/句柄创建可能增删子控件，
+            // 直接枚举 Controls 会抛集合已修改、整树主题中断。
+            Control[] children = new Control[root.Controls.Count];
+            root.Controls.CopyTo(children, 0);
+            foreach (Control c in children) Apply(c);
         }
 
         // 同色不重设：BackColor/ForeColor 赋值即使同值也触发失效与
@@ -177,13 +207,17 @@ namespace WinTune
             }
             if (c is TextBox || c is ComboBox || c is NumericUpDown || c is DateTimePicker)
             {
-                SetColors(c, Salt, Ink);
+                // 禁用态保持灰绿：切页全树 Apply 不把禁用输入框
+                // 刷回可用配色（看着能填实际不能填）。
+                SetColors(c,
+                    c.Enabled ? Salt : DisabledBg,
+                    c.Enabled ? Ink : DisabledFg);
                 NativeTheme(c);
                 return;
             }
             if (c is CheckBox || c is RadioButton || c is GroupBox)
             {
-                SetColors(c, Color.Transparent, Ink);
+                SetColors(c, Color.Transparent, c.Enabled ? Ink : DisabledFg);
                 return;
             }
             if (c is MintProgressBar || c is MintSearchPanel || c is MintDropDown)
@@ -322,24 +356,26 @@ namespace WinTune
                     using (Brush b = new SolidBrush(overlay)) g.FillPath(b, path);
                 }
             }
-            Color text = !Enabled ? MintTheme.DisabledFg
+            Color textColor = !Enabled ? MintTheme.DisabledFg
                 : primary ? MintTheme.OnPrimary
                 : danger ? (MintTheme.Dark ? MintTheme.Salt : Color.White)
                 : MintTheme.Teal700;
             Rectangle textRect = Rectangle.Inflate(ClientRectangle, -6, -2);
             // 长文字同宽不截断：先自动缩字号（最低 7pt），仍放不下则换行显示。
             Font drawFont = Font;
-            if (!WrapText && Text.Length > 0)
+            string text = Text ?? "";
+            if (!WrapText && text.Length > 0)
             {
                 // 缩字号结果按文本+宽度+字号缓存，悬停/滚动重绘
                 // 不再逐帧 MeasureText 循环。
-                string key = Text + "|" + textRect.Width + "|"
-                    + Font.Size.ToString("0.0");
+                string key = text + "|" + textRect.Width + "x" + textRect.Height
+                    + "|" + Font.FontFamily.Name + "|"
+                    + Font.Size.ToString("0.0") + "|" + (int)Font.Style;
                 if (fitKey == key && fitFont != null) drawFont = fitFont;
                 else
                 {
                     float size = Font.Size;
-                    while (size > 7f && TextRenderer.MeasureText(Text, drawFont).Width > textRect.Width)
+                    while (size > 7f && TextRenderer.MeasureText(text, drawFont).Width > textRect.Width)
                     {
                         size -= 0.5f;
                         drawFont = SharedSmallerFont(Font, size);
@@ -347,7 +383,7 @@ namespace WinTune
                     fitKey = key; fitFont = drawFont;
                 }
             }
-            TextRenderer.DrawText(g, Text, drawFont, textRect, text,
+            TextRenderer.DrawText(g, text, drawFont, textRect, textColor,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
                 | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak);
             // drawFont 或为控件 Font 或为共享缓存字体，均不得 Dispose。
@@ -370,7 +406,12 @@ namespace WinTune
         protected override void OnMouseEnter(EventArgs e)
         { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e)
-        { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        {
+            // 移到内嵌控件上也会触发外框 MouseLeave：指针仍在框内
+            // 时保持悬停边框，不闪回普通描边。
+            hover = ClientRectangle.Contains(PointToClient(Cursor.Position));
+            Invalidate(); base.OnMouseLeave(e);
+        }
 
         // 点框内边距(控件外区域)也聚焦到内嵌控件；文本框光标置末尾。
         protected override void OnMouseDown(MouseEventArgs e)
@@ -399,7 +440,11 @@ namespace WinTune
             c.GotFocus += delegate { Invalidate(); };
             c.LostFocus += delegate { Invalidate(); };
             c.MouseEnter += delegate { hover = true; Invalidate(); };
-            c.MouseLeave += delegate { hover = false; Invalidate(); };
+            c.MouseLeave += delegate
+            {
+                hover = ClientRectangle.Contains(PointToClient(Cursor.Position));
+                Invalidate();
+            };
             c.EnabledChanged += delegate
             {
                 // 内嵌控件底色跟随外框，禁用时不露原生灰块。
@@ -487,7 +532,8 @@ namespace WinTune
 
         public void OpenDropDown()
         {
-            if (!Enabled || Items.Count == 0) return;
+            if (!Enabled || Items.Count == 0 || IsDisposed
+                || !IsHandleCreated) return;
             if (menu != null) { menu.Dispose(); menu = null; }
             menu = new ContextMenuStrip();
             menu.Font = Font;
@@ -502,11 +548,12 @@ namespace WinTune
                 item.Checked = i == selectedIndex;
                 item.BackColor = MintTheme.Card;
                 item.ForeColor = MintTheme.Ink;
-                item.Click += delegate { SelectedIndex = idx; };
+                item.Click += delegate { if (!IsDisposed) SelectedIndex = idx; };
                 menu.Items.Add(item);
             }
             // 菜单与外框同宽，贴外框左下弹出（无外框时贴自身）。
-            Control host = Parent != null ? Parent : this;
+            Control host = Parent != null && !Parent.IsDisposed ? Parent : this;
+            if (!host.IsHandleCreated) return;
             menu.MinimumSize = new Size(host.Width, 0);
             Point p = host.PointToScreen(new Point(0, host.Height + 2));
             menu.Show(p);
@@ -623,6 +670,15 @@ namespace WinTune
             }
         }
 
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            // 隐藏时停跑马灯定时器：切页后旧页进度条不再 50ms
+            // 空转 Invalidate；重新显示且仍 Marquee 再恢复。
+            if (!Visible) marqueeTimer.Stop();
+            else if (style == ProgressBarStyle.Marquee) marqueeTimer.Start();
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -708,7 +764,18 @@ namespace WinTune
             {
                 int x = (short)(m.LParam.ToInt64() & 0xFFFF);
                 int y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
-                ListViewHitTestInfo hit = HitTest(x, y);
+                // 列头区/滚动条区点击交回原生处理，不当组标题吞掉
+                // （点列头曾误切换首组勾选）。
+                if (y < Font.Height + 8
+                    || x >= ClientSize.Width
+                        - SystemInformation.VerticalScrollBarWidth)
+                {
+                    base.WndProc(ref m);
+                    return;
+                }
+                ListViewHitTestInfo hit;
+                try { hit = HitTest(x, y); }
+                catch { base.WndProc(ref m); return; }
                 if (hit.Item == null)
                 {
                     if (m.Msg == WM_LBUTTONDOWN && GroupAreaClicked != null)
@@ -726,6 +793,8 @@ namespace WinTune
         public MintGradientPanel()
         {
             DoubleBuffered = true;
+            // 缩放时整面重绘渐变，不留拉伸残影/透明标签色块。
+            SetStyle(ControlStyles.ResizeRedraw, true);
             // 同 ApplyOne：透明子标签透出 BackColor，须为深绿而非默认浅灰。
             BackColor = MintTheme.PrimaryEnd;
         }

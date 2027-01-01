@@ -33,6 +33,24 @@ namespace WinTune
         { RegEntry e = new RegEntry(hive, path, name, "STRING", null, null);
           e.AbsentOptimized = true; e.CleanupOnly = true; return e; }
         static TuneItem Probe(TuneItem t, string probe) { t.StateProbe = probe; return t; }
+        static RegEntry Exist(RegEntry e) { e.OnlyIfKeyExists = true; return e; }
+        // 桌面用户配置文件路径 PS 片段：提权账户与桌面用户不同时
+        // $env:LocalAppData/$env:TEMP 是提权账户的，清理类命令会清错
+        // 用户还报成功。按桌面用户 SID 查 ProfileList 解析，
+        // TEMP 读桌面用户 Environment 注册表值（展开 %USERPROFILE% 等）。
+        static string PsDesktopProfile()
+        {
+            string sid = Reg.Sys != null ? Reg.Sys.UserSid : null;
+            string sidLit = sid != null && System.Text.RegularExpressions.Regex.IsMatch(
+                sid, @"^S-[0-9-]+$") ? sid : "";
+            return "$wtSid='" + sidLit + "'; $wtProf=$env:USERPROFILE; "
+                + "if($wtSid){ $pp=(Get-ItemProperty -LiteralPath ('HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\'+$wtSid) -ErrorAction SilentlyContinue).ProfileImagePath; "
+                + "if($pp){ $wtProf=[Environment]::ExpandEnvironmentVariables($pp) } }; "
+                + "$wtLocal=Join-Path $wtProf 'AppData\\Local'; $wtTemp=Join-Path $wtLocal 'Temp'; "
+                + "if($wtSid){ $t=(Get-ItemProperty -LiteralPath ('Registry::HKEY_USERS\\'+$wtSid+'\\Environment') -Name TEMP -ErrorAction SilentlyContinue).TEMP; "
+                + "if($t){ $t=$t.Replace('%USERPROFILE%',$wtProf).Replace('%LOCALAPPDATA%',$wtLocal); "
+                + "if([IO.Path]::IsPathRooted($t)){ $wtTemp=$t } } }; ";
+        }
 
         // IPv6 网卡绑定开关：逐网卡按确切名称执行（不用管道传对象、
         // 不用 SilentlyContinue/exit 0 吞错），执行后回读每块网卡
@@ -72,10 +90,16 @@ namespace WinTune
             string set = servers == null
                 ? "Set-DnsClientServerAddress -InterfaceIndex $x.InterfaceIndex -ResetServerAddresses -ErrorAction Stop"
                 : "Set-DnsClientServerAddress -InterfaceIndex $x.InterfaceIndex -ServerAddresses (" + servers + ") -ErrorAction Stop";
+            // 设置方向逐网卡回读 ServerAddresses（探针只看活动网卡
+            // 注册表，口径不一致时命令自身先如实报错）；恢复自动
+            // 方向回读区分不了 DHCP 下发值，靠探针 NameServer 判定。
+            string verify = servers == null ? ""
+                : "$got=@((Get-DnsClientServerAddress -InterfaceIndex $x.InterfaceIndex -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses); "
+                  + "foreach($w in @(" + servers + ")){ if($got -notcontains $w){ throw ('回读 DNS=' + ($got -join ',') + '，缺 ' + $w) } }; ";
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
                 + "$fail=@(); $up=@(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up'} | ForEach-Object {$_.InterfaceIndex}); $list=@(Get-DnsClient | Where-Object {$_.InterfaceAlias -notmatch 'Loopback' -and $up -contains $_.InterfaceIndex}); "
                 + "if($list.Count -eq 0){ Write-Output '未找到已连接的可设置 DNS 的网卡'; exit 1 }; "
-                + "foreach($x in $list){ try{ " + set + "; Write-Output ($x.InterfaceAlias+': DNS 已设置') }"
+                + "foreach($x in $list){ try{ " + set + "; " + verify + "Write-Output ($x.InterfaceAlias+': DNS 已设置并回读确认') }"
                 + "catch{ $fail+=($x.InterfaceAlias+': '+$_.Exception.Message) } }; "
                 + "try{ Clear-DnsClientCache -ErrorAction Stop }catch{ Write-Output ('清 DNS 缓存失败: '+$_.Exception.Message) }; "
                 + "if($fail.Count -gt 0){ Write-Output ('DNS 设置失败: '+($fail -join '; ')); exit 1 }; exit 0\"";
@@ -87,10 +111,13 @@ namespace WinTune
         {
             string body = disable
                 ? "New-ItemProperty -Path $x.PsPath -Name TcpAckFrequency -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null; "
-                  + "New-ItemProperty -Path $x.PsPath -Name TCPNoDelay -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null"
+                  + "New-ItemProperty -Path $x.PsPath -Name TCPNoDelay -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null; "
+                  + "$v=Get-ItemProperty -Path $x.PsPath -ErrorAction Stop; "
+                  + "if($v.TcpAckFrequency -ne 1 -or $v.TCPNoDelay -ne 1){ throw ('回读 TcpAckFrequency='+$v.TcpAckFrequency+' TCPNoDelay='+$v.TCPNoDelay+'，应为 1/1') }"
                 : "foreach($n in @('TcpAckFrequency','TCPNoDelay')){ "
                   + "if(Get-ItemProperty -Path $x.PsPath -Name $n -ErrorAction SilentlyContinue){ "
-                  + "Remove-ItemProperty -Path $x.PsPath -Name $n -ErrorAction Stop } }";
+                  + "Remove-ItemProperty -Path $x.PsPath -Name $n -ErrorAction Stop }; "
+                  + "if(Get-ItemProperty -Path $x.PsPath -Name $n -ErrorAction SilentlyContinue){ throw ('回读 '+$n+' 仍存在') } }";
             return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
                 + "$fail=@(); $list=@(Get-ChildItem 'HKLM:\\\\SYSTEM\\\\CurrentControlSet\\\\Services\\\\Tcpip\\\\Parameters\\\\Interfaces'); "
                 + "if($list.Count -eq 0){ Write-Output '未找到网卡接口注册表项'; exit 1 }; "
@@ -220,7 +247,12 @@ namespace WinTune
         // 元素是路径/通配表达式（如 @($env:TEMP+'\*')）。
         static string CleanCmd(string targets)
         {
-            string ps = "$fail=@(); $failCount=0; $deleted=0; " + PsLongHelper()
+            // $env:TEMP/$env:LocalAppData 在跨账户提权时是提权账户的：
+            // 换成桌面用户的 $wtTemp/$wtLocal 再执行。
+            targets = targets.Replace("$env:LocalAppData", "$wtLocal")
+                             .Replace("$env:TEMP", "$wtTemp");
+            string ps = "$fail=@(); $failCount=0; $deleted=0; "
+                + PsDesktopProfile() + PsLongHelper()
                 + "foreach($p in " + targets + "){ "
                 + "$before=@(LongFiles $p); $delFail=0; $delFirst=''; "
                 + "foreach($f in $before){ try{ LongDel $f; $deleted++ } "
@@ -239,7 +271,8 @@ namespace WinTune
         {
             if (string.IsNullOrEmpty(csv)) return "";
             string[] parts = csv.Split(',');
-            for (int i = 0; i < parts.Length; i++) parts[i] = "'" + parts[i].Trim() + "'";
+            for (int i = 0; i < parts.Length; i++)
+                parts[i] = "'" + parts[i].Trim().Replace("'", "''") + "'";
             return string.Join(",", parts);
         }
 
@@ -529,7 +562,9 @@ namespace WinTune
             L.Add(Cmd(I(NET, "net_arp_clear", "修复入口", "清理 ARP 缓存", "清空 ARP 缓存，解决换路由/网关后连不上。", SF, A, IM, ""),
                 "netsh.exe interface ip delete arpcache", null));
             L.Add(Cmd(I(NET, "net_route_clear", "修复入口", "清理路由缓存（route -f）", "删除全部路由后自动重建默认路由，执行瞬间会断网几秒。远程桌面慎用。", CA, A, IM, ""),
-                "route.exe -f & ipconfig.exe /renew", null));
+                // & 连接时退出码只剩 ipconfig 的，route 失败被吞：
+                // 两步都收集退出码，任一失败如实报（renew 照常尝试恢复）。
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); & route.exe -f; if($LASTEXITCODE -ne 0){ $fail+=('route -f 退出码 '+$LASTEXITCODE) }; & ipconfig.exe /renew; if($LASTEXITCODE -ne 0){ $fail+=('ipconfig /renew 退出码 '+$LASTEXITCODE) }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
             L.Add(Cmd(I(NET, "net_dns_ali", "DNS 优化", "DNS 设为阿里 223.5.5.5 / 223.6.6.6", "所有已连接网卡 DNS 改为阿里公共 DNS。还原时恢复自动获取。", OP, A, IM, "broadband"),
                 DnsCmd("'223.5.5.5','223.6.6.6'"), DnsCmd(null)));
             L.Add(Cmd(I(NET, "net_dns_114", "DNS 优化", "DNS 设为 114.114.114.114 / 114.114.115.115", "所有已连接网卡 DNS 改为 114 公共 DNS。还原时恢复自动获取。", OP, A, IM, ""),
@@ -698,8 +733,10 @@ namespace WinTune
             // 删后回读残留如实报，不再只报接口失败就停。
             L.Add(Cmd(I(CLN, "cln_recycle", "回收站", "清空回收站", "永久删除回收站全部内容，不可恢复。系统接口失败时自动兜底逐文件删除并回读残留。", CA, A, IM, ""),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + PsLongHelper()
-                + "$fail=@(); $apiErr=''; try{ Clear-RecycleBin -Force -ErrorAction Stop }catch{ if($_.Exception.Message -notmatch 'empty|为空'){ $apiErr=$_.Exception.Message } }; "
-                + "$roots=@(); foreach($d in [IO.DriveInfo]::GetDrives()){ try{ if($d.IsReady -and $d.DriveType -eq 'Fixed'){ $r=$d.RootDirectory.FullName+'$Recycle.Bin'; if([IO.Directory]::Exists('\\\\?\\'+$r)){ $roots+=$r } } }catch{} }; "
+                + "$fail=@(); " + PsDesktopProfile() + "$apiErr=''; try{ Clear-RecycleBin -Force -ErrorAction Stop }catch{ if($_.Exception.Message -notmatch 'empty|为空'){ $apiErr=$_.Exception.Message } }; "
+                // 兜底逐文件删除只删桌面用户自己的 $Recycle.Bin\<SID>，
+                // 不整盘清其他用户的回收站。
+                + "$roots=@(); foreach($d in [IO.DriveInfo]::GetDrives()){ try{ if($d.IsReady -and $d.DriveType -eq 'Fixed'){ $r=$d.RootDirectory.FullName+'$Recycle.Bin'; if($wtSid){ $r=$r+'\\'+$wtSid }; if([IO.Directory]::Exists('\\\\?\\'+$r)){ $roots+=$r } } }catch{} }; "
                 + "function RecycleLeft(){ $n=0; foreach($r in $roots){ foreach($f in @(LongFiles ($r+'\\*'))){ if([IO.Path]::GetFileName($f) -ne 'desktop.ini'){ $n++ } } }; return $n }; "
                 + "$left=RecycleLeft; $fbDel=0; $fbFail=0; $fbFirst=''; "
                 + "if($apiErr -or $left -gt 0){ foreach($r in $roots){ foreach($f in @(LongFiles ($r+'\\*'))){ if([IO.Path]::GetFileName($f) -eq 'desktop.ini'){ continue }; try{ LongDel $f; $fbDel++ }catch{ $fbFail++; if(-not $fbFirst){ $fbFirst=($f+': '+$_.Exception.Message) } } } }; "
@@ -746,8 +783,8 @@ namespace WinTune
                 "chkdsk.exe %SystemDrive% /scan", null, 1800));
             L.Add(Cmd(I(FIX, "fix_network_reset", "网络", "重置网络栈（Winsock + TCP/IP）", "解决能上 QQ 不能上网、代理残留等问题。需重启，VPN/虚拟网卡可能需重装。", CA, A, RB, ""),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); foreach($c in @(@('netsh.exe','winsock','reset'),@('netsh.exe','int','ip','reset'),@('ipconfig.exe','/release'),@('ipconfig.exe','/renew'),@('ipconfig.exe','/flushdns'))){ & $c[0] $c[1..($c.Count-1)]; if($LASTEXITCODE -ne 0){ $fail+=(($c -join ' ')+' 退出码 '+$LASTEXITCODE) } }; if($fail.Count -gt 0){ Write-Output ('部分步骤失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
-            L.Add(Cmd(I(FIX, "fix_firewall_reset", "网络", "重置防火墙为默认", "防火墙规则恢复默认，自定义放行规则会丢失。", CA, A, IM, ""),
-                "netsh.exe advfirewall reset", null));
+            L.Add(Cmd(I(FIX, "fix_firewall_reset", "网络", "重置防火墙为默认", "防火墙规则恢复默认，全部自定义放行规则（如代理客户端）会清空。重置前自动导出规则备份到 ProgramData\\WinTune\\FirewallBackup，导出失败不重置；恢复用 netsh advfirewall import 备份文件。", CA, A, IM, ""),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$d=Join-Path $env:ProgramData 'WinTune\\FirewallBackup'; New-Item -ItemType Directory -Force $d | Out-Null; $f=Join-Path $d ('firewall-'+(Get-Date -Format yyyyMMdd-HHmmss)+'.wfw'); & netsh.exe advfirewall export $f; if($LASTEXITCODE -ne 0){ Write-Output '防火墙规则备份失败，已取消重置'; exit 1 }; Write-Output ('防火墙规则已备份到 '+$f); & netsh.exe advfirewall reset; exit $LASTEXITCODE\"", null));
             L.Add(CmdT(I(FIX, "fix_wu_reset", "更新", "重置 Windows Update 组件", "停服务、重命名缓存目录、按原状态恢复服务（含依赖服务），解决更新卡住/报错。", OP, A, IM, ""),
                 SvcChainCmd("wuauserv,bits,cryptsvc", null, "foreach($pair in @(@($env:SystemRoot+'\\SoftwareDistribution','SoftwareDistribution'),@($env:SystemRoot+'\\System32\\catroot2','catroot2'))){ if(Test-Path $pair[0]){ $dst=$pair[1]+'.old'; if(Test-Path (Join-Path (Split-Path $pair[0]) $dst)){ $dst=$pair[1]+'.old-'+(Get-Date -Format yyyyMMddHHmmss) }; try{ Rename-Item $pair[0] $dst -ErrorAction Stop; Write-Output ($pair[1]+' 已重命名为 '+$dst) }catch{ $fail+=('重命名 '+$pair[1]+': '+$_.Exception.Message) } } };", "cryptsvc,bits,wuauserv"), null, 600));
             L.Add(Cmd(I(FIX, "fix_store_reset", "应用", "重置微软商店缓存", "wsreset 清理商店缓存，解决商店打不开/下载失败。", SF, A, IM, "conservative"),
@@ -901,19 +938,21 @@ namespace WinTune
             L.Add(CmdT(I(SYS, "sys_no_reserved_storage", "磁盘", "隐藏 Windows 10 系统保留空间", "关闭系统保留存储，释放约 7GB 空间。", OP, W10, IM, ""),
                 "dism.exe /Online /Set-ReservedStorageState /State:Disabled",
                 "dism.exe /Online /Set-ReservedStorageState /State:Enabled", 1800));
-            L.Add(Irr(Cmd(I(SYS, "sys_remove_onedrive", "应用", "移除 OneDrive 安装", "卸载 OneDrive 并删除旧禁止策略残留（不写策略键，功能更新可能装回）。不可逆：还原不会自动装回 OneDrive，需手动重装。", CA, A, IM, ""),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); Stop-Process -Name OneDrive -Force -ErrorAction SilentlyContinue; $ran=$false; foreach($p in @($env:SystemRoot+'\\SysWOW64\\OneDriveSetup.exe',$env:SystemRoot+'\\System32\\OneDriveSetup.exe')){ if(Test-Path $p){ $ran=$true; & $p /uninstall; if($LASTEXITCODE -ne 0){ $fail+=($p+' 卸载退出码 '+$LASTEXITCODE) } } }; if(-not $ran){ Write-Output '未找到 OneDriveSetup.exe（可能已卸载）' }; Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive' -Name DisableFileSyncNGSC -ErrorAction SilentlyContinue; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"",
+            L.Add(Irr(Cmd(I(SYS, "sys_remove_onedrive", "应用", "移除 OneDrive 安装", "卸载 OneDrive 并删除旧禁止策略残留（不写策略键，功能更新可能装回）。不可逆：还原不会自动装回 OneDrive，需手动重装。提权账户与桌面用户不同时卸载只作用于提权账户，桌面用户 OneDrive 仍在会如实报失败。", CA, A, IM, ""),
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); " + PsDesktopProfile() + "Stop-Process -Name OneDrive -Force -ErrorAction SilentlyContinue; $ran=$false; foreach($p in @($env:SystemRoot+'\\SysWOW64\\OneDriveSetup.exe',$env:SystemRoot+'\\System32\\OneDriveSetup.exe')){ if(Test-Path $p){ $ran=$true; & $p /uninstall; if($LASTEXITCODE -ne 0){ $fail+=($p+' 卸载退出码 '+$LASTEXITCODE) } } }; if(-not $ran){ Write-Output '未找到 OneDriveSetup.exe（可能已卸载）' }; Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive' -Name DisableFileSyncNGSC -ErrorAction SilentlyContinue; $exe=Join-Path $wtProf 'AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe'; if(Test-Path -LiteralPath $exe){ $fail+=('桌面用户 OneDrive 仍存在: '+$exe+'（提权账户与桌面用户不同时请以桌面用户身份卸载）') }; if(Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive' -Name DisableFileSyncNGSC -ErrorAction SilentlyContinue){ $fail+=('禁止策略残留回读仍存在') }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"",
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"try{ if(Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive' -Name DisableFileSyncNGSC -ErrorAction SilentlyContinue){ Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive' -Name DisableFileSyncNGSC -ErrorAction Stop }; Write-Output '已删除旧禁止策略残留（OneDrive 需手动重装）'; exit 0 }catch{ Write-Output ('解除策略失败: '+$_.Exception.Message); exit 1 }\"")));
-            L.Add(I(SYS, "sys_mergeide", "硬盘", "使用 MergeIDE 工具绕过硬盘控制接口检查", "AHCI/IDE 驱动设为开机启动，换主板/接口模式不蓝屏。", CA, A, RB, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\msahci", "Start", 0, 3),
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\pciide", "Start", 0, 3),
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\iaStorV", "Start", 0, 3),
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\storahci", "Start", 0, 3)));
+            // 只写本机已存在的驱动服务键：不存在的驱动建空键会冒充
+            // 服务注册（OnlyIfKeyExists，状态/回读对缺键中性跳过）。
+            L.Add(I(SYS, "sys_mergeide", "硬盘", "使用 MergeIDE 工具绕过硬盘控制接口检查", "AHCI/IDE 驱动设为开机启动，换主板/接口模式不蓝屏。只改本机已存在的驱动服务键，不存在的跳过不建空键。", CA, A, RB, "",
+                Exist(D("HKLM", @"SYSTEM\CurrentControlSet\Services\msahci", "Start", 0, 3)),
+                Exist(D("HKLM", @"SYSTEM\CurrentControlSet\Services\pciide", "Start", 0, 3)),
+                Exist(D("HKLM", @"SYSTEM\CurrentControlSet\Services\iaStorV", "Start", 0, 3)),
+                Exist(D("HKLM", @"SYSTEM\CurrentControlSet\Services\storahci", "Start", 0, 3))));
             L.Add(I(SYS, "sys_no_crash_reboot", "故障", "禁用系统故障时自动重启", "蓝屏时停留显示错误，不自动重启。", OP, A, IM, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\CrashControl", "AutoReboot", 0, 1)));
             L.Add(I(SYS, "sys_usb_power_off_remove", "USB", "安全移除后关闭 USB 设备", "安全删除硬件后切断 USB 设备电源。", OP, A, IM, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\usbhub", "DisableOnSoftRemove", 1, 0),
-                D("HKLM", @"SYSTEM\CurrentControlSet\Services\usbstor", "DisableOnSoftRemove", 1, 0)));
+                Exist(D("HKLM", @"SYSTEM\CurrentControlSet\Services\usbhub", "DisableOnSoftRemove", 1, 0)),
+                Exist(D("HKLM", @"SYSTEM\CurrentControlSet\Services\usbstor", "DisableOnSoftRemove", 1, 0))));
             L.Add(Probe(Cmd(I(SYS, "sys_no_boot_autochk", "磁盘", "跳过开机磁盘自检", "所有固定磁盘开机不再自动 chkdsk 自检（chkntfs /x），异常关机后开机更快；磁盘真有错误也不会自动修，需手动 chkdsk 检查。还原时恢复默认自检。重启生效。", CA, A, RB, ""),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { chkntfs.exe /x $_.DeviceID | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=($_.DeviceID+' 退出码 '+$LASTEXITCODE) } }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"",
                 "chkntfs.exe /d"), "boot_autochk_off"));
