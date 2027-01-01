@@ -446,7 +446,7 @@ namespace WinTune
 
         class MoveResult
         {
-            public int Moved, Failed, Backups, HashChecked, HashOk, SkippedLinks;
+            public int Moved, Failed, Backups, HashChecked, HashOk, SkippedLinks, SkippedExisting;
             public long MovedBytes;
         }
 
@@ -551,7 +551,52 @@ namespace WinTune
                 + (errors.Count > 1 ? "（其余 " + (errors.Count - 1) + " 处同类，已聚合不逐条记）" : ""));
         }
 
-        // 移动一棵目录树：目标同名文件先改名备份（.wintune-bak-时间戳）不直接覆盖；
+        // 目标已有同名项不覆盖：唯一备份名（文件/目录/链接通用，
+        // 目标名或备份名任一已存在都避开）。
+        static string UniqueBakPath(string path)
+        {
+            string bak = path + ".wintune-bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            int n = 1;
+            while (File.Exists(bak) || Directory.Exists(bak))
+                bak = path + ".wintune-bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + (n++);
+            return bak;
+        }
+        // 把目标已有同名文件/目录/链接整体改名备份（链接只移链接本身，
+        // 不动其指向内容），腾出原名给迁入项；返回备份路径。
+        static string RenameAside(string path, MoveResult r)
+        {
+            string bak = UniqueBakPath(path);
+            if (Directory.Exists(path)) Directory.Move(path, bak);
+            else File.Move(path, bak);
+            if (r != null) r.Backups++;
+            Logger.Log("迁移目标已有同名项改名备份 " + path + " -> " + bak);
+            return bak;
+        }
+        // 确保 path 是真实目录：已存在真实目录直接合并保留其内容；
+        // 已存在同名文件或链接（junction 会把文件写到别处）先改名
+        // 备份再建目录，绝不覆盖/穿透原有项。
+        static void EnsureRealDirectory(string path, MoveResult r)
+        {
+            if (Directory.Exists(path) && !IsReparse(path)) return;
+            if (File.Exists(path) || Directory.Exists(path)) RenameAside(path, r);
+            Directory.CreateDirectory(path);
+        }
+        // 确保 dst 下 relParent 各级都是真实目录（逐级合并/改名备份）。
+        static void EnsureParentDirs(string dst, string relParent, MoveResult r)
+        {
+            EnsureRealDirectory(dst, r);
+            if (string.IsNullOrEmpty(relParent)) return;
+            string cur = dst;
+            foreach (string seg in relParent.Split('\\'))
+            {
+                if (seg.Length == 0) continue;
+                cur = Path.Combine(cur, seg);
+                EnsureRealDirectory(cur, r);
+            }
+        }
+
+        // 移动一棵目录树：目标已有目录合并保留、已有同名文件不覆盖
+        // （内容相同跳过，不同先改名备份 .wintune-bak-时间戳）；
         // 单文件失败计数并记清单，不中断其余文件。files 为 null 时现场枚举。
         // 源目录不存在计失败（不建空目标冒充迁移成功）；
         // 移动后大小/哈希校验失败不把坏文件留在目标位置冒充好文件：
@@ -577,7 +622,7 @@ namespace WinTune
                 Logger.Log("迁移源目录不存在 " + src);
                 return r;
             }
-            Directory.CreateDirectory(dst);
+            EnsureRealDirectory(dst, r);
             if (links != null && links.Count > 0)
             {
                 r.SkippedLinks += links.Count;
@@ -613,17 +658,35 @@ namespace WinTune
                 {
                     string rel = fp.Substring(srcTrim.Length).TrimStart('\\');
                     dest = Path.Combine(dst, rel);
-                    Directory.CreateDirectory(Path.GetDirectoryName(dest));
-                    if (File.Exists(dest))
+                    EnsureParentDirs(dst, Path.GetDirectoryName(rel), r);
+                    if (Directory.Exists(dest))
                     {
-                        bak = dest + ".wintune-bak-"
-                            + DateTime.Now.ToString("yyyyMMdd-HHmmss");
-                        int n = 1;
-                        while (File.Exists(bak)) bak = dest + ".wintune-bak-"
-                            + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + (n++);
-                        File.Move(dest, bak);
-                        r.Backups++;
-                        Logger.Log("迁移同名文件改名备份 " + dest + " -> " + bak);
+                        // 目标同名是目录/链接：整体改名备份，不覆盖不穿透
+                        bak = RenameAside(dest, r);
+                    }
+                    else if (File.Exists(dest))
+                    {
+                        // 目标已有同名文件不覆盖：desktop.ini 保留目标
+                        // 原有（新位置的本地化配置），内容完全相同跳过；
+                        // 跳过时删源副本完成迁移，目标原文件原样保留。
+                        bool same = false;
+                        if (string.Equals(Path.GetFileName(dest), "desktop.ini",
+                                StringComparison.OrdinalIgnoreCase))
+                            same = true;
+                        else if (new FileInfo(dest).Length == size)
+                        {
+                            try { same = Sha256File(dest) == Sha256File(fp); }
+                            catch { same = false; }
+                        }
+                        if (same)
+                        {
+                            File.Delete(fp);
+                            r.SkippedExisting++;
+                            Logger.Log("迁移目标已有同名文件，跳过不覆盖 " + dest + "（源副本已删）");
+                            if (onFile != null) onFile(fp, size);
+                            continue;
+                        }
+                        bak = RenameAside(dest, r);
                     }
                     File.Move(fp, dest);
                     moved = true;
@@ -654,10 +717,16 @@ namespace WinTune
                                 File.Move(dest, fp);
                                 extra = "，已移回源位置";
                                 // 目标原有同名文件备份一并还原
-                                if (bak != null && File.Exists(bak) && !File.Exists(dest))
+                                if (bak != null && (File.Exists(bak) || Directory.Exists(bak))
+                                    && !File.Exists(dest) && !Directory.Exists(dest))
                                 {
-                                    try { File.Move(bak, dest); r.Backups--; }
-                                    catch { extra += "；目标原文件备份保留在 " + bak; }
+                                    try
+                                    {
+                                        if (Directory.Exists(bak)) Directory.Move(bak, dest);
+                                        else File.Move(bak, dest);
+                                        r.Backups--;
+                                    }
+                                    catch { extra += "；目标原有项备份保留在 " + bak; }
                                 }
                             }
                             catch
@@ -682,15 +751,21 @@ namespace WinTune
                             try { File.Delete(dest); extra = "，目标半成品已删除，源文件保留"; }
                             catch { extra = "，目标半成品删除失败：" + dest; }
                         }
-                        else if (!moved && bak != null && File.Exists(bak))
-                            extra = "，目标原文件备份在 " + bak;
+                        else if (!moved && bak != null && (File.Exists(bak) || Directory.Exists(bak)))
+                            extra = "，目标原有项备份在 " + bak;
                     }
-                    if (bak != null && dest != null && !File.Exists(dest) && File.Exists(bak))
+                    if (bak != null && dest != null && !File.Exists(dest) && !Directory.Exists(dest)
+                        && (File.Exists(bak) || Directory.Exists(bak)))
                     {
-                        // 源移动失败且目标已空：把目标原文件备份移回原名，
+                        // 源移动失败且目标已空：把目标原有项备份移回原名，
                         // 不让它只剩 .wintune-bak 名消失。
-                        try { File.Move(bak, dest); r.Backups--; extra += "，目标原文件已恢复原名"; }
-                        catch { extra += "，目标原文件备份保留在 " + bak; }
+                        try
+                        {
+                            if (Directory.Exists(bak)) Directory.Move(bak, dest);
+                            else File.Move(bak, dest);
+                            r.Backups--; extra += "，目标原有项已恢复原名";
+                        }
+                        catch { extra += "，目标原有项备份保留在 " + bak; }
                     }
                     if (errors != null) errors.Add(fp + " : " + ex.Message + extra + "（可能被占用/权限不足）");
                     Logger.Log("迁移文件失败 " + fp + " : " + ex.Message + extra);
@@ -712,7 +787,7 @@ namespace WinTune
                             {
                                 if (IsReparse(sub)) continue;
                                 string rel = sub.Substring(srcTrim.Length).TrimStart('\\');
-                                try { Directory.CreateDirectory(Path.Combine(dst, rel)); } catch { }
+                                try { EnsureParentDirs(dst, rel, r); } catch { }
                                 st2.Push(sub);
                             }
                         }
@@ -983,7 +1058,7 @@ namespace WinTune
                             try
                             {
                                 if (Directory.Exists(dstC) && Directory.GetFileSystemEntries(dstC).Length > 0)
-                                    msg += "\n冲突提示：" + f.Name + " 目标已存在且非空（" + dstC + "），同名文件先改名备份（.wintune-bak-时间戳）再移入，不直接覆盖。";
+                                    msg += "\n冲突提示：" + f.Name + " 目标已存在且非空（" + dstC + "），目录合并保留原有内容；同名文件不覆盖，相同跳过、不同改名备份（.wintune-bak-时间戳）。";
                             }
                             catch (Exception ex)
                             {
@@ -1187,7 +1262,7 @@ namespace WinTune
                                                     },
                                                     planLinks.ContainsKey(f.Name) ? planLinks[f.Name] : null);
                                             }
-                                            else Directory.CreateDirectory(dst);
+                                            else EnsureRealDirectory(dst, mr);
                                             string line;
                                             if (mr.Failed > 0)
                                             {
@@ -1207,6 +1282,8 @@ namespace WinTune
                                             }
                                             if (mr.SkippedLinks > 0)
                                                 line += "（跳过链接目录/文件 " + mr.SkippedLinks + " 个，未跟随、不计失败）";
+                                            if (mr.SkippedExisting > 0)
+                                                line += "（目标已有同名文件跳过不覆盖 " + mr.SkippedExisting + " 个）";
                                             if (hashSampleFail > 0)
                                                 line += "（另有 " + hashSampleFail + " 个抽样源文件读不了，未做哈希校验）";
                                             report.Add(line);
@@ -1340,8 +1417,8 @@ namespace WinTune
                     return;
                 }
                 string confirm = (rollback
-                    ? "把下列目录移回原路径并恢复位置设置？同名文件先改名备份。\n"
-                    : "继续迁移下列目录？同名文件先改名备份，有失败文件时不切换指向。\n") + listMsg;
+                    ? "把下列目录移回原路径并恢复位置设置？原路径已有目录合并、同名文件相同跳过不同改名备份不覆盖。\n"
+                    : "继续迁移下列目录？目标已有目录合并、同名文件相同跳过不同改名备份不覆盖，有失败文件时不切换指向。\n") + listMsg;
                 if (MessageBox.Show(confirm, rollback ? "确认回滚" : "确认继续迁移",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
@@ -1375,15 +1452,17 @@ namespace WinTune
                             {
                                 // 失败记录且目标目录不存在：文件未移走，
                                 // 只把指向同步回原路径即可回滚。
-                                Directory.CreateDirectory(to);
+                                EnsureRealDirectory(to, mr);
                             }
                             else if (!string.Equals(from.TrimEnd('\\'), to.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
                                 // 源不存在由 MoveTree 计失败，不建空目录冒充成功
                                 mr = MoveTree(from, to, null, null, errors, null);
-                            else Directory.CreateDirectory(to);
+                            else EnsureRealDirectory(to, mr);
                             movedFiles += mr.Moved; failedFiles += mr.Failed; backups += mr.Backups;
-                            string linkNote = mr.SkippedLinks > 0
-                                ? "（跳过链接目录/文件 " + mr.SkippedLinks + " 个，未跟随、不计失败）" : "";
+                            string linkNote = (mr.SkippedLinks > 0
+                                ? "（跳过链接目录/文件 " + mr.SkippedLinks + " 个，未跟随、不计失败）" : "")
+                                + (mr.SkippedExisting > 0
+                                ? "（目标已有同名文件跳过不覆盖 " + mr.SkippedExisting + " 个）" : "");
                             if (mr.Failed > 0)
                             {
                                 fail++;
