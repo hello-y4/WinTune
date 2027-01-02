@@ -139,7 +139,6 @@ namespace WinTune
                 + "if($fail.Count -gt 0){ Write-Output ('NetBIOS 设置失败: '+($fail -join '; ')); exit 1 }; exit 0\"";
         }
 
-
         // 长路径文件枚举/删除（PS 版）：更新下载缓存等深层目录
         // >260 时 Get-ChildItem/Remove-Item 逐个失败且
         // SilentlyContinue 吞掉残留计数。改 [IO.Directory] +
@@ -276,33 +275,6 @@ namespace WinTune
             return string.Join(",", parts);
         }
 
-        // 服务启/停并等终态回读：sc start/stop 返回时可能还在
-        // pending，只看退出码会假成功。mode: start/stop/config-demand。
-        static string SvcWaitCmd(string svc, string mode)
-        {
-            string body;
-            if (mode == "start")
-                body = "try{ $s=Get-Service -Name '" + svc + "' -ErrorAction Stop; "
-                    + "if($s.Status -ne 'Running'){ Start-Service -Name '" + svc + "' -ErrorAction Stop }; "
-                    + "$s.WaitForStatus('Running',[TimeSpan]::FromSeconds(30)); $s.Refresh(); "
-                    + "Write-Output ('" + svc + " 状态='+$s.Status); "
-                    + "if($s.Status -ne 'Running'){ Write-Output ('" + svc + " 回读未运行'); exit 1 }; exit 0 } "
-                    + "catch{ Write-Output ('启 " + svc + " 失败: '+$_.Exception.Message); exit 1 }";
-            else if (mode == "stop")
-                body = "try{ $s=Get-Service -Name '" + svc + "' -ErrorAction Stop; "
-                    + "if($s.Status -ne 'Stopped'){ Stop-Service -Name '" + svc + "' -Force -ErrorAction Stop }; "
-                    + "$s.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)); $s.Refresh(); "
-                    + "Write-Output ('" + svc + " 状态='+$s.Status); "
-                    + "if($s.Status -ne 'Stopped'){ Write-Output ('" + svc + " 回读未停止'); exit 1 }; exit 0 } "
-                    + "catch{ Write-Output ('停 " + svc + " 失败: '+$_.Exception.Message); exit 1 }";
-            else
-                body = "& sc.exe config " + svc + " start= demand | Out-Null; "
-                    + "if($LASTEXITCODE -ne 0){ Write-Output ('" + svc + " 改手动退出码 '+$LASTEXITCODE); exit 1 }; "
-                    + "$v=(Get-ItemProperty -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\" + svc
-                    + "' -Name Start -ErrorAction SilentlyContinue).Start; "
-                    + "if($v -ne 3){ Write-Output ('" + svc + " Start 回读='+$v+' 应为 3'); exit 1 }; exit 0";
-            return "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + body + "\"";
-        }
 
         // 家庭组：服务缺失不算已禁用（逐项记失败），改启动类型后
         // 停服务等终态并回读 Start+状态。还原改手动并回读 Start=3。
@@ -433,19 +405,6 @@ namespace WinTune
             int optStart, int defStart, RiskLevel risk, string presets)
         {
             TuneItem t;
-            if (optStart == defStart)
-            {
-                // Optimized==Default entry would always read 已优化 and the
-                // stop command would never run. Command-only: stop now,
-                // restore starts it again; start type stays at the default.
-                t = I("服务优化", id, cat, name,
-                    desc + "（默认已是该启动类型，本项立即停止服务；还原时重新启动。）",
-                    risk, OsScope.All, EffectKind.Immediate, presets);
-                t.Command = SvcWaitCmd(svc, "stop");
-                t.CommandRestore = SvcWaitCmd(svc, "start");
-                t.StateProbe = "svc_stop:" + svc;
-                return t;
-            }
             // 启动类型经 sc config 改，不直写 Services 键（受保护
             // 服务直写被拒）；命令内回读 Start+运行状态双确认。
             t = I("服务优化", id, cat, name, desc, risk, OsScope.All, EffectKind.Immediate, presets);
@@ -464,41 +423,10 @@ namespace WinTune
             RiskLevel SF = RiskLevel.Safe, OP = RiskLevel.Optional, CA = RiskLevel.Caution;
             OsScope A = OsScope.All, W10 = OsScope.Win10, W11 = OsScope.Win11;
             EffectKind IM = EffectKind.Immediate, EX = EffectKind.Explorer, LO = EffectKind.Logoff, RB = EffectKind.Reboot;
-            string NET = "网络优化", PRI = "隐私控制", SEC = "安全管理", CLN = "垃圾清理", FIX = "系统修复", DISK = "磁盘优化";
+            string NET = "网络优化", PRI = "隐私控制", SEC = "安全管理", CLN = "垃圾清理", DISK = "磁盘优化";
 
             // ================= 服务优化 =================
-            L.Add(SvcOpt("svc_sysmain", "性能相关", "禁用 SysMain（原 Superfetch）", "SSD 机器上收益小，常导致磁盘占用高。机械硬盘建议保留。与「延迟启动 Superfetch 服务」互斥，二选一。", "SysMain", 4, 2, OP, "gaming"));
-            L.Add(SvcOpt("svc_diagtrack", "遥测诊断", "禁用诊断跟踪服务 DiagTrack", "向微软发送诊断/遥测数据的核心服务。", "DiagTrack", 4, 2, OP, "privacy"));
-            L.Add(SvcOpt("svc_dmwappush", "遥测诊断", "禁用 WAP Push 消息路由", "遥测相关的推送路由服务，日常用不到。", "dmwappushservice", 4, 3, OP, "privacy"));
-            L.Add(SvcOpt("svc_retaildemo", "无用服务", "禁用零售演示服务", "商场演示模式服务，家用机用不到。", "RetailDemo", 4, 3, SF, "conservative,gaming,privacy"));
-            L.Add(SvcOpt("svc_fax", "无用服务", "禁用传真服务", "不用传真机可禁用。", "Fax", 4, 3, SF, "conservative,gaming"));
-            L.Add(SvcOpt("svc_xblsave", "游戏相关", "禁用 Xbox 游戏存档服务", "不玩 Xbox/微软商店游戏可禁用。", "XblGameSave", 4, 3, OP, ""));
-            L.Add(SvcOpt("svc_xboxnet", "游戏相关", "禁用 Xbox 网络服务", "不玩 Xbox 联机游戏可禁用。", "XboxNetApiSvc", 4, 3, OP, ""));
-            L.Add(SvcOpt("svc_xblauth", "游戏相关", "禁用 Xbox 身份验证服务", "不登录 Xbox 应用可禁用，微软商店游戏可能受影响。", "XblAuthManager", 4, 3, OP, ""));
-            L.Add(SvcOpt("svc_mapsbroker", "无用服务", "禁用下载地图管理器", "不用离线地图可禁用。", "MapsBroker", 4, 2, OP, "gaming,privacy"));
-            L.Add(SvcOpt("svc_lfsvc", "定位相关", "禁用地理位置服务", "关闭系统定位服务，天气/地图等定位功能失效。", "lfsvc", 4, 3, OP, "privacy"));
-            L.Add(SvcOpt("svc_remote_registry", "远程相关", "禁用远程注册表服务", "禁止远程修改本机注册表，更安全。", "RemoteRegistry", 4, 3, SF, "conservative,privacy"));
-            L.Add(SvcOpt("svc_ajrouter", "无用服务", "禁用 AllJoyn 路由服务", "物联网设备发现协议，日常用不到。", "AJRouter", 4, 3, SF, "conservative,gaming"));
-            L.Add(SvcOpt("svc_wallet", "无用服务", "禁用 Wallet 钱包服务", "不用微软钱包/NFC 支付可禁用。", "WalletService", 4, 3, SF, "conservative"));
-            L.Add(SvcOpt("svc_phone", "无用服务", "禁用电话服务 PhoneSvc", "台式机/无 SIM 笔记本用不到。", "PhoneSvc", 4, 3, OP, ""));
-            L.Add(SvcOpt("svc_icssvc", "无用服务", "禁用移动热点服务", "不用电脑开热点可禁用。", "icssvc", 4, 3, OP, ""));
-            L.Add(SvcOpt("svc_wmpnetwork", "媒体相关", "禁用媒体播放器网络共享服务", "不用 Windows Media Player 共享媒体可禁用。", "WMPNetworkSvc", 4, 3, OP, "privacy"));
-            L.Add(SvcOpt("svc_wersvc", "遥测诊断", "禁用错误报告服务", "程序崩溃不再向微软发送报告。", "WerSvc", 4, 3, OP, "privacy"));
             L.Add(SvcOpt("svc_pcasvc", "无用服务", "禁用程序兼容性助手", "不再弹出兼容性提示，老程序兼容检测失效。", "PcaSvc", 4, 2, OP, "gaming"));
-            L.Add(SvcOpt("svc_trkwks", "无用服务", "禁用分布式链接跟踪客户端", "维护 NTFS 快捷方式链接，日常可禁用。", "TrkWks", 4, 2, OP, "gaming"));
-            L.Add(SvcOpt("svc_remoteaccess", "远程相关", "禁用路由和远程访问服务", "不用 VPN 服务器/路由功能可禁用。", "RemoteAccess", 4, 3, OP, "privacy"));
-            L.Add(SvcOpt("svc_printnotify", "打印相关", "禁用打印机通知服务", "不用打印机可禁用，打印相关弹窗消失。", "PrintNotify", 4, 3, OP, ""));
-            L.Add(SvcOpt("svc_spooler_off", "打印相关", "禁用打印后台处理服务", "完全不用打印机/虚拟打印机时禁用，省资源。需要打印时勿关。", "Spooler", 4, 2, CA, ""));
-            L.Add(SvcOpt("svc_wsearch_manual", "性能相关", "Windows Search 改为手动", "文件索引改为按需启动，减少后台磁盘占用，搜索变慢；隐私和安全性>搜索页索引状态显示未运行、可能显示组织管理提示（组织清理不会恢复服务，还原此项恢复自动后消失）。与磁盘优化「关闭磁盘索引服务」（禁用）互斥，二选一。", "WSearch", 3, 2, OP, "gaming"));
-            L.Add(SvcOpt("svc_bits_manual", "更新相关", "立即停止 BITS 后台传输", "更新下载按需启动，减少后台占用。", "BITS", 3, 3, OP, ""));
-            L.Add(SvcOpt("svc_dosvc_manual", "更新相关", "传递优化服务改为手动", "减少更新分发占用的带宽与后台活动。", "DoSvc", 3, 2, OP, "gaming"));
-            L.Add(SvcOpt("svc_wuauserv_manual", "更新相关", "立即停止 Windows Update 服务", "更新不再自动后台运行，需手动检查更新。注意及时打补丁。", "wuauserv", 3, 3, CA, ""));
-            L.Add(SvcOpt("svc_usosvc_manual", "更新相关", "更新 Orchestrator 改为手动", "减少更新调度后台活动，与上一项配合。", "UsoSvc", 3, 2, CA, ""));
-            L.Add(SvcOpt("svc_dps_manual", "遥测诊断", "诊断策略服务改为手动", "减少诊断后台活动，疑难解答按需启动。", "DPS", 3, 2, OP, "privacy"));
-            L.Add(SvcOpt("svc_wdi_manual", "遥测诊断", "立即停止诊断系统主机", "与诊断策略服务配合，减少后台诊断。", "WdiServiceHost", 3, 3, OP, "privacy"));
-            L.Add(SvcOpt("svc_ssh_agent_manual", "远程相关", "立即停止 OpenSSH 代理", "不用 SSH 密钥代理时按需启动。", "ssh-agent", 3, 3, OP, ""));
-            L.Add(SvcOpt("svc_sensor", "定位相关", "禁用传感器服务", "台式机无传感器可禁用。", "SensorService", 4, 3, OP, "privacy"));
-            L.Add(SvcOpt("svc_touch_keyboard_manual", "无用服务", "立即停止触摸键盘服务", "不用触摸键盘/手写时按需启动。", "TabletInputService", 3, 3, OP, ""));
             L.Add(SvcOpt("svc_bitlocker_off", "加密相关", "禁用 BitLocker 服务", "禁用 BitLocker 驱动器加密服务 BDESVC，不再自动加密。已加密的盘需另行解密。", "BDESVC", 4, 3, OP, "gaming"));
 
             // ================= 网络优化 =================
@@ -555,7 +483,6 @@ namespace WinTune
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargeSystemCache", 1, 0)));
             L.Add(I(NET, "net_irp_stack_client", "共享相关", "增大共享客户端栈大小", "解决访问共享时资源不足类错误。", OP, A, RB, "",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "IRPStackSize", 30, null)));
-
 
             L.Add(Cmd(I(NET, "net_winsock_reset", "修复入口", "重置 Winsock 目录", "解决代理残留、能上 QQ 不能上网。需重启，VPN/虚拟网卡可能需重装。", CA, A, RB, ""),
                 "netsh.exe winsock reset", null));
@@ -641,7 +568,6 @@ namespace WinTune
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowDiagnosticDataViewer"),
                 DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "DisableDiagnosticDataViewer")));
 
-
             L.Add(I(PRI, "pri_background_apps", "后台应用", "关闭后台应用（全局）", "应用不在前台时不再后台运行，省电省流量；邮件/聊天推送可能延迟。Win11 部分应用需在设置里逐个关。", OP, A, IM, "privacy",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1, 0)));
             L.Add(I(PRI, "pri_clipboard_history", "剪贴板", "关闭剪贴板历史记录", "Win+V 不再保存复制历史。", OP, A, IM, "privacy",
@@ -664,62 +590,8 @@ namespace WinTune
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_IrisRecommendations", 0, 1)));
 
             // ================= 安全管理 =================
-            L.Add(I(SEC, "sec_uac_admin", "账户控制", "UAC 提升时要求确认（管理员）", "管理员提升权限时在安全桌面确认，防静默提权。写系统安全配置位置（UAC 设置/本地安全策略同款），不触发组织管理提示。", SF, A, RB, "conservative",
-                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorAdmin", 2, 5),
-                Abs(D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA", 1, 1))));
-            L.Add(I(SEC, "sec_uac_standard", "账户控制", "UAC 标准用户要求输入凭据", "标准用户提升时必须输入管理员凭据。写系统安全配置位置（UAC 设置/本地安全策略同款），不触发组织管理提示。", OP, A, RB, "",
-                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "ConsentPromptBehaviorUser", 1, 3)));
-            L.Add(Probe(Cmd(I(SEC, "sec_defender_pua", "Defender", "开启 Defender 潜在有害应用防护", "拦截捆绑软件/广告软件类 PUA（Set-MpPreference 普通命令，并删除旧策略残留）。确保型：还原时不关闭此防护。", SF, A, IM, "conservative"),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name PUAProtection -ErrorAction SilentlyContinue; Set-MpPreference -PUAProtection Enabled; $v=(Get-MpPreference).PUAProtection; Write-Output ('PUAProtection='+$v); if($v -ne 1){ exit 1 }; exit 0\"",
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name PUAProtection -ErrorAction SilentlyContinue; Set-MpPreference -PUAProtection Enabled; $v=(Get-MpPreference).PUAProtection; Write-Output ('PUAProtection='+$v); if($v -ne 1){ exit 1 }; exit 0\""), "mp_pua"));
-            L.Add(Probe(Cmd(I(SEC, "sec_defender_cloud", "Defender", "开启 Defender 云保护", "云端实时判定新威胁（Set-MpPreference 普通命令，并删除旧策略残留）。确保型：还原时不关闭云保护。", SF, A, IM, "conservative"),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SpynetReporting -ErrorAction SilentlyContinue; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SubmitSamplesConsent -ErrorAction SilentlyContinue; Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent SendSafeSamples; $p=Get-MpPreference; Write-Output ('MAPSReporting='+$p.MAPSReporting+' SubmitSamplesConsent='+$p.SubmitSamplesConsent); if($p.MAPSReporting -ne 2 -or $p.SubmitSamplesConsent -ne 1){ exit 1 }; exit 0\"",
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SpynetReporting -ErrorAction SilentlyContinue; Remove-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SubmitSamplesConsent -ErrorAction SilentlyContinue; Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent SendSafeSamples; $p=Get-MpPreference; Write-Output ('MAPSReporting='+$p.MAPSReporting+' SubmitSamplesConsent='+$p.SubmitSamplesConsent); if($p.MAPSReporting -ne 2 -or $p.SubmitSamplesConsent -ne 1){ exit 1 }; exit 0\""), "mp_cloud"));
-            L.Add(I(SEC, "sec_smartscreen", "应用防护", "开启 SmartScreen 应用检查", "运行未知程序时检查信誉。写普通配置键并删除旧策略残留，不再触发组织管理提示。", SF, A, IM, "conservative",
-                S("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer", "SmartScreenEnabled", "Prompt", "Off"),
-                Abs(D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\AppHost", "EnableWebContentEvaluation", 1, 1)),
-                DelPolS("HKLM", @"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen"),
-                DelPolS("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControl"),
-                DelPol("HKLM", @"SOFTWARE\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControlEnabled"),
-                DelPolS("HKCU", @"Software\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControl"),
-                DelPol("HKCU", @"Software\Policies\Microsoft\Windows Defender\SmartScreen", "ConfigureAppInstallControlEnabled")));
-            L.Add(Cmd(I(SEC, "sec_firewall_on", "防火墙", "开启 Windows 防火墙（全部配置文件）", "确保域/专用/公用三类防火墙都开启。还原时不关闭防火墙。", SF, A, IM, "conservative"),
-                "netsh.exe advfirewall set allprofiles state on",
-                "netsh.exe advfirewall set allprofiles state on"));
-            L.Add(I(SEC, "sec_rdp_off", "远程访问", "关闭远程桌面", "禁止远程桌面连接本机。不用远程桌面时建议关。还原时删除显式值、恢复系统默认（默认拒绝连接），不会开启远程桌面。", OP, A, IM, "privacy",
-                Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", 1, null))));
             L.Add(I(SEC, "sec_remote_assist_off", "远程访问", "关闭远程协助", "禁止远程协助邀请。", SF, A, IM, "conservative,privacy",
                 D("HKLM", @"SYSTEM\CurrentControlSet\Control\Remote Assistance", "fAllowToGetHelp", 0, 1)));
-            L.Add(I(SEC, "sec_autoplay_off", "移动介质", "关闭自动播放/自动运行", "插入 U 盘不自动运行程序，防病毒传播。写普通配置键并删除旧策略残留。", SF, A, IM, "conservative",
-                D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers", "DisableAutoplay", 1, 0),
-                DelPol("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoDriveTypeAutoRun")));
-            L.Add(CmdT(I(SEC, "sec_smb1_off", "共享安全", "关闭 SMB1 协议", "关闭过时且高危的 SMB1。老 NAS/打印机可能受影响。", OP, A, RB, "conservative"),
-                "dism.exe /online /disable-feature /featurename:SMB1Protocol /norestart",
-                "dism.exe /online /enable-feature /featurename:SMB1Protocol /all /norestart", 1800));
-            L.Add(I(SEC, "sec_wdigest_off", "凭据保护", "禁止 WDigest 明文凭据缓存", "内存中不再缓存明文密码，防 Mimikatz 抓取。", OP, A, RB, "conservative",
-                Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest", "UseLogonCredential", 0, null))));
-            L.Add(I(SEC, "sec_lsass_ppl", "凭据保护", "启用 LSASS 受保护进程", "LSA 作为受保护进程运行，防凭据窃取。个别驱动可能不兼容。", CA, A, RB, "",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "RunAsPPL", 1, null)));
-            L.Add(Cmd(I(SEC, "sec_guest_off", "账户控制", "禁用 Guest 来宾账户", "确保来宾账户处于禁用状态。确保型：还原时不重新启用 Guest。", SF, A, IM, "conservative"),
-                "net.exe user guest /active:no", "net.exe user guest /active:no"));
-            L.Add(I(SEC, "sec_password_expiry", "账户控制", "密码过期提前 14 天提醒", "本地账户密码到期前 14 天开始提醒更换（系统默认即 14 天，本项用于修复被改小/关闭的值；还原时删除显式值恢复默认）。写 Winlogon 普通配置键并删除旧策略残留。", OP, A, IM, "",
-                Abs(D("HKLM", @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "PasswordExpiryWarning", 14, null)),
-                DelPol("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "PasswordExpiryWarning")));
-            L.Add(Cmd(I(SEC, "sec_lockout", "账户控制", "账户锁定策略（5 次锁定 15 分钟）", "密码输错 5 次锁定账户 15 分钟，防暴力破解。", OP, A, IM, ""),
-                "net.exe accounts /lockoutthreshold:5 /lockoutduration:15 /lockoutwindow:15",
-                "net.exe accounts /lockoutthreshold:0 /lockoutduration:30 /lockoutwindow:30"));
-            L.Add(I(SEC, "sec_share_password", "共享安全", "开启共享密码保护", "访问本机共享必须输账户密码（关闭来宾共享模式）。系统默认即开启，本项用于修复被设为来宾模式的值；还原时删除显式值、恢复系统默认。", OP, A, RB, "",
-                Abs(D("HKLM", @"SYSTEM\CurrentControlSet\Control\Lsa", "forceguest", 0, null))));
-            L.Add(I(SEC, "sec_script_host_off", "应用防护", "禁用 Windows 脚本宿主", "禁止 .vbs/.js 脚本直接运行，防脚本病毒。用脚本工具时勿关。", CA, A, IM, "",
-                D("HKLM", @"SOFTWARE\Microsoft\Windows Script Host\Settings", "Enabled", 0, null)));
-            L.Add(I(SEC, "sec_last_user_hide", "登录安全", "登录界面不显示上次用户名", "登录时需手动输入用户名，防账户枚举。写系统安全配置位置（UAC 设置/本地安全策略同款），不触发组织管理提示。", OP, A, RB, "",
-                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "DontDisplayLastUserName", 1, 0)));
-            L.Add(I(SEC, "sec_ctrl_alt_del", "登录安全", "登录需按 Ctrl+Alt+Del", "防仿冒登录界面窃取密码。写系统安全配置位置（UAC 设置/本地安全策略同款），不触发组织管理提示。", OP, A, RB, "",
-                D("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "DisableCAD", 0, 1)));
-            L.Add(I(SEC, "sec_bitlocker_auto_off", "加密相关", "禁用 BitLocker 自动加密", "阻止系统自动启用设备加密（新装系统/新盘不再自动加密）。", OP, A, RB, "gaming,conservative",
-                D("HKLM", @"SYSTEM\CurrentControlSet\Control\BitLocker", "PreventDeviceEncryption", 1, null)));
-            L.Add(Cmd(I(SEC, "sec_bitlocker_decrypt", "加密相关", "关闭 BitLocker 并解密系统盘", "对系统盘执行 manage-bde -off 开始解密，解密在后台进行，耗时取决于数据量。还原时不重新加密。", CA, A, IM, ""),
-                "manage-bde.exe -off %SystemDrive%", null));
 
             // ================= 垃圾清理 =================
             // 逐文件删 + 残留回读：占用中的文件会残留并报告失败，
@@ -772,39 +644,6 @@ namespace WinTune
             L.Add(CmdT(I(CLN, "cln_windows_old", "系统缓存", "删除 Windows.old 旧系统", "升级后旧系统备份，删除后不能回退旧版本。", CA, A, IM, ""),
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); $d=$env:SystemDrive+'\\Windows.old'; if(Test-Path $d){ & takeown.exe /f $d /r /d y | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=('takeown 退出码 '+$LASTEXITCODE) }; & icacls.exe $d /grant administrators:F /t | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=('icacls 退出码 '+$LASTEXITCODE) }; try{ Remove-Item $d -Recurse -Force -ErrorAction Stop }catch{ $fail+=('删除 Windows.old: '+$_.Exception.Message) } }; if(Test-Path $d){ $left=@(Get-ChildItem $d -Recurse -Force -File -ErrorAction SilentlyContinue).Count; $fail+=('Windows.old 未删干净，残留文件 '+$left+' 个（可能被占用/权限不足）') } else { Write-Output 'Windows.old 已删除或不存在' }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null, 1800));
 
-            // ================= 系统修复 =================
-            L.Add(CmdT(I(FIX, "fix_sfc", "系统文件", "SFC 扫描修复系统文件", "sfc /scannow 检查并修复受保护系统文件。耗时 5-20 分钟。", SF, A, IM, "conservative"),
-                "sfc.exe /scannow", null, 3600));
-            L.Add(CmdT(I(FIX, "fix_dism_restore", "系统文件", "DISM 修复组件存储", "DISM RestoreHealth 从更新源修复组件损坏。耗时较久，需联网或本地源。", OP, A, IM, ""),
-                "dism.exe /online /cleanup-image /restorehealth", null, 3600));
-            L.Add(CmdT(I(FIX, "fix_dism_check", "系统文件", "DISM 检查组件存储健康", "只检查不修复，快速判断组件是否损坏。", SF, A, IM, "conservative"),
-                "dism.exe /online /cleanup-image /checkhealth", null, 1800));
-            L.Add(CmdT(I(FIX, "fix_chkdsk_scan", "磁盘", "磁盘扫描（C 盘在线扫描）", "chkdsk /scan 在线扫描文件系统错误，不重启。", SF, A, IM, "conservative"),
-                "chkdsk.exe %SystemDrive% /scan", null, 1800));
-            L.Add(Cmd(I(FIX, "fix_network_reset", "网络", "重置网络栈（Winsock + TCP/IP）", "解决能上 QQ 不能上网、代理残留等问题。需重启，VPN/虚拟网卡可能需重装。", CA, A, RB, ""),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); foreach($c in @(@('netsh.exe','winsock','reset'),@('netsh.exe','int','ip','reset'),@('ipconfig.exe','/release'),@('ipconfig.exe','/renew'),@('ipconfig.exe','/flushdns'))){ & $c[0] $c[1..($c.Count-1)]; if($LASTEXITCODE -ne 0){ $fail+=(($c -join ' ')+' 退出码 '+$LASTEXITCODE) } }; if($fail.Count -gt 0){ Write-Output ('部分步骤失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
-            L.Add(Cmd(I(FIX, "fix_firewall_reset", "网络", "重置防火墙为默认", "防火墙规则恢复默认，全部自定义放行规则（如代理客户端）会清空。重置前自动导出规则备份到 ProgramData\\WinTune\\FirewallBackup，导出失败不重置；恢复用 netsh advfirewall import 备份文件。", CA, A, IM, ""),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$d=Join-Path $env:ProgramData 'WinTune\\FirewallBackup'; New-Item -ItemType Directory -Force $d | Out-Null; $f=Join-Path $d ('firewall-'+(Get-Date -Format yyyyMMdd-HHmmss)+'.wfw'); & netsh.exe advfirewall export $f; if($LASTEXITCODE -ne 0){ Write-Output '防火墙规则备份失败，已取消重置'; exit 1 }; Write-Output ('防火墙规则已备份到 '+$f); & netsh.exe advfirewall reset; exit $LASTEXITCODE\"", null));
-            L.Add(CmdT(I(FIX, "fix_wu_reset", "更新", "重置 Windows Update 组件", "停服务、重命名缓存目录、按原状态恢复服务（含依赖服务），解决更新卡住/报错。", OP, A, IM, ""),
-                SvcChainCmd("wuauserv,bits,cryptsvc", null, "foreach($pair in @(@($env:SystemRoot+'\\SoftwareDistribution','SoftwareDistribution'),@($env:SystemRoot+'\\System32\\catroot2','catroot2'))){ if(Test-Path $pair[0]){ $dst=$pair[1]+'.old'; if(Test-Path (Join-Path (Split-Path $pair[0]) $dst)){ $dst=$pair[1]+'.old-'+(Get-Date -Format yyyyMMddHHmmss) }; try{ Rename-Item $pair[0] $dst -ErrorAction Stop; Write-Output ($pair[1]+' 已重命名为 '+$dst) }catch{ $fail+=('重命名 '+$pair[1]+': '+$_.Exception.Message) } } };", "cryptsvc,bits,wuauserv"), null, 600));
-            L.Add(Cmd(I(FIX, "fix_store_reset", "应用", "重置微软商店缓存", "wsreset 清理商店缓存，解决商店打不开/下载失败。", SF, A, IM, "conservative"),
-                "wsreset.exe", null));
-            L.Add(CmdT(I(FIX, "fix_time_sync", "时间", "同步系统时间", "重新注册并同步 Windows 时间服务。", SF, A, IM, "conservative"),
-                SvcChainCmd("w32time", null, "& w32tm.exe /unregister | Out-Null; if($LASTEXITCODE -ne 0){ Write-Output ('w32tm /unregister 退出码 '+$LASTEXITCODE+'（未注册时属正常）') }; & w32tm.exe /register | Out-Null; if($LASTEXITCODE -ne 0){ $fail+=('w32tm /register 退出码 '+$LASTEXITCODE) };", "w32time") + " && w32tm.exe /resync /force", null, 300));
-            L.Add(Cmd(I(FIX, "fix_gpupdate", "策略", "刷新组策略", "立即应用组策略变更。", SF, A, IM, ""),
-                "gpupdate.exe /force", null));
-            L.Add(Cmd(I(FIX, "fix_power_restore", "电源", "恢复默认电源计划", "电源计划恢复出厂默认，自定义计划丢失。", CA, A, IM, ""),
-                "powercfg.exe /restoredefaultschemes", null));
-            L.Add(CmdT(I(FIX, "fix_search_rebuild", "搜索", "重建搜索索引", "删除索引数据库，Search 服务按原状态恢复，解决搜索无结果。重建需时间。", OP, A, IM, ""),
-                SvcChainCmd("WSearch", "@($env:ProgramData+'\\Microsoft\\Search\\Data\\Applications\\Windows\\*')", null, "WSearch"), null, 600));
-            L.Add(CmdT(I(FIX, "fix_spooler_reset", "打印", "修复打印服务（清队列重启）", "停 Spooler、清空打印队列、按原状态恢复（含依赖服务），解决打印卡住。", SF, A, IM, "conservative"),
-                SvcChainCmd("Spooler", "@($env:SystemRoot+'\\System32\\spool\\PRINTERS\\*')", null, "Spooler"), null, 300));
-            L.Add(CmdT(I(FIX, "fix_audio_restart", "声音", "重启音频服务", "重启 Windows Audio（含依赖服务按原状态恢复），解决突然没声音。原为停止时保持停止。", SF, A, IM, "conservative"),
-                SvcChainCmd("Audiosrv", null, null, "Audiosrv"), null, 300));
-            L.Add(Cmd(I(FIX, "fix_explorer_restart", "桌面", "重启资源管理器", "桌面/任务栏卡死时重启 Explorer，并回读确认已启动。", SF, A, IM, "conservative"),
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$fail=@(); & taskkill.exe /f /im explorer.exe | Out-Null; if($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 128){ $fail+=('taskkill explorer 退出码 '+$LASTEXITCODE) }; Start-Process explorer.exe; $wait=0; while((-not (Get-Process explorer -ErrorAction SilentlyContinue)) -and $wait -lt 15){ Start-Sleep -Seconds 1; $wait++ }; if(-not (Get-Process explorer -ErrorAction SilentlyContinue)){ $fail+=('Explorer 启动后回读不存在') } else { Write-Output 'Explorer 已重启' }; if($fail.Count -gt 0){ Write-Output ('失败: '+($fail -join '; ')); exit 1 }; exit 0\"", null));
-
-            // ================= 按清单新增 =================
             string SYS = "系统优化", SECU = "安全更新", ORG = "清理组织管理";
             L.Add(I(SYS, "sys_no_error_report", "系统", "禁止 Windows 发送错误报告", "程序崩溃不再向微软发送错误报告。", OP, A, IM, "",
                 D("HKLM", @"SOFTWARE\Microsoft\Windows\Windows Error Reporting", "Disabled", 1, 0),
@@ -890,12 +729,10 @@ namespace WinTune
             L.Add(CmdT(I(ORG, "org_clean_mdm", "组织登记", "清理MDM组织", "只删登记/策略子键：有效 MDM 登记（ProviderID/UPN）、PolicyManager\\current 策略（保留 providers/default 骨架与 knobs）、OMADM 账户、DMClient 登记 GUID、EnterpriseResourceManager 登记 GUID、WorkplaceJoin 租户与 EnterpriseMgmt 计划任务，绝不整键删系统骨架根（整键删会让 Windows 设置闪退）。不备份直接删，删不掉的取所有权重试并逐项回读，失败清单如实报告。已登记 MDM 的机器清理后可能失去组织应用/证书，域/MDM 会重新下发。受影响页：任务栏/开始菜单、搜索、应用、更新、隐私等各设置页组织提示。不可逆，还原时不恢复。", CA, A, LO, ""),
                 OrgPolicy.MdmCleanCommand(), null, 900));
 
-
             L.Add(I(SYS, "sys_no_uac_shield", "桌面", "去除 UAC 小盾牌", "图标不再显示 UAC 盾牌覆盖标记。", OP, A, EX, "",
                 S("HKLM", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons", "77", "%SystemRoot%\\System32\\shell32.dll,50", null)));
             L.Add(Probe(Cmd(I(SYS, "sys_no_troubleshoot_svc", "服务", "禁用疑难解答和系统诊断服务", "经服务控制管理器禁用诊断策略服务与诊断系统主机并立即停止（服务键受保护不直写注册表）。还原时 DPS 恢复自动并启动、诊断主机恢复手动。", OP, A, IM, ""),
                 TroubleshootSvcCmd(true), TroubleshootSvcCmd(false)), "troubleshoot_svc_off"));
-
 
             L.Add(I(SYS, "sys_no_item_checkbox", "资源管理器", "移除所选项复选框", "文件前不再显示勾选框。", OP, A, EX, "",
                 D("HKCU", @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "AutoCheckSelect", 0, 1)));

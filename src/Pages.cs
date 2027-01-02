@@ -747,7 +747,7 @@ namespace WinTune
         {
             string bak = path + ".wintune-bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
             int n = 1;
-            while (File.Exists(bak) || Directory.Exists(bak))
+            while (LongExists(bak))
                 bak = path + ".wintune-bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + (n++);
             return bak;
         }
@@ -897,12 +897,7 @@ namespace WinTune
                         bool same = false;
                         bool isDesktopIni = string.Equals(Path.GetFileName(dest),
                             "desktop.ini", StringComparison.OrdinalIgnoreCase);
-                        if (isDesktopIni && LongFileSize(dest) == size)
-                        {
-                            try { same = Sha256File(dest) == Sha256File(fp); }
-                            catch { same = false; }
-                        }
-                        else if (!isDesktopIni && LongFileSize(dest) == size)
+                        if (LongFileSize(dest) == size)
                         {
                             try { same = Sha256File(dest) == Sha256File(fp); }
                             catch { same = false; }
@@ -1609,14 +1604,14 @@ namespace WinTune
                                             if (ok2 > 0) MarkRestartPending("已知文件夹指向重启后完全生效。");
                                         });
                                     }
-                                    catch (Exception ex) { Logger.Log("迁移完成回调失败: " + ex.Message); setBusy(false); EndLongTaskFromWorker(); }
+                                    catch (Exception ex) { Logger.Log("迁移完成回调失败: " + ex.Message); EndLongTaskFromWorker(); }
                                 }
                             });
                             worker.IsBackground = true;
                             worker.Start();
                         });
                     }
-                    catch (Exception ex) { Logger.Log("迁移预检回调失败: " + ex.Message); setBusy(false); EndLongTaskFromWorker(); }
+                    catch (Exception ex) { Logger.Log("迁移预检回调失败: " + ex.Message); EndLongTaskFromWorker(); }
                 });
                 precheck.IsBackground = true;
                 precheck.Start();
@@ -3854,6 +3849,7 @@ namespace WinTune
                 string full = Path.GetFullPath(p).TrimEnd('\\');
                 if (full.Length <= 3) return false; // 盘根
                 foreach (string bad in new string[] {
+                    DesktopProfile(),
                     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                     Environment.GetFolderPath(Environment.SpecialFolder.Windows),
                     Environment.GetFolderPath(Environment.SpecialFolder.System),
@@ -3870,21 +3866,69 @@ namespace WinTune
                     // 个人已知文件夹本身（文档/桌面/下载等）不清理
                     if (string.Equals(Path.GetDirectoryName(full), b,
                         StringComparison.OrdinalIgnoreCase)
-                        && string.Equals(b, Environment.GetFolderPath(
-                            Environment.SpecialFolder.UserProfile).TrimEnd('\\'),
-                            StringComparison.OrdinalIgnoreCase))
+                        && (string.Equals(b, Environment.GetFolderPath(
+                                Environment.SpecialFolder.UserProfile).TrimEnd('\\'),
+                                StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(b, DesktopProfile().TrimEnd('\\'),
+                                StringComparison.OrdinalIgnoreCase)))
                         return false;
                 }
                 return true;
             }
             catch { return false; }
         }
+        // 提权账户与桌面用户不同时，%TEMP%/%LocalAppData% 等环境变量
+        // 指向管理员自己，清理/残留扫描会清错人。按桌面用户 SID 的
+        // ProfileImagePath 与其 Environment 键解析用户级变量，
+        // 系统级变量（%SystemRoot% 等）仍走环境展开。
+        static string DesktopProfile()
+        {
+            return CmdState.DesktopProfilePath().TrimEnd('\\');
+        }
+        static string DesktopLocalAppData()
+        {
+            string p = DesktopProfile();
+            return string.IsNullOrEmpty(p)
+                ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+                : Path.Combine(p, @"AppData\Local");
+        }
+        static string DesktopAppData()
+        {
+            string p = DesktopProfile();
+            return string.IsNullOrEmpty(p)
+                ? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)
+                : Path.Combine(p, @"AppData\Roaming");
+        }
+        static string ExpandCleanEnv(string r)
+        {
+            if (Reg.Sys == null || string.IsNullOrEmpty(Reg.Sys.UserSid)
+                || Reg.Sys.UserSid == Reg.Sys.CurrentSid)
+                return Environment.ExpandEnvironmentVariables(r);
+            string profile = DesktopProfile();
+            string temp = null;
+            try
+            {
+                temp = Reg.Read(new RegEntry("HKCU", "Environment",
+                    "TEMP", "STRING", null, null));
+            }
+            catch { }
+            if (string.IsNullOrEmpty(temp))
+                temp = Path.Combine(DesktopLocalAppData(), "Temp");
+            else
+                temp = temp.Replace("%USERPROFILE%", profile);
+            string p = r
+                .Replace("%TEMP%", temp).Replace("%TMP%", temp)
+                .Replace("%LocalAppData%", DesktopLocalAppData())
+                .Replace("%AppData%", DesktopAppData())
+                .Replace("%UserProfile%", profile);
+            return Environment.ExpandEnvironmentVariables(p);
+        }
         static string[] ExpandPaths(string[] raw, List<string> errors)
         {
             List<string> list = new List<string>();
             foreach (string r in raw)
             {
-                string p = Environment.ExpandEnvironmentVariables(r);
+                string p = ExpandCleanEnv(r);
                 string checkPath = p.IndexOf('*') >= 0 ? Path.GetDirectoryName(p) : p;
                 if (!IsSafeCleanPath(checkPath))
                 {
@@ -6324,8 +6368,8 @@ namespace WinTune
                 cands.Add(new string[] { kind, path, note, defCheck ? "1" : "0" });
             };
             string[] bases = new string[] {
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                DesktopLocalAppData(),
+                DesktopAppData(),
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData) };
             foreach (string[] a in doneApps)
             {
@@ -6700,7 +6744,7 @@ namespace WinTune
                     }
                     else if (kind == "浏览器扩展")
                     {
-                        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                        string local = DesktopLocalAppData();
                         string[][] browsers = new string[][] {
                             new string[] { "Chrome", Path.Combine(local, @"Google\Chrome\User Data") },
                             new string[] { "Edge", Path.Combine(local, @"Microsoft\Edge\User Data") },

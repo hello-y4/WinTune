@@ -208,8 +208,8 @@ namespace WinTune
                 catch { s.UserSid = s.CurrentSid; }
             }
             // Machine type (battery/chassis WMI) is deferred: it only
-            // affects the title text and DesktopOnly applicability, and
-            // WMI cold queries delayed first window. MainForm runs
+            // affects the title text, and WMI cold queries delayed
+            // first window. MainForm runs
             // DetectMachine in background after Shown and refreshes.
             return s;
         }
@@ -558,7 +558,9 @@ namespace WinTune
             string diag = "";
             try
             {
-                File.WriteAllText(sp, sb.ToString(), Encoding.ASCII);
+                // UTF8 带 BOM：ASCII 会把中文键名写成 ?，SYSTEM 脚本
+                // 删错/删不到目标还报 done。PS 5.1 认 BOM 的 UTF8。
+                File.WriteAllText(sp, sb.ToString(), Encoding.UTF8);
                 string outText;
                 int rc = Runner.Run("sc.exe create " + tn
                     + " binPath= \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File " + sp + "\""
@@ -615,13 +617,19 @@ namespace WinTune
         // 只打开已存在的键（可写），不存在返回 null；删除路径专用
         public static RegistryKey OpenExisting(string hive, string path)
         {
-            return BaseKey(hive).OpenSubKey(FullPath(hive, path), true);
+            // 子键句柄独立于 baseKey，打开后即可释放 baseKey，
+            // 否则每次调用泄漏一个根键句柄（列表探测高频调用）。
+            using (RegistryKey baseKey = BaseKey(hive))
+                return baseKey.OpenSubKey(FullPath(hive, path), true);
         }
         public static RegistryKey OpenKey(string hive, string path, bool writable)
         {
-            RegistryKey baseKey = BaseKey(hive);
-            string full = FullPath(hive, path);
-            return writable ? baseKey.CreateSubKey(full) : baseKey.OpenSubKey(full, false);
+            using (RegistryKey baseKey = BaseKey(hive))
+            {
+                string full = FullPath(hive, path);
+                return writable ? baseKey.CreateSubKey(full)
+                    : baseKey.OpenSubKey(full, false);
+            }
         }
 
         // returns string representation, null = absent. Throws on read failure
@@ -863,13 +871,8 @@ namespace WinTune
             reason = "";
             if (t.Os == OsScope.Win10 && Sys.IsWin11) reason = "仅 Windows 10";
             else if (t.Os == OsScope.Win11 && !Sys.IsWin11) reason = "仅 Windows 11";
-            else if (t.MinBuild > 0 && Sys.Build < t.MinBuild) reason = "需内部版本 " + t.MinBuild + "+";
             else if (t.MaxBuild > 0 && Sys.Build > t.MaxBuild) reason = "内部版本过高";
-            else if (t.DesktopOnly && Sys.MachineKnown && Sys.IsLaptop) reason = "仅台式机";
-            // DesktopOnly verdict may change when deferred machine
-            // detection lands; don't cache it before then.
-            if (!t.DesktopOnly || Sys.MachineKnown)
-                lock (ApplicableCache) ApplicableCache[t] = reason;
+            lock (ApplicableCache) ApplicableCache[t] = reason;
             return reason.Length == 0;
         }
 
@@ -1709,7 +1712,8 @@ namespace WinTune
             sb.AppendLine("[系统代理]");
             try
             {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
+                // 经 Reg 读 HKCU：提权账户与桌面用户不同时读桌面用户的代理
+                using (RegistryKey k = Reg.OpenKey("HKCU",
                     @"Software\Microsoft\Windows\CurrentVersion\Internet Settings", false))
                 {
                     if (k != null)
@@ -2855,13 +2859,13 @@ namespace WinTune
                 case "net_autotuning": case "net_ecn": case "net_rss":
                 case "net_rsc_off": case "net_congestion": case "net_ipv6_off":
                 case "feature": case "firewall": case "fwgroup":
-                case "guest_off": case "guest_on": case "lockout": case "bitlocker_decrypt":
+                case "guest_on":
                 case "defrag_schedule_off": case "trim_on":
-                case "lan_profile_private": case "svc_auto": case "svc_stop": case "svc_opt":
+                case "lan_profile_private": case "svc_auto": case "svc_opt":
                 case "restore_point_off": case "homegroup_off": case "troubleshoot_svc_off":
                 case "org_policy": case "org_edge": case "org_mdm":
-                case "mp_pua": case "mp_cloud": case "mp_rtp_off":
-                case "qos_off": case "llmnr_fw": case "edge_pref":
+                case "mp_rtp_off":
+                case "qos_off": case "llmnr_fw":
                     return true;
                 default:
                     return false;
@@ -2878,7 +2882,7 @@ namespace WinTune
             string kind = t.StateProbe.Split(':')[0];
             switch (kind)
             {
-                case "svc_auto": case "svc_stop": case "svc_opt":
+                case "svc_auto": case "svc_opt":
                 case "homegroup_off": case "troubleshoot_svc_off":
                     return "services";
                 case "fwgroup": case "llmnr_fw":
@@ -2888,9 +2892,9 @@ namespace WinTune
                 case "net_autotuning": case "net_ecn": case "net_rss":
                 case "net_rsc_off": case "net_congestion":
                     return "netsh-global";
-                case "guest_off": case "guest_on":
+                case "guest_on":
                     return "guest";
-                case "mp_pua": case "mp_cloud": case "mp_rtp_off":
+                case "mp_rtp_off":
                     return "defender-pref";
                 default:
                     return t.StateProbe;
@@ -2956,12 +2960,9 @@ namespace WinTune
                         return "自定义";
                     }
                 case "feature": return FeatureState(p[1], p[2] == "on");
-                case "firewall": return FirewallState(p[1] == "on");
+                case "firewall": return FirewallState();
                 case "fwgroup": return FwGroupState(p[1]);
-                case "guest_off": return GuestState(false);
-                case "guest_on": return GuestState(true);
-                case "lockout": return LockoutState();
-                case "bitlocker_decrypt": return BitlockerState();
+                case "guest_on": return GuestState();
                 case "boot_autochk_off":
                     {
                         string v = Reg.Read(new RegEntry("HKLM",
@@ -3000,7 +3001,6 @@ namespace WinTune
                 case "trim_on": return TrimState();
                 case "lan_profile_private": return LanProfileState();
                 case "svc_auto": return SvcAutoState(p[1]);
-                case "svc_stop": return SvcStopState(p[1]);
                 case "svc_opt": return SvcOptState(p[1], int.Parse(p[2]), int.Parse(p[3]));
                 case "smb2_on":
                     {
@@ -3016,14 +3016,9 @@ namespace WinTune
                 case "lan_anonymous": return AnonymousState();
                 case "lan_blank_password": return BlankPasswordState();
                 case "find_my_device": return FindMyDeviceState();
-                case "shellstate_confirm": return ShellStateConfirmState();
-                case "recall_off": return RecallState();
-                case "mp_pua": return PsTokenState("mp_pua", MpProbeScript("pua"));
-                case "mp_cloud": return PsTokenState("mp_cloud", MpProbeScript("cloud"));
-                case "mp_rtp_off": return PsTokenState("mp_rtp_off", MpProbeScript("rtp"));
+                case "mp_rtp_off": return PsTokenState("mp_rtp_off", MpProbeScript());
                 case "qos_off": return PsTokenState("qos_off", QosProbeScript());
                 case "llmnr_fw": return PsTokenState("llmnr_fw", LlmnrProbeScript());
-                case "edge_pref": return PsTokenState("edge_pref:" + p[1], EdgeProbeScript(p[1]));
                 // 残留读失败 = -1 未知（null -> 显示未知/Verify 失败），
                 // 绝不因读不到就报已清理干净。
                 case "org_policy": return OrgState("policy");
@@ -3067,21 +3062,14 @@ namespace WinTune
             if (v == "custom") return "自定义";
             return null;
         }
-        static string MpProbeScript(string kind)
+        // Defender 实时保护探针：策略残留（DisableAntiSpyware/
+        // DisableRealtimeMonitoring）存在即自定义，勾选优化时删除。
+        static string MpProbeScript()
         {
-            string check;
-            if (kind == "pua")
-                check = "$ok=($p.PUAProtection -eq 1); $def=($p.PUAProtection -eq 0); "
-                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name PUAProtection -ErrorAction SilentlyContinue; ";
-            else if (kind == "cloud")
-                check = "$ok=($p.MAPSReporting -eq 2 -and $p.SubmitSamplesConsent -eq 1); $def=($p.MAPSReporting -eq 0); "
-                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SpynetReporting -ErrorAction SilentlyContinue; "
-                    + "if(-not $pol){$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet' -Name SubmitSamplesConsent -ErrorAction SilentlyContinue}; ";
-            else
-                check = "$ok=[bool]$p.DisableRealtimeMonitoring; $def=-not $ok; "
-                    + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name DisableAntiSpyware -ErrorAction SilentlyContinue; "
-                    + "if(-not $pol){$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection' -Name DisableRealtimeMonitoring -ErrorAction SilentlyContinue}; ";
-            return "try{ $p=Get-MpPreference -ErrorAction Stop; " + check
+            return "try{ $p=Get-MpPreference -ErrorAction Stop; "
+                + "$ok=[bool]$p.DisableRealtimeMonitoring; $def=-not $ok; "
+                + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender' -Name DisableAntiSpyware -ErrorAction SilentlyContinue; "
+                + "if(-not $pol){$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection' -Name DisableRealtimeMonitoring -ErrorAction SilentlyContinue}; "
                 + "if($pol){'STATE=custom'}elseif($ok){'STATE=opt'}elseif($def){'STATE=def'}else{'STATE=custom'} }catch{'STATE=unknown'}";
         }
         static string QosProbeScript()
@@ -3096,53 +3084,6 @@ namespace WinTune
             return "try{ $r=@(Get-NetFirewallRule -DisplayName 'WinTune Block LLMNR*' -ErrorAction SilentlyContinue | Where-Object {$_.Enabled -eq 'True'}); "
                 + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient' -Name EnableMulticast -ErrorAction SilentlyContinue; "
                 + "if($pol){'STATE=custom'}elseif($r.Count -ge 2){'STATE=opt'}elseif($r.Count -eq 0){'STATE=def'}else{'STATE=custom'} }catch{'STATE=unknown'}";
-        }
-        static string EdgeProbeScript(string kind)
-        {
-            string obj, name, polName;
-            if (kind == "sidebar") { obj = "browser"; name = "show_hub_apps_tower"; polName = "HubsSidebarEnabled"; }
-            else if (kind == "boost") { obj = "startup_boost"; name = "enabled"; polName = "StartupBoostEnabled"; }
-            else { obj = "background_mode"; name = "enabled"; polName = "BackgroundModeEnabled"; }
-            string profiles = kind == "background"
-                ? "@(Join-Path $ud 'Local State')"
-                : "@(Get-ChildItem -LiteralPath $ud -Directory -ErrorAction SilentlyContinue | Where-Object {$_.Name -eq 'Default' -or $_.Name -like 'Profile*'} | ForEach-Object { Join-Path $_.FullName 'Preferences' } | Where-Object { Test-Path -LiteralPath $_ })";
-            string sid = Reg.Sys != null && !string.IsNullOrEmpty(Reg.Sys.UserSid)
-                ? Reg.Sys.UserSid : "";
-            return "try{ $sid='" + sid + "'; "
-                + "if(-not $sid){$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}; "
-                + "$prof=(Get-ItemProperty -LiteralPath (\"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\\"+$sid) -ErrorAction Stop).ProfileImagePath; "
-                + "$ud=Join-Path $prof 'AppData\\Local\\Microsoft\\Edge\\User Data'; "
-                + "$files=" + profiles + "; if($files.Count -eq 0){'STATE=unknown'; return}; "
-                + "$pol=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name " + polName + " -ErrorAction SilentlyContinue; "
-                + "$off=0; $on=0; foreach($f in $files){ $j=Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json; "
-                + "$v=$null; if($j." + obj + "){ $v=$j." + obj + "." + name + " }; "
-                + "if($v -eq $false){$off++}else{$on++} }; "
-                + "if($pol){'STATE=custom'}elseif($off -eq $files.Count){'STATE=opt'}elseif($off -eq 0){'STATE=def'}else{'STATE=custom'} }catch{'STATE=unknown'}";
-        }
-        // 删除确认：ShellState 二进制第 5 字节 0x04 位，置位=不确认。
-        static string ShellStateConfirmState()
-        {
-            string pol = Reg.Read(new RegEntry("HKCU",
-                @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer",
-                "ConfirmFileDelete", "DWORD", "1", "0"));
-            if (pol != null) return "自定义";
-            string hex = Reg.Read(new RegEntry("HKCU",
-                @"Software\Microsoft\Windows\CurrentVersion\Explorer",
-                "ShellState", "BINARY", "", null));
-            if (string.IsNullOrEmpty(hex)) return "默认"; // 无值=系统默认不确认
-            if (hex.Length < 10) return "自定义"; // 值被截断/损坏，不猜默认
-            int b;
-            if (!int.TryParse(hex.Substring(8, 2),
-                System.Globalization.NumberStyles.HexNumber, null, out b))
-                return "自定义";
-            return (b & 0x04) == 0 ? "已优化" : "默认";
-        }
-        static string RecallState()
-        {
-            string pol = RegVal(@"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
-                "DisableAIDataAnalysis");
-            if (pol != null) return "自定义";
-            return FeatureState("Recall", false);
         }
         static string OrgState(string kind)
         {
@@ -3528,7 +3469,7 @@ namespace WinTune
         }
 
         // ---- 防火墙 ----
-        static string FirewallState(bool wantOn)
+        static string FirewallState()
         {
             string output = Cached("fw-allprofiles", 30, delegate
             { return RunOut("netsh.exe advfirewall show allprofiles state", 15); });
@@ -3551,7 +3492,6 @@ namespace WinTune
             // 不能只凭读到的那一个报全部开启/关闭。
             if (unknown > 0 || on + off != 3) return null;
             bool allOn = off == 0, allOff = on == 0;
-            if (wantOn) return allOn ? "已优化" : (allOff ? "默认" : "自定义");
             return allOff ? "已优化" : (allOn ? "默认" : "自定义");
         }
         // netsh show rule 不接受 group= 参数（只有 set rule 支持），
@@ -3747,7 +3687,7 @@ namespace WinTune
             return fg == 1 ? "已优化" : "默认";
         }
 
-        static string GuestState(bool wantEnabled)
+        static string GuestState()
         {
             string v = Cached("guest", 30, delegate
             {
@@ -3764,35 +3704,7 @@ namespace WinTune
                 return null;
             });
             if (v == null) return null;
-            bool enabled = v == "enabled";
-            return enabled == wantEnabled ? "已优化" : "默认";
-        }
-        static string LockoutState()
-        {
-            string output = Cached("net-accounts", 30, delegate
-            { return RunOut("net.exe accounts", 15); });
-            if (string.IsNullOrEmpty(output)) return null;
-            string threshold = ParseLabel(output, new string[] { "Lockout threshold", "锁定阈值" });
-            string duration = ParseLabel(output, new string[] { "Lockout duration (minutes)", "锁定持续时间 (分钟)", "锁定持续时间（分钟）" });
-            if (threshold == null) return null;
-            if (threshold == "5" && duration == "15") return "已优化";
-            if (threshold == "never" || threshold == "从不" || threshold == "0") return "默认";
-            return "自定义";
-        }
-        static string BitlockerState()
-        {
-            string drive = Path.GetPathRoot(Environment.SystemDirectory);
-            if (string.IsNullOrEmpty(drive)) drive = "C:\\";
-            string output = Cached("bitlocker", 30, delegate
-            { return RunOut("manage-bde.exe -status " + drive.TrimEnd('\\'), 20); });
-            if (string.IsNullOrEmpty(output)) return null;
-            string lower = output.ToLowerInvariant();
-            if (lower.IndexOf("fully decrypted") >= 0 || output.IndexOf("完全解密") >= 0) return "已优化";
-            if (lower.IndexOf("decryption in progress") >= 0 || output.IndexOf("解密进行中") >= 0) return "自定义";
-            if (lower.IndexOf("fully encrypted") >= 0 || output.IndexOf("完全加密") >= 0
-                || lower.IndexOf("encryption in progress") >= 0 || output.IndexOf("加密进行中") >= 0)
-                return "默认";
-            return null;
+            return v == "enabled" ? "已优化" : "默认";
         }
         // 与命令统一口径：命令 = Disable-ComputerRestore + 写
         // DisableSR=1 + vssadmin 删除全部卷影副本；探针须同时满足
@@ -4103,12 +4015,6 @@ namespace WinTune
             if (v.StartsWith("Auto|")) return "自定义"; // 自动但未运行
             return "默认";
         }
-        static string SvcStopState(string svc)
-        {
-            string v = ServiceStatePolled(svc);
-            if (v == null || IsPendingStatus(v.Split('|')[1])) return null;
-            return v.EndsWith("|Stopped") ? "已优化" : "默认";
-        }
         // 服务优化项双回读：启动类型 + 运行状态。旧版无探针、Verify
         // 只看注册表 Start，sc stop 失败（依赖/挂起）被 exit /b 0
         // 吞掉也报已优化。已优化 = 启动类型到位且已停止（优化命令
@@ -4300,7 +4206,9 @@ namespace WinTune
             return PsCmd("$fail=@(); foreach($x in @("
                 + string.Join(",", specs.ToArray()) + ")){ try{ "
                 + "if($x[1]){ Set-DnsClientServerAddress -InterfaceIndex $x[0] "
-                + "-ServerAddresses ($x[1].Split(',')) -ErrorAction Stop } "
+                // NameServer 注册表值可能是逗号/空格/分号分隔，
+                // 只按逗号拆会把整串当一个地址传进去报错。
+                + "-ServerAddresses @($x[1] -split '[,; ]+' | Where-Object { $_ }) -ErrorAction Stop } "
                 + "else{ Set-DnsClientServerAddress -InterfaceIndex $x[0] "
                 + "-ResetServerAddresses -ErrorAction Stop } } "
                 + "catch{ $fail+=('接口 '+$x[0]+': '+$_.Exception.Message) } }; "
@@ -4428,25 +4336,6 @@ namespace WinTune
             if (setting == null || string.IsNullOrEmpty(value)) return null;
             return "netsh.exe interface tcp set global " + setting + "=" + value;
         }
-        static string LockoutRestoreCommand()
-        {
-            string output = CaptureOut("net.exe accounts");
-            string threshold = NetshValue(output, new string[] {
-                "Lockout threshold", "锁定阈值" });
-            string duration = NetshValue(output, new string[] {
-                "Lockout duration (minutes)", "锁定持续时间 (分钟)",
-                "锁定持续时间（分钟）" });
-            string window = NetshValue(output, new string[] {
-                "Lockout observation window (minutes)", "锁定观察窗口 (分钟)",
-                "锁定观察窗口（分钟）" });
-            int t, d, w;
-            if (threshold == "never" || threshold == "从不") threshold = "0";
-            if (!int.TryParse(threshold, out t)
-                || !int.TryParse(duration, out d)
-                || !int.TryParse(window, out w)) return null;
-            return "net.exe accounts /lockoutthreshold:" + t
-                + " /lockoutduration:" + d + " /lockoutwindow:" + w;
-        }
         static CmdSnapshot CaptureSnapshot(TuneItem t, bool restoreToDefault)
         {
             string cmd = restoreToDefault ? t.CommandRestore : t.Command;
@@ -4460,8 +4349,7 @@ namespace WinTune
             string probe = t.StateProbe ?? "";
             try
             {
-                if (probe.StartsWith("svc_auto:") || probe.StartsWith("svc_stop:")
-                    || probe.StartsWith("svc_opt:"))
+                if (probe.StartsWith("svc_auto:") || probe.StartsWith("svc_opt:"))
                     snap.ExactRestore = ServiceRestoreCommand(
                         new string[] { probe.Split(':')[1] });
                 else if (probe == "troubleshoot_svc_off")
@@ -4480,15 +4368,11 @@ namespace WinTune
                     || probe.StartsWith("net_rss") || probe.StartsWith("net_rsc_off")
                     || probe.StartsWith("net_congestion"))
                     snap.ExactRestore = NetshRestoreCommand(probe);
-                else if (probe == "guest_off" || probe == "guest_on")
+                else if (probe == "guest_on")
                     snap.ExactRestore = snap.ProbeState == "默认"
-                        ? (probe == "guest_off" ? "net.exe user guest /active:yes"
-                            : "net.exe user guest /active:no")
+                        ? "net.exe user guest /active:no"
                         : (snap.ProbeState == "已优化"
-                            ? (probe == "guest_off" ? "net.exe user guest /active:no"
-                                : "net.exe user guest /active:yes") : null);
-                else if (probe == "lockout")
-                    snap.ExactRestore = LockoutRestoreCommand();
+                            ? "net.exe user guest /active:yes" : null);
             }
             catch { snap.ExactRestore = null; }
             return snap;
@@ -4588,20 +4472,13 @@ namespace WinTune
                 string suffix = raw == null ? "" : "（" + raw + "）";
                 if (!restoreToDefault)
                 {
-                    // 解密/组织清理类：命令成功但状态可能进行中/被系统重建，
+                    // 组织清理类：命令成功但残留可能被系统重建，
                     // 不因回读未达终态判失败（命令自身已逐项验证/报错）。
                     if (t.StateProbe.StartsWith("org_"))
                     {
                         if (probed == "已优化") { detail = "回读校验通过" + suffix; return true; }
                         detail = "回读仍有残留（状态「" + probed + "」）" + suffix
                             + "；可能被系统重建/权限挡住，注销重启后检测复查";
-                        return false;
-                    }
-                    if (t.StateProbe == "bitlocker_decrypt")
-                    {
-                        if (probed == "已优化" || probed == "自定义")
-                        { detail = "回读状态为「" + probed + "」（解密进行中或已完成）" + suffix; return true; }
-                        detail = "回读状态为「" + probed + "」，解密未启动" + suffix;
                         return false;
                     }
                     if (probed == "已优化") { detail = "回读校验通过" + suffix; return true; }
@@ -4616,9 +4493,7 @@ namespace WinTune
                     StringComparison.OrdinalIgnoreCase);
                 // 共享服务（svc_auto）取消勾选只重申自动启动、不停止
                 // 服务，恢复后仍是 Auto|Running=已优化 属预期，旧逻辑
-                // 因此必报回读失败并回滚。svc_stop 类「改为手动」取消
-                // 后服务可能空闲自停（BITS/wuauserv 等），仍显示已优化
-                // 同样属预期。两者以启动类型已恢复为准，不判失败。
+                // 因此必报回读失败并回滚。以启动类型已恢复为准，不判失败。
                 // OneDrive 还原只解除禁止安装策略、不自动装回：
                 // 回读「自定义」（策略已删、程序未装）是预期部分
                 // 还原，旧逻辑判失败回滚。
@@ -4639,21 +4514,6 @@ namespace WinTune
                 // 旧逻辑无条件豁免，DNS/拥塞/服务还原失败也报通过。
                 if (probed == "默认")
                 { detail = "回读校验通过" + suffix; return true; }
-                if (probed == "已优化" && t.StateProbe.StartsWith("svc_stop:"))
-                {
-                    // 服务停着可能是空闲自停，但启动类型必须已恢复
-                    // （非禁用），否则还原命令根本没生效。
-                    string svcName = t.StateProbe.Split(':')[1];
-                    string startVal = CmdState.RegVal(
-                        @"SYSTEM\CurrentControlSet\Services\" + svcName, "Start");
-                    if (startVal != null && startVal.Trim() == "4")
-                    {
-                        detail = "服务 " + svcName + " 启动类型仍为禁用（Start=4），还原未生效" + suffix;
-                        return false;
-                    }
-                    detail = "回读校验通过（服务已停但启动类型已恢复）" + suffix;
-                    return true;
-                }
                 if (probed == "已优化" && (sameCmd
                         || t.StateProbe.StartsWith("svc_auto:")
                         || t.StateProbe.StartsWith("net_congestion")
@@ -4929,8 +4789,11 @@ namespace WinTune
                 foreach (string svc in ResidualServices())
                 {
                     string output;
-                    // 服务名来自注册表子键名，可能含空格/&，加引号
-                    // 防拼进 cmd 后被当命令分隔符执行。
+                    // 服务名来自注册表子键名：只认本工具生成的名字
+                    // 字符集（WinTuneRegClean-<hex>），含引号/& 等
+                    // 异常字符的不拼进 cmd，防注入提权命令。
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(svc,
+                            @"^WinTuneRegClean-[A-Za-z0-9-]+$")) continue;
                     try { Runner.Run("sc.exe stop \"" + svc + "\"", out output, 5); }
                     catch { }
                     try
@@ -4944,6 +4807,8 @@ namespace WinTune
                 foreach (string task in ResidualTasks())
                 {
                     string output;
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(task,
+                            @"^WinTuneOrgClean-[A-Za-z0-9-]+$")) continue;
                     try
                     {
                         if (Runner.Run("schtasks.exe /delete /tn \"" + task

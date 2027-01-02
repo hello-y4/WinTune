@@ -311,7 +311,11 @@ namespace WinTune
                     Region = new Region(p);
                 if (old != null) old.Dispose();
             }
-            else { Region = null; regionSize = Size.Empty; }
+            else
+            {
+                Region old = Region; Region = null; regionSize = Size.Empty;
+                if (old != null) old.Dispose();
+            }
         }
 
         string fitKey;
@@ -470,7 +474,11 @@ namespace WinTune
                     if (old != null) old.Dispose();
                 }
             }
-            else { Region = null; regionSize = Size.Empty; }
+            else
+            {
+                Region old = Region; Region = null; regionSize = Size.Empty;
+                if (old != null) old.Dispose();
+            }
             Invalidate();
         }
 

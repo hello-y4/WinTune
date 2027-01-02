@@ -66,6 +66,18 @@ namespace WinTune
                 Logger.Log("启动 " + Reg.Sys.Summary + " 便携目录=" + AppPaths.BaseDir);
                 Application.Run(new MainForm());
             }
+            catch (Exception ex)
+            {
+                // 启动期异常（路径初始化/系统探测/主窗构造）不静默崩溃
+                try { Logger.Log("启动失败: " + ex); } catch { }
+                try
+                {
+                    MessageBox.Show("WinTune 启动失败：\n" + ex.Message
+                        + "\n\n请确认以管理员身份运行，且程序所在目录可写。",
+                        "WinTune", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                catch { }
+            }
             finally
             {
                 try { mutex.ReleaseMutex(); } catch { }
@@ -165,24 +177,20 @@ namespace WinTune
         Dictionary<Control, bool> savedEnabled = new Dictionary<Control, bool>();
         int hwLoadSeq = 0;
 
-        // 目录懒加载：首页不用目录，326 项构造+过滤+组织保护注册
+        // 目录懒加载：首页不用目录，154 项构造+组织保护注册
         // 不压首窗；进条目页前同步确保，Shown 后空闲预热兼顾首切页。
+        // 目录只含界面可达项（用户清单），此处只做模块归位与
+        // 系统优化页排序，不再过滤。
         void EnsureCatalog()
         {
             if (catalogLoaded) return;
             // 构造失败不标记已加载：否则目录永久为空、条目页假装无项目，
             // 切页重试也永远不重建。
             allItems = Catalog.All();
-            foreach (TuneItem it in allItems)
-            {
-                if (it.Module == "注册表优化" || it.Module == "服务优化")
-                    it.Module = "系统优化";
-                else if (it.Module == "局域网共享修复") it.Module = "共享修复";
-                else if (it.Module == "安全管理" || it.Module == "系统修复")
-                    it.Module = "安全更新";
-                // 隐私控制 / 网络优化 独立模块，不合并
-            }
-            string[] sysOnly = new string[] {
+            // 系统优化页清单顺序（用户清单）：同时把原属其它模块的
+            // 清单项（sec_remote_assist_off/sec_smartscreen_off/
+            // net_delivery_opt_off/net_ipv6_off 等）归到系统优化。
+            string[] sysOrder = new string[] {
                 "sys_no_error_report", "sys_no_restore_point", "sys_no_uac", "svc_pcasvc",
                 "sys_no_ceip", "sys_hide_action_center", "sec_remote_assist_off", "net_delivery_opt_off", "net_no_metered",
                 "sys_no_defrag_schedule", "sys_no_crash_dump", "sys_no_uac_shield", "sys_no_homegroup",
@@ -191,42 +199,26 @@ namespace WinTune
                 "sys_taskbar_combine", "sys_tray_all_icons", "sys_no_search_ad", "tb_search_icon",
                 "sys_no_shortcut_suffix", "sys_no_shortcut_arrow", "exp_ext", "sys_no_search_index",
                 "sys_no_troubleshoot_svc", "sys_sysmain_delayed", "sys_no_item_checkbox", "sys_cmd_context_menu", "sys_small_taskbar_icons", "sys_no_transparency", "sys_always_scrollbars", "sys_no_animation", "sys_open_maximized", "sys_notify_duration", "sys_ime_default_english", "sys_no_first_logon_anim", "sys_hide_task_view", "sys_hide_security_center_icon", "tb_hide_news", "tb_hide_widgets", "sys_no_reserved_storage", "sys_remove_onedrive", "sys_mergeide", "sys_no_crash_reboot", "sys_usb_power_off_remove", "sys_no_boot_autochk" };
-            string[] secOnly = new string[] {
-                "svc_bitlocker_off", "sec_firewall_off", "sec_defender_off", "sec_wu_service_off", "sec_no_auto_driver", "sec_hide_all_notifications" };
-            HashSet<string> sysOnlySet = new HashSet<string>(sysOnly);
-            HashSet<string> secOnlySet = new HashSet<string>(secOnly);
+            HashSet<string> sysOrderSet = new HashSet<string>(sysOrder);
             Dictionary<string, int> sysRank = new Dictionary<string, int>();
-            for (int ri = 0; ri < sysOnly.Length; ri++) sysRank[sysOnly[ri]] = ri;
-            List<TuneItem> filtered = new List<TuneItem>();
+            for (int ri = 0; ri < sysOrder.Length; ri++) sysRank[sysOrder[ri]] = ri;
             foreach (TuneItem it in allItems)
             {
-                // 系统优化白名单优先：sec_remote_assist_off/sec_smartscreen_off
-                // 原模块安全管理已并入安全更新，不优先会被 secOnly 过滤掉不可达；
-                // net_delivery_opt_off/net_ipv6_off 按用户清单归系统优化。
-                if (sysOnlySet.Contains(it.Id))
-                { it.Module = "系统优化"; filtered.Add(it); continue; }
-                if (it.Module == "安全更新" || it.Id == "svc_bitlocker_off")
-                {
-                    if (secOnlySet.Contains(it.Id))
-                    { it.Module = "安全更新"; filtered.Add(it); }
-                    continue;
-                }
-                if (it.Module == "隐私控制" || it.Module == "网络优化")
-                { filtered.Add(it); continue; }
-                if (it.Module != "系统优化")
-                { filtered.Add(it); continue; }
-                // 系统优化只留白名单（用户清单），其余目录条目
-                // 不可达、保留作清单库，不进界面也不受组织保护。
+                if (it.Id == "svc_bitlocker_off") it.Module = "安全更新";
+                else if (sysOrderSet.Contains(it.Id)
+                    || it.Module == "注册表优化" || it.Module == "服务优化")
+                    it.Module = "系统优化";
+                else if (it.Module == "局域网共享修复") it.Module = "共享修复";
+                // 隐私控制 / 网络优化 / 安全更新 等独立模块，不合并
             }
             Dictionary<string, int> origIndex = new Dictionary<string, int>();
-            for (int oi = 0; oi < filtered.Count; oi++)
-                if (!origIndex.ContainsKey(filtered[oi].Id)) origIndex[filtered[oi].Id] = oi;
-            filtered.Sort(delegate(TuneItem a, TuneItem b)
+            for (int oi = 0; oi < allItems.Count; oi++)
+                if (!origIndex.ContainsKey(allItems[oi].Id)) origIndex[allItems[oi].Id] = oi;
+            allItems.Sort(delegate(TuneItem a, TuneItem b)
             {
                 int ia, ib;
-                if (!sysRank.TryGetValue(a.Id, out ia)) ia = -1;
-                if (!sysRank.TryGetValue(b.Id, out ib)) ib = -1;
-                if (ia < 0) ia = 999; if (ib < 0) ib = 999;
+                if (!sysRank.TryGetValue(a.Id, out ia)) ia = 999;
+                if (!sysRank.TryGetValue(b.Id, out ib)) ib = 999;
                 int cmp = ia.CompareTo(ib);
                 if (cmp != 0) return cmp;
                 int oa, ob;
@@ -234,12 +226,8 @@ namespace WinTune
                 if (!origIndex.TryGetValue(b.Id, out ob)) ob = 9999;
                 return oa.CompareTo(ob);
             });
-            allItems = filtered;
             byId.Clear(); searchText.Clear();
             foreach (TuneItem t in allItems) byId[t.Id] = t;
-            // 组织清理保护只注册可达项：死条目（如 sec_uac_admin
-            // EnableLUA=1）曾与可达 sys_no_uac(=0) 同时受保护，
-            // 组织清理永远删不掉该值。
             OrgPolicy.RegisterCatalog(allItems);
 
             foreach (TuneItem t in allItems)
@@ -2506,20 +2494,6 @@ namespace WinTune
             return items;
         }
 
-        // 待应用数只算当前窗口勾选里真正会执行的变更。
-        int PendingCountForCurrentWindow()
-        {
-            int n = 0;
-            foreach (TuneItem t in CurrentWindowCheckedItems())
-            {
-                string reason;
-                if (!Reg.Applicable(t, out reason)) continue;
-                if (IsNoOpCheck(t, true)) continue;
-                n++;
-            }
-            return n;
-        }
-
         // 当前窗口实际勾选项数：列表里勾着的就算，包括已优化项
         // （勾选数显示勾选数，不只算待变更项）。
         int CheckedCountForCurrentWindow()
@@ -2532,8 +2506,8 @@ namespace WinTune
         }
 
         // 已勾选=当前列表实际勾着的行数（含已优化项）；待应用=
-        // 当前窗口勾选且点「优化」真会执行的项数（见
-        // PendingCountForCurrentWindow）。随重建/慢探测回填/勾选更新。
+        // 当前窗口勾选且点「优化」真会执行的项数。随重建/慢探测
+        // 回填/勾选更新。
         void UpdatePendingLabel()
         {
             if (detailLabel == null || detailLabel.IsDisposed) return;
@@ -3834,9 +3808,15 @@ namespace WinTune
                                 else if (key == "proxy")
                                 {
                                     cmd("重置 WinHTTP 代理", "netsh.exe winhttp reset proxy");
+                                    // 系统代理在桌面用户 hive：提权账户与桌面用户
+                                    // 不同时 HKCU 指向管理员自己，须按桌面用户 SID 写。
+                                    string proxyHive = Reg.Sys != null
+                                        && !string.IsNullOrEmpty(Reg.Sys.UserSid)
+                                        ? "Registry::HKEY_USERS\\" + Reg.Sys.UserSid
+                                        : "HKCU:";
                                     cmd("关闭系统代理",
                                         "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
-                                        + "$k='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; "
+                                        + "$k='" + proxyHive + "\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; "
                                         + "Set-ItemProperty -Path $k -Name ProxyEnable -Value 0 -ErrorAction Stop\"");
                                 }
                                 else if (key == "fw")

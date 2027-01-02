@@ -155,7 +155,7 @@ namespace WinTune
         }
         static void EnsureCatalog()
         {
-            // 候选表由 Program 过滤后 RegisterCatalog(可达项) 注册；
+            // 候选表由 Program 在目录就绪后 RegisterCatalog 注册；
             // 未注册时按无保护处理，不回退注册全目录（含死条目误保护）。
             if (candByKey == null)
             {
@@ -775,8 +775,8 @@ namespace WinTune
             {
                 RegistryView view = Environment.Is64BitOperatingSystem
                     ? RegistryView.Registry64 : RegistryView.Registry32;
-                RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, view);
-                return baseKey.OpenSubKey(path, false);
+                using (RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, view))
+                    return baseKey.OpenSubKey(path, false);
             }
             return Reg.OpenKey(kind, path, false);
         }
@@ -1441,7 +1441,14 @@ namespace WinTune
             return count;
         }
 
+        static readonly object ScanGate = new object();
         public static string Scan()
+        {
+            // scanSeen/scanSkipped 等是静态状态：并发检测会互相
+            // 污染计数，串行化（后点的一次等前一次跑完）。
+            lock (ScanGate) return ScanCore();
+        }
+        static string ScanCore()
         {
             EnsureCatalog();
             InvalidateCache();
@@ -1870,9 +1877,8 @@ namespace WinTune
                 sb.AppendLine("请以管理员身份运行后重新检测；仍失败把本结果复制出来对照。");
                 if (total > 0 || polCount > 0)
                     sb.AppendLine("已确认的残留：组策略 " + CountText(policyCount)
-                        + "、Edge 策略 " + CountText(edgeCount)
-                        + "、MDM 登记/策略 " + CountText(mdmCount)
-                        + "，本地组策略文件 " + CountText(polCount) + " 个。");
+                        + "（含本地组策略文件 " + CountText(polCount) + " 个）、Edge 策略 "
+                        + CountText(edgeCount) + "、MDM 登记/策略 " + CountText(mdmCount) + "。");
             }
             else if (total == 0 && polCount == 0)
             {
@@ -1882,9 +1888,11 @@ namespace WinTune
             }
             else
             {
+                // policyCount 已含本地组策略文件数，total 不再另加，
+                // 否则同一批文件在结论里数两遍。
                 sb.AppendLine("共检测到残留 " + total + " 处（组策略 " + CountText(policyCount)
-                    + "、Edge 策略 " + CountText(edgeCount) + "、MDM 登记/策略 " + CountText(mdmCount)
-                    + "），本地组策略文件 " + CountText(polCount) + " 个。");
+                    + "（含本地组策略文件 " + CountText(polCount) + " 个）、Edge 策略 "
+                    + CountText(edgeCount) + "、MDM 登记/策略 " + CountText(mdmCount) + "）。");
                 sb.AppendLine("处理：全部勾选本页清理项后点「优化」（组策略项含本地组策略文件），");
                 sb.AppendLine("完成后注销或重启，再点本检测复查；仍有残留把本结果复制出来对照。");
                 if (domainJoined || cloudJoin > 0 || enrollCount > 0)
